@@ -676,7 +676,7 @@ export function createTimesSquareBillboards(): {
   });
 
   // 6. Fixed-Kerning Bold Black/White/Gold NYC PSA ("Text OR Drive. There Is No AND.")
-  regAnim('editorialDark', 768, 384, '#ffda59', 1.28, (ctx, w, h, _t) => {
+  regAnim('editorialDark', 768, 384, '#ffda59', 1.28, (ctx, w, h) => {
     ctx.fillStyle = '#0c0d12'; ctx.fillRect(0, 0, w, h);
     ctx.textBaseline = 'middle';
     // Line 1: "Text OR Drive." with exact measured kerning!
@@ -736,7 +736,7 @@ export function createTimesSquareBillboards(): {
   });
 
   // 9. Prudential Classic Blue Tower Sign (2 Times Square above Coca-Cola)
-  regAnim('prudential', 768, 384, '#1488ff', 1.34, (ctx, w, h, _t) => {
+  regAnim('prudential', 768, 384, '#1488ff', 1.34, (ctx, w, h) => {
     const g = ctx.createLinearGradient(0, 0, w, h);
     g.addColorStop(0, '#042459'); g.addColorStop(0.55, '#005eb8'); g.addColorStop(1, '#003875');
     ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);

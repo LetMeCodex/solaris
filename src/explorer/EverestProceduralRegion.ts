@@ -151,7 +151,7 @@ function floatToHalfFast(val: number): number {
   f32View[0] = val;
   const x = u32View[0];
   const sign = (x >> 16) & 0x8000;
-  let exp = ((x >> 23) & 0xff) - 112;
+  const exp = ((x >> 23) & 0xff) - 112;
   let mant = x & 0x7fffff;
   if (exp <= 0) {
     if (exp < -10) return sign;
