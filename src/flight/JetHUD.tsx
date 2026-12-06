@@ -91,103 +91,111 @@ function drawFull(ctx: CanvasRenderingContext2D, t: JetTelemetry, dpr: number): 
     ctx.restore();
   }
 
-  // --- Pitch ladder against the local horizon
-  ctx.strokeStyle = MINT;
-  ctx.fillStyle = MINT;
-  ctx.lineWidth = 1.4;
-  if (t.hasHorizon) {
+  const insideHudW = t.hudGlassWeight ?? (t.view === 'cockpit' || t.view === 'gopro' ? 1 : 0);
+  const full2dCollimatedAlpha = Math.max(0, 1 - insideHudW * 2.5);
+
+  if (full2dCollimatedAlpha > 0.02 && t.view !== 'flyby') {
     ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate((-t.rollDeg * Math.PI) / 180);
-    ctx.beginPath();
-    ctx.rect(-unit * 0.32, -unit * 0.3, unit * 0.64, unit * 0.6);
-    ctx.clip();
-    const ppd = t.pxPerDeg;
-    for (let deg = -90; deg <= 90; deg += 5) {
-      const y = (t.pitchDeg - deg) * ppd;
-      if (Math.abs(y) > unit * 0.3) continue;
-      const major = deg % 10 === 0;
-      if (!major && deg !== 0) continue;
-      const half = deg === 0 ? unit * 0.3 : unit * 0.085;
-      const gap = deg === 0 ? unit * 0.05 : unit * 0.035;
-      ctx.setLineDash(deg < 0 ? [6, 5] : []);
-      ctx.beginPath();
-      ctx.moveTo(-half, y);
-      ctx.lineTo(-gap, y);
-      ctx.moveTo(gap, y);
-      ctx.lineTo(half, y);
-      if (deg !== 0) {
-        const tick = deg > 0 ? 7 : -7;
-        ctx.moveTo(-half, y);
-        ctx.lineTo(-half, y + tick);
-        ctx.moveTo(half, y);
-        ctx.lineTo(half, y + tick);
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
-      if (deg !== 0) {
-        ctx.font = font(10);
-        ctx.textAlign = 'right';
-        ctx.fillText(String(Math.abs(deg)), -half - 6, y + 4);
-        ctx.textAlign = 'left';
-        ctx.fillText(String(Math.abs(deg)), half + 6, y + 4);
-      }
-    }
-    ctx.restore();
-  }
-
-  // --- Boresight (where the nose points)
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.moveTo(cx - 22, cy);
-  ctx.lineTo(cx - 9, cy);
-  ctx.lineTo(cx - 4, cy + 6);
-  ctx.lineTo(cx, cy);
-  ctx.lineTo(cx + 4, cy + 6);
-  ctx.lineTo(cx + 9, cy);
-  ctx.lineTo(cx + 22, cy);
-  ctx.stroke();
-
-  // --- Flight-path marker (where the jet is actually going)
-  if (t.fpv) {
-    const rawX = t.fpv.x;
-    const rawY = t.fpv.y;
-    const fx = Math.max(54, Math.min(w - 54, rawX));
-    const fy = Math.max(54, Math.min(h - 76, rawY));
-    const clamped = Math.abs(fx - rawX) > 0.5 || Math.abs(fy - rawY) > 0.5;
-    if (clamped || Math.hypot(fx - cx, fy - cy) > t.pxPerDeg * 4.5) {
+    ctx.globalAlpha = full2dCollimatedAlpha;
+    // --- Pitch ladder against the local horizon
+    ctx.strokeStyle = MINT;
+    ctx.fillStyle = MINT;
+    ctx.lineWidth = 1.4;
+    if (t.hasHorizon) {
       ctx.save();
-      ctx.strokeStyle = clamped ? AMBER : MINT_DIM;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([5, 5]);
+      ctx.translate(cx, cy);
+      ctx.rotate((-t.rollDeg * Math.PI) / 180);
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(fx, fy);
-      ctx.stroke();
+      ctx.rect(-unit * 0.32, -unit * 0.3, unit * 0.64, unit * 0.6);
+      ctx.clip();
+      const ppd = t.pxPerDeg;
+      for (let deg = -90; deg <= 90; deg += 5) {
+        const y = (t.pitchDeg - deg) * ppd;
+        if (Math.abs(y) > unit * 0.3) continue;
+        const major = deg % 10 === 0;
+        if (!major && deg !== 0) continue;
+        const half = deg === 0 ? unit * 0.3 : unit * 0.085;
+        const gap = deg === 0 ? unit * 0.05 : unit * 0.035;
+        ctx.setLineDash(deg < 0 ? [6, 5] : []);
+        ctx.beginPath();
+        ctx.moveTo(-half, y);
+        ctx.lineTo(-gap, y);
+        ctx.moveTo(gap, y);
+        ctx.lineTo(half, y);
+        if (deg !== 0) {
+          const tick = deg > 0 ? 7 : -7;
+          ctx.moveTo(-half, y);
+          ctx.lineTo(-half, y + tick);
+          ctx.moveTo(half, y);
+          ctx.lineTo(half, y + tick);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (deg !== 0) {
+          ctx.font = font(10);
+          ctx.textAlign = 'right';
+          ctx.fillText(String(Math.abs(deg)), -half - 6, y + 4);
+          ctx.textAlign = 'left';
+          ctx.fillText(String(Math.abs(deg)), half + 6, y + 4);
+        }
+      }
       ctx.restore();
     }
-    ctx.save();
-    ctx.strokeStyle = clamped ? AMBER : MINT;
-    if (clamped) ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    ctx.arc(fx, fy, 6.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.moveTo(fx - 6.5, fy);
-    ctx.lineTo(fx - 18, fy);
-    ctx.moveTo(fx + 6.5, fy);
-    ctx.lineTo(fx + 18, fy);
-    ctx.moveTo(fx, fy - 6.5);
-    ctx.lineTo(fx, fy - 13);
-    ctx.stroke();
-    ctx.restore();
 
-    if (t.gearDown && t.airDensity > 0) {
-      const aoa = t.aoaDeg ?? 12;
-      const eY = Math.max(56, Math.min(h - 78, rawY + (12 - aoa) * t.pxPerDeg));
-      drawAoAEBracket(ctx, fx - 24, eY, aoa);
+    // --- Boresight (where the nose points)
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx - 22, cy);
+    ctx.lineTo(cx - 9, cy);
+    ctx.lineTo(cx - 4, cy + 6);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx + 4, cy + 6);
+    ctx.lineTo(cx + 9, cy);
+    ctx.lineTo(cx + 22, cy);
+    ctx.stroke();
+
+    // --- Flight-path marker (where the jet is actually going)
+    if (t.fpv) {
+      const rawX = t.fpv.x;
+      const rawY = t.fpv.y;
+      const fx = Math.max(54, Math.min(w - 54, rawX));
+      const fy = Math.max(54, Math.min(h - 76, rawY));
+      const clamped = Math.abs(fx - rawX) > 0.5 || Math.abs(fy - rawY) > 0.5;
+      if (clamped || Math.hypot(fx - cx, fy - cy) > t.pxPerDeg * 4.5) {
+        ctx.save();
+        ctx.strokeStyle = clamped ? AMBER : MINT_DIM;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.strokeStyle = clamped ? AMBER : MINT;
+      if (clamped) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.arc(fx, fy, 6.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(fx - 6.5, fy);
+      ctx.lineTo(fx - 18, fy);
+      ctx.moveTo(fx + 6.5, fy);
+      ctx.lineTo(fx + 18, fy);
+      ctx.moveTo(fx, fy - 6.5);
+      ctx.lineTo(fx, fy - 13);
+      ctx.stroke();
+      ctx.restore();
+
+      if (t.gearDown && t.airDensity > 0) {
+        const aoa = t.aoaDeg ?? 12;
+        const eY = Math.max(56, Math.min(h - 78, rawY + (12 - aoa) * t.pxPerDeg));
+        drawAoAEBracket(ctx, fx - 24, eY, aoa);
+      }
     }
+    ctx.restore();
   }
 
   // --- Heading tape (over a world)
@@ -705,9 +713,11 @@ function drawMinimal(ctx: CanvasRenderingContext2D, t: JetTelemetry, dpr: number
     }
   }
 
-  // Flight-path marker, outside only (inside, the HUD glass carries it), and not over the fly-by's
-  // film shots
-  if (!inside && t.view !== 'flyby') {
+  // Flight-path marker, outside only (smoothly cross-faded out before 3D HudGlass takes over)
+  const extFpmAlpha = t.externalHudWeight ?? (!inside && t.view !== 'flyby' ? 1 : 0);
+  if (extFpmAlpha > 0.03) {
+    ctx.save();
+    ctx.globalAlpha = extFpmAlpha;
     const rawX = t.fpv?.x ?? t.nose?.x ?? w / 2;
     const rawY = t.fpv?.y ?? t.nose?.y ?? h / 2;
     const cx = Math.max(46, Math.min(w - 46, rawX));
@@ -746,6 +756,7 @@ function drawMinimal(ctx: CanvasRenderingContext2D, t: JetTelemetry, dpr: number
       const eY = Math.max(48, Math.min(h - 70, rawY + (12 - aoa) * Math.max(8, t.pxPerDeg)));
       drawAoAEBracket(ctx, cx - 32, eY, aoa);
     }
+    ctx.restore();
   }
   if (!isPhone(w, h)) {
     // The tactical overlay: location and flight cards, heading tape (Earth and space alike)
@@ -1031,6 +1042,8 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
     maneuver: 'none' as ManeuverKind,
     promptText: '',
     promptTone: 'mint' as 'mint' | 'amber' | 'red',
+    goproLensMode: controller.flightCamera.goproLensMode,
+    goproRollMode: controller.flightCamera.goproRollMode,
   });
   const [listOpen, setListOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1088,6 +1101,8 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
         const flapMode = (t.flapMode ?? 'auto').toUpperCase();
         const fuelPct = Math.round(Math.max(0, Math.min(1, t.fuelFrac ?? t.boostEnergy)) * 100);
         const maneuver: ManeuverKind = t.maneuver ?? 'none';
+        const goproLensMode = t.goproLensMode ?? 'superview';
+        const goproRollMode = t.goproRollMode ?? 'fpv';
 
         const altInfoSlow = resolveAltitudeTelemetry(t);
         let promptText = '';
@@ -1135,7 +1150,9 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
           s.fuelPct === fuelPct &&
           s.maneuver === maneuver &&
           s.promptText === promptText &&
-          s.promptTone === promptTone
+          s.promptTone === promptTone &&
+          s.goproLensMode === goproLensMode &&
+          s.goproRollMode === goproRollMode
             ? s
             : {
                 target: t.target,
@@ -1158,6 +1175,8 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
                 maneuver,
                 promptText,
                 promptTone,
+                goproLensMode,
+                goproRollMode,
               },
         );
       }
@@ -1552,6 +1571,62 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
           onClick={() => { if (slow.landing) controller.cancelLanding(); else controller.landMenu = !controller.landMenu; setListOpen(false); }}
         />
         <IconButton icon={`view-${controller.view}` as IconName} label="Camera" state={String(slow.view)} title="Camera: chase, cockpit, GoPro, fly-by (C)" onClick={() => controller.cycleView()} />
+        {slow.view === 'gopro' && (
+          <>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                controller.toggleGoProHorizonLock();
+              }}
+              title="GoPro roll behavior (Shift+C): FPV preserves 360° & inverted roll; Horizon Lock levels the horizon"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                height: compact ? 34 : 28,
+                padding: '0 8px',
+                borderRadius: 999,
+                background: slow.goproRollMode === 'horizon-lock' ? 'rgba(109, 252, 192, 0.16)' : 'rgba(10, 14, 22, 0.72)',
+                border: `1px solid ${slow.goproRollMode === 'horizon-lock' ? 'rgba(109, 252, 192, 0.65)' : 'rgba(255, 255, 255, 0.22)'}`,
+                color: slow.goproRollMode === 'horizon-lock' ? '#6dfcc0' : 'rgba(235, 240, 248, 0.85)',
+                fontFamily: 'var(--sol-mono, monospace)',
+                fontSize: 9.5,
+                letterSpacing: '0.1em',
+                cursor: 'pointer',
+                pointerEvents: 'auto',
+              }}
+            >
+              {slow.goproRollMode === 'horizon-lock' ? 'HL LOCK' : 'FPV ROLL'}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                controller.cycleGoProLens();
+              }}
+              title="GoPro optical lens profile: SuperView / Wide / Linear"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                height: compact ? 34 : 28,
+                padding: '0 8px',
+                borderRadius: 999,
+                background: 'rgba(10, 14, 22, 0.72)',
+                border: '1px solid rgba(255, 255, 255, 0.22)',
+                color: 'rgba(235, 240, 248, 0.88)',
+                fontFamily: 'var(--sol-mono, monospace)',
+                fontSize: 9.5,
+                letterSpacing: '0.1em',
+                cursor: 'pointer',
+                pointerEvents: 'auto',
+              }}
+            >
+              {slow.goproLensMode.toUpperCase()}
+            </button>
+          </>
+        )}
         {onOpenHangar && (
           <button
             type="button"

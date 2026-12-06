@@ -354,8 +354,8 @@ export class SolarSystemScene {
     this.renderer.domElement.addEventListener('webglcontextlost', () => console.warn('[Solaris] WebGL context lost: the GPU reset or ran out of memory'));
     this.renderer.domElement.addEventListener('webglcontextrestored', () => console.warn('[Solaris] WebGL context restored'));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 1.10;
     // Only the jet's sunlight casts shadows (its own scene); on from the start so every shader
     // is compiled once, in the warm-up, with the same settings
     this.renderer.shadowMap.enabled = perf.settings.shadowMap > 0;
@@ -1551,37 +1551,46 @@ export class SolarSystemScene {
       this.jet.update(deltaSec, now * 0.001, this.cameraRig.camera, w, h, this.jetToScreen);
       this.updateJetEra(deltaSec);
       const jt = this.jet.telemetry;
+      const goproW = this.jet.landing ? 0 : (jt.goproWeight ?? (jt.lens === 'gopro' ? 1 : 0));
+      const projW = this.jet.landing ? 0 : (jt.goproProjectionWeight ?? goproW);
+      const interiorW = this.jet.landing ? 0 : (jt.interiorWeight ?? ((jt.view === 'cockpit' || jt.view === 'gopro') ? 1 : 0));
+      const helmetW = this.jet.landing ? 0 : (jt.helmetWeight ?? goproW);
+      const cam = this.cameraRig.camera;
+      if (jt.isCameraCut) this.lens.resetTemporalHistory();
+      this.lens.setProjection(projW, cam.aspect, (jt.preWarpFovDeg ?? cam.fov) * 0.5);
       const [bx, by] = this.lens.sceneToOutputNdc(jt.blurNdc.x, jt.blurNdc.y, w / Math.max(1, h));
       this.lens.setSpeedBlur(jt.blur, bx, by);
-      // A GoPro brings its own glass: a wide fisheye with a dark image circle at the corners
-      const useGoPro = jt.lens === 'gopro' && !this.jet.landing;
-      // A sharp action camera: a little fringe and vignette at the rim, no smeared edges or noise
-      this.lens.setLensOverride(useGoPro ? { distortion: 0, fisheyeMask: 0, chromatic: 0.0012, edgeBlur: 0.25, vignette: 0.45, grain: 0.0015 } : null);
-      // (only with frame time to spare: as the governor starts lowering the resolution, the extra
-      // pixels go first)
+      // Continuous optical blending across chase / cockpit / GoPro without discrete boolean pops
+      this.lens.setLensOverride(
+        this.lens.profile.name === 'cinematic'
+          ? { distortion: 0, edgeBlur: 0, chromatic: 0.00035, vignette: 0.12, grain: 0.0018 }
+          : null,
+      );
+      this.lens.setGoProOpticsBlend(goproW);
       const ssMax = perf.tier === 'high' ? 1.4 : perf.tier === 'medium' ? 1.2 : 1;
-      this.lens.setSupersample(useGoPro ? 1 + (ssMax - 1) * THREE.MathUtils.clamp((perf.scale - 0.85) / 0.15, 0, 1) : 1);
-      this.lens.setActionCam(useGoPro, jt.vibration, now * 0.001);
-      const cam = this.cameraRig.camera;
-      this.lens.setProjection(useGoPro, cam.aspect, Math.max(50, cam.fov / 2));
-      this.lens.setCanopySun(jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, (jt.view === 'cockpit' || jt.view === 'gopro') && !this.jet.landing);
-      // Through the pilot's own helmet and visor (GoPro view, which is at the eyes)
-      this.lens.setHelmet(useGoPro ? 1 : 0, jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, now * 0.001);
+      const wantSs = goproW > 0.04 ? 1 + (ssMax - 1) * THREE.MathUtils.clamp((perf.scale - 0.85) / 0.15, 0, 1) : 1;
+      this.lens.setSupersample(wantSs);
+      this.lens.setActionCam(goproW, jt.vibration, now * 0.001);
+      this.lens.setCanopySun(jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, interiorW);
+      // Helmet & sculpted visor rim fade seamlessly on the shared timeline (never flashed over chase!)
+      this.lens.setHelmet(helmetW, jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, now * 0.001);
       this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k);
+      this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * THREE.MathUtils.lerp(0.62, 0.18, interiorW));
       // Golden hour: the grade warms as the Sun nears the horizon (in the air only)
       const sunUp = this.jet.sunElevation;
       const warm = jt.airDensity > 0.05 ? (1 - THREE.MathUtils.smoothstep(sunUp, 0.04, 0.4)) * THREE.MathUtils.smoothstep(sunUp, -0.08, 0.02) : 0;
       this.lens.setGrade(warm, performance.now() / 1000);
       this.lens.setGrey(jt.greyOut);
-      // Auto-exposure: facing the Sun the camera stops down (the cockpit falls into silhouette)
-      // Under a daylit sky the action cam meters for the sky, as a real one does: the blue keeps its depth
-      const gopBase = jt.airDensity > 0 ? 0.9 : 1.15;
-      const wantExposure = jt.lens === 'gopro' ? gopBase - 0.45 * jt.sunInView : 1.05 - 0.25 * jt.sunInView;
-      this.renderer.toneMappingExposure += (wantExposure - this.renderer.toneMappingExposure) * Math.min(1, deltaSec * 2.5);
+      // Smooth continuous exposure across interior/exterior transitions (no 1-frame exposure flash on C)
+      const baseExp = jt.exposureTargetBias ?? THREE.MathUtils.lerp(0.98, jt.airDensity > 0 ? 0.89 : 1.12, goproW);
+      const sunDuck = THREE.MathUtils.lerp(0.18, 0.40, goproW) * jt.sunInView;
+      const wantExposure = baseExp - sunDuck;
+      this.renderer.toneMappingExposure += (wantExposure - this.renderer.toneMappingExposure) * Math.min(1, deltaSec * 2.8);
     } else if (this.hangarStudio.isActive()) {
       this.hangarStudio.update(deltaSec, now * 0.001);
       this.updateHangarBackdrop();
-      const wantExposure = this.hangarStudio.getState().lighting === 'studio' ? 1.1 : 1.05;
+      this.lens.setOpticalSun(0, 0, 0);
+      const wantExposure = this.hangarStudio.getState().lighting === 'studio' ? 1.12 : 1.08;
       this.renderer.toneMappingExposure += (wantExposure - this.renderer.toneMappingExposure) * Math.min(1, deltaSec * 4.0);
     } else {
       this.cameraRig.update();
@@ -1907,6 +1916,9 @@ export class SolarSystemScene {
     this.clock.isPaused = false;
     this.cameraRig.suspended = true;
     this.lens.setOverlay(this.jet.overlayScene, this.jet.overlayCamera);
+    this.jet.onCameraPlaced = (eff, aspect) => {
+      this.lens.setProjection(this.jet.landing ? 0 : eff.goproProjectionWeight, aspect, eff.preWarpFovDeg * 0.5);
+    };
     // The landing cutscene waits for the ground at the landmark to stream in
     this.jet.groundReady = () => {
       const st = this.explorer.getStatus();
@@ -1987,10 +1999,16 @@ export class SolarSystemScene {
     // Back under today's sky
     this.jet.era = null;
     this.updateJetEra(0);
+    this.jet.onCameraPlaced = null;
     this.lens.setOverlay(null, null);
     this.lens.setLensOverride(null);
+    this.lens.setGoProOpticsBlend(0);
+    this.lens.setSupersample(1);
     this.lens.setActionCam(false, 0, 0);
+    this.lens.setProjection(false);
     this.lens.setHelmet(0, 0, 0, 0, 0);
+    this.lens.setCanopySun(0, 0, 0, false);
+    this.lens.resetTemporalHistory();
     this.renderer.toneMappingExposure = 1.05;
     const cam = this.cameraRig.camera;
     const saved = this.jetSaved;
@@ -2085,6 +2103,7 @@ export class SolarSystemScene {
     this.hangarReturnWorld = null;
 
     this.hangarStudio.exit();
+    if (this.starfield.milkyWay?.group) this.starfield.milkyWay.group.visible = true;
     this.lens.setHangarBloom(false);
     this.lens.setOverlay(null, null);
     this.renderer.toneMappingExposure = 1.05;
@@ -2194,17 +2213,35 @@ export class SolarSystemScene {
   }
 
   private launchWorldInJet(worldName: string, st: HangarState): void {
+    let takeOffLm: Landmark | undefined;
     if (worldName !== 'Observatory') {
       const b = this.planetBundles.get(worldName);
       if (b) {
         if (worldName !== 'Earth') this.hydrateDeepSpace();
         this.selectedBody = b.definition;
       }
+      if (worldName === 'Earth') {
+        takeOffLm = getLandmark('earth-grand-canyon') ?? getLandmark('earth-cuernos-del-paine') ?? getLandmark('earth-everest');
+        if (takeOffLm) {
+          const la = takeOffLm.vantageLat ?? takeOffLm.lat;
+          const lo = takeOffLm.vantageLon ?? takeOffLm.lon;
+          const d0 = this.clock.getJulianDateTDB() - SimulationClock.J2000_JD;
+          const sunAlt = sunElevationAt('Earth', la, lo, d0);
+          if (sunAlt !== null && sunAlt < 22) {
+            const dDay = findMorningSun('Earth', la, lo, d0, 32);
+            if (dDay !== null) {
+              const jdUtc = dDay + SimulationClock.J2000_JD - 69.184 / 86400;
+              this.clock.setUtcMs((jdUtc - 2440587.5) * 86400000);
+              this.propagateAll(dDay);
+            }
+          }
+        }
+      }
     } else if (this.selectedBody.category === 'star' || this.selectedBody.category === 'black_hole') {
       const earth = this.planetBundles.get('Earth');
       if (earth) this.selectedBody = earth.definition;
     }
-    this.enterJet();
+    this.enterJet(takeOffLm);
     void this.jet.setAirframe(st.airframe as AirframeId);
     this.jet.setSkin(st.skin);
     this.jet.setCanopyTint(st.canopyTint);
@@ -2219,6 +2256,7 @@ export class SolarSystemScene {
     const world = this.hangarStudio.getState().world;
 
     if (world === 'Observatory') {
+      if (this.starfield.milkyWay?.group) this.starfield.milkyWay.group.visible = true;
       const backdropPos = this.hangarV1.set(0, 2200, 16000);
       const gcRaw = this.starfield?.externalGalaxy?.getGalacticCenterWorldPosition?.() ?? this.hangarV2.set(-9000, -1400, 40000);
       const gc = this.hangarV2.copy(gcRaw);
@@ -2240,6 +2278,9 @@ export class SolarSystemScene {
       cam.updateMatrixWorld();
       return;
     }
+
+    // Keep Earth Hangar bay dark nocturnal twilight without distracting tan Milky Way dust behind white twin tails
+    if (this.starfield.milkyWay?.group) this.starfield.milkyWay.group.visible = world !== 'Earth';
 
     const bundle = this.planetBundles.get(world) ?? this.planetBundles.get('Earth');
     if (!bundle) return;
@@ -2617,6 +2658,24 @@ export class SolarSystemScene {
     cam.position.set(0, 0, 0);
     cam.updateMatrixWorld();
     try {
+      // Optical Sun projection for space orbit / surface view (jet & hangar handle their own above)
+      if (!this.jet.active && !this.hangarStudio.isActive()) {
+        const lenSq = SUN_WORLD.value.lengthSq();
+        if (lenSq > 0.01 && this.selectedBody.name !== 'Sagittarius A*') {
+          cam.getWorldDirection(this.tmpZ);
+          this.tmpY.copy(SUN_WORLD.value).normalize();
+          const sunFwd = this.tmpZ.dot(this.tmpY);
+          if (sunFwd > 0.15) {
+            this.tmpX.copy(SUN_WORLD.value).project(cam);
+            const strength = THREE.MathUtils.smoothstep(sunFwd, 0.15, 0.55) * (this.selectedBody.name === 'Sun' ? 0.95 : 0.80);
+            this.lens.setOpticalSun(this.tmpX.x, this.tmpX.y, strength);
+          } else {
+            this.lens.setOpticalSun(0, 0, 0);
+          }
+        } else {
+          this.lens.setOpticalSun(0, 0, 0);
+        }
+      }
       // The jet's reflections: a cube of the real scene from where it is (every few frames)
       if (this.jet.active) this.jet.captureEnvironment(this.renderer, this.scene);
       else if (this.surface.isActive()) this.updateSurfaceCover();

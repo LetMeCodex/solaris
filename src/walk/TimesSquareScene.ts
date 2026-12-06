@@ -205,15 +205,24 @@ const FilmicWalkShader = {
       return fract((p3.x + p3.y) * p3.z);
     }
 
-    // Subtle corner chromatic aberration + crisp filmic contrast + banding-free cinema micro-grain
+    // Subtle corner chromatic aberration + neon halation + AgX-paired micro-grain
     void main() {
       vec2 dc = vUv - 0.5;
       float r2 = dot(dc, dc);
-      vec2 caOff = dc * r2 * 0.0040;
+      vec2 caOff = dc * r2 * 0.0036;
       float cr = texture2D(tDiffuse, vUv + caOff).r;
       float cg = texture2D(tDiffuse, vUv).g;
       float cb = texture2D(tDiffuse, vUv - caOff).b;
       vec3 col = vec3(cr, cg, cb) * uExposure;
+
+      // Subtle 35mm optical halation around bright neon Times Square billboards & signage
+      vec2 px = 1.0 / max(vec2(textureSize(tDiffuse, 0)), vec2(1.0));
+      vec2 hPx = px * 5.0;
+      vec3 hal = max(texture2D(tDiffuse, vUv + vec2(hPx.x, 0.0)).rgb - 0.85, vec3(0.0))
+               + max(texture2D(tDiffuse, vUv - vec2(hPx.x, 0.0)).rgb - 0.85, vec3(0.0))
+               + max(texture2D(tDiffuse, vUv + vec2(0.0, hPx.y)).rgb - 0.85, vec3(0.0))
+               + max(texture2D(tDiffuse, vUv - vec2(0.0, hPx.y)).rgb - 0.85, vec3(0.0));
+      col += hal * vec3(0.08, 0.036, 0.024);
 
       // Highlight-protected vibrance + crisp S-curve contrast
       float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -226,9 +235,12 @@ const FilmicWalkShader = {
       float vig = 1.0 - smoothstep(0.22, 0.92, r2 * 2.4) * uVignette;
       col *= vig;
 
-      // Banding-free cinema sensor grain & anti-quantization dithering
-      float grain = hash12(gl_FragCoord.xy + vec2(fract(uTime * 1.37) * 512.0, fract(uTime * 2.13) * 512.0)) - 0.5;
-      col += grain * 0.0095;
+      // Triangular-PDF banding-free cinema sensor grain & anti-quantization dithering
+      vec2 fc = gl_FragCoord.xy;
+      float g1 = hash12(fc + vec2(fract(uTime * 1.37) * 512.0, fract(uTime * 2.13) * 512.0));
+      float g2 = hash12(fc + vec2(31.0, 17.0) + vec2(fract(uTime * 3.11) * 512.0, fract(uTime * 1.79) * 512.0));
+      float grain = (g1 + g2) - 1.0;
+      col += grain * 0.0042;
 
       gl_FragColor = vec4(max(col, 0.0), 1.0);
     }
@@ -315,8 +327,8 @@ export class TimesSquareScene {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
     this.renderer.setSize(w, h);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);

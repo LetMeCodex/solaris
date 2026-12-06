@@ -50,9 +50,9 @@ export const ATMOSPHERES: Record<string, AtmosphereModel> = {
   Earth: {
     kind: 'scatter', label: 'Rayleigh + aerosol scattering (clear sky)',
     radius: 6371e3, top: 80e3, hr: 8e3, hm: 1.2e3,
-    betaR: [5.802e-6, 13.558e-6, 33.1e-6], betaMs: [3.996e-6, 3.996e-6, 3.996e-6], betaMe: [4.4e-6, 4.4e-6, 4.4e-6],
+    betaR: [5.802e-6, 13.558e-6, 33.1e-6], betaMs: [2.15e-6, 2.30e-6, 2.70e-6], betaMe: [2.45e-6, 2.60e-6, 2.95e-6],
     betaA: [0.65e-6, 1.881e-6, 0.085e-6], // ozone (Hillaire 2020)
-    g: [0.8, 0.8, 0.8], sunIntensity: 22, visibilityKm: 60,
+    g: [0.82, 0.82, 0.82], sunIntensity: 22, visibilityKm: 80,
   },
   Mars: {
     kind: 'scatter', label: 'Thin CO₂ + suspended dust (τ≈0.5): butterscotch day, blue sunset',
@@ -272,11 +272,16 @@ const fragmentShader = /* glsl */ `
     // direct sunlight that reaches them (reddened on the way): with the Sun well up the horizon is
     // the pale, whitened colour of the world's own sky (blue-white on Earth, a warm white on Mars),
     // not the yellow band single scattering leaves. Brightness is kept; low Suns keep their glow
-    vec3 skyTint = pow(uBetaR / max(max(uBetaR.r, uBetaR.g), uBetaR.b), vec3(0.15));
+    // Keep deep cobalt-sapphire zenith pure while brightening extreme grazing horizon smoothly (no dark olive band!)
+    vec3 skyTint = pow(uBetaR / max(max(uBetaR.r, uBetaR.g), uBetaR.b), vec3(0.20));
     skyTint /= dot(skyTint, vec3(0.2126, 0.7152, 0.0722));
     float thick = 1.0 - exp(-(uBetaR.g * odR + uBetaMe.g * odM) * 0.9);
-    float msK = thick * smoothstep(0.06, 0.3, s.y) * 0.7;
+    float hzView = 1.0 - smoothstep(-0.02, 0.22, d.y);
+    float msK = thick * smoothstep(0.06, 0.3, s.y) * mix(0.20, 0.68, hzView);
     col = mix(col, dot(col, vec3(0.2126, 0.7152, 0.0722)) * skyTint, msK);
+    // Clean sunlit cyan-silver multiple-scatter horizon glow eliminating olive grazing extinction seam
+    float dayHorizon = smoothstep(0.04, 0.28, s.y) * uIsEarth;
+    col = mix(col, max(col, vec3(0.46, 0.64, 0.88) * uSunI * 0.045), hzView * dayHorizon * 0.68);
     vec3 trans = exp(-(uBetaR * odR + uBetaMe * odM + uBetaA * odR));
     col *= uExposure;
     // Couple Earth rain/snow/storm weather to an actual overcast cloud deck so precipitation
@@ -311,11 +316,11 @@ const fragmentShader = /* glsl */ `
       float cAlpha = smoothstep(thresh, thresh + 0.28, wisp) * smoothstep(0.025, 0.18, d.y) * cirrusAltFade * (1.0 - weatherOv * 0.78) * mix(0.16, 1.0, dayC);
       // Vibrant backlit peach-coral-amber at sunrise/sunset/alpenglow; crisp white by day
       float fwdSun = pow(max(mu, 0.0), 4.0);
-      vec3 cDay = vec3(0.95, 0.97, 1.0) * (0.78 + 0.35 * fwdSun);
+      vec3 cDay = vec3(0.98, 0.99, 1.0) * (0.86 + 0.38 * fwdSun);
       vec3 cGold = mix(vec3(1.0, 0.44, 0.28), vec3(1.0, 0.72, 0.46), fwdSun) * 1.35;
       vec3 cNight = vec3(0.006, 0.010, 0.018);
       vec3 cCol = mix(cNight, mix(cDay, cGold, golden) * uExposure, dayC);
-      col = mix(col, cCol, clamp(cAlpha * 0.62, 0.0, 0.78));
+      col = mix(col, cCol, clamp(cAlpha * 0.72, 0.0, 0.84));
     }
 
     // --- Physically-Based 42° Primary & 51° Secondary Double Rainbow + Alexander's Band ---

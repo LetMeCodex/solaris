@@ -36,15 +36,15 @@ export interface TierSettings {
 }
 
 const TIERS: Record<QualityTier, TierSettings> = {
-  high: { maxDpr: 2, minScale: 0.7, ao: true, smaa: true, shadowMap: 2048, hiRes8k: true, rocksPerVariant: 700, envEvery: 12 },
-  medium: { maxDpr: 1.5, minScale: 0.65, ao: false, smaa: true, shadowMap: 1024, hiRes8k: false, rocksPerVariant: 420, envEvery: 24 },
+  high: { maxDpr: 2, minScale: 0.82, ao: true, smaa: true, shadowMap: 2048, hiRes8k: true, rocksPerVariant: 700, envEvery: 12 },
+  medium: { maxDpr: 1.5, minScale: 0.76, ao: false, smaa: true, shadowMap: 1024, hiRes8k: false, rocksPerVariant: 420, envEvery: 24 },
   low: { maxDpr: 1, minScale: 0.55, ao: false, smaa: false, shadowMap: 0, hiRes8k: false, rocksPerVariant: 220, envEvery: 60 },
 };
 
-/** Maximum rendered framebuffer pixels per frame per tier (caps 3x phones and 4K/5K monitors). */
+/** Maximum rendered framebuffer pixels per frame per tier (unlocks full 4K clarity on capable GPUs). */
 const MAX_BACKING_PIXELS: Record<QualityTier, number> = {
-  high: 4_500_000,
-  medium: 2_200_000,
+  high: 6_400_000,
+  medium: 3_000_000,
   low: 1_250_000,
 };
 
@@ -197,8 +197,8 @@ export class PerformanceGovernor {
 
   /** Adaptive CloudSea render target scale (paired with temporal reprojection + bilateral upsample). */
   public get cloudScale(): number {
-    const hi = this.tier === 'high' ? 0.72 : this.tier === 'medium' ? 0.6 : 0.48;
-    const lo = this.tier === 'high' ? 0.54 : this.tier === 'medium' ? 0.46 : 0.38;
+    const hi = this.tier === 'high' ? 0.86 : this.tier === 'medium' ? 0.72 : 0.52;
+    const lo = this.tier === 'high' ? 0.68 : this.tier === 'medium' ? 0.56 : 0.42;
     const span = Math.max(1e-3, 1 - this.settings.minScale);
     const t = Math.max(0, Math.min(1, (this.scale - this.settings.minScale) / span));
     return lo + (hi - lo) * t;
@@ -238,11 +238,11 @@ export class PerformanceGovernor {
     let next = this.scale;
     // Frame times come from the display's refresh (16.7 ms at 60 Hz, 8.3 at 120), so "headroom"
     // means holding the display's rate; ~42% over target steps down gently instead of crushing clarity.
-    if (this.avgMs > this.targetMs * 1.42 && this.sinceChange > 1800) {
-      next = Math.max(this.settings.minScale, this.scale * 0.9);
+    if (this.avgMs > this.targetMs * 1.60 && this.sinceChange > 2000) {
+      next = Math.max(this.settings.minScale, this.scale * 0.94);
       this.ceiling = this.scale;
       this.sinceDrop = 0;
-    } else if (this.avgMs < this.targetMs * 1.1 && this.sinceChange > 3500) {
+    } else if (this.avgMs < this.targetMs * 1.18 && this.sinceChange > 3000) {
       next = Math.min(1, this.ceiling * 0.999, this.scale * 1.08);
     }
     if (Math.abs(next - this.scale) > 0.02) {

@@ -19,15 +19,15 @@ const W = 768;
 const H = 864;
 const SCALE = W / 512; // 1.5x logical-to-backing resolution while keeping 512x576 layout space
 
-const PHOSPHOR = '#38ff8c';
-const PHOSPHOR_BRIGHT = '#72ffad';
-const PHOSPHOR_MID = 'rgba(56, 255, 140, 0.84)';
-const PHOSPHOR_DIM = 'rgba(56, 255, 140, 0.50)';
+const PHOSPHOR = '#5cff9e';
+const PHOSPHOR_BRIGHT = '#a6ffc8';
+const PHOSPHOR_MID = 'rgba(116, 255, 172, 0.90)';
+const PHOSPHOR_DIM = 'rgba(92, 255, 158, 0.66)';
 const AMBER = '#ffc44d';
 const CYAN = '#6be8ff';
 const RED = '#ff4d4d';
-const HALO = 'rgba(2, 12, 8, 0.72)';
-const BOX_BG = 'rgba(3, 14, 10, 0.74)';
+const HALO = 'rgba(2, 12, 8, 0.90)';
+const BOX_BG = 'rgba(2, 14, 9, 0.04)';
 const MONO = '"JetBrains Mono", ui-monospace, monospace';
 
 const DEG2RAD = Math.PI / 180;
@@ -79,6 +79,9 @@ export class HudGlass {
     this.ctx = this.canvas.getContext('2d') as CanvasRenderingContext2D;
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.texture.generateMipmaps = false;
+    this.texture.minFilter = THREE.LinearFilter;
+    this.texture.magFilter = THREE.LinearFilter;
     this.texture.anisotropy = 16;
     this.material = new THREE.MeshBasicMaterial({
       map: this.texture,
@@ -100,9 +103,11 @@ export class HudGlass {
     this.baseDist = Math.max(0.2, eye.distanceTo(centre));
   }
 
-  public update(t: JetTelemetry, visible: boolean): void {
-    this.mesh.visible = visible;
-    if (!visible) return;
+  public update(t: JetTelemetry, visible: boolean, opacityWeight = visible ? 1 : 0): void {
+    const alpha = visible ? clamp(opacityWeight, 0, 1) : 0;
+    this.mesh.visible = alpha > 0.01;
+    if (!this.mesh.visible) return;
+    this.material.opacity = alpha;
 
     const x = this.ctx;
     x.setTransform(SCALE, 0, 0, SCALE, 0, 0);
@@ -114,11 +119,11 @@ export class HudGlass {
     const LW = 512;
     const LH = 576;
 
-    // Subtle dichroic holographic combiner glass tint so phosphor pops against bright clouds
-    x.fillStyle = 'rgba(4, 22, 14, 0.14)';
+    // Crystal-clear holographic combiner glazing with subtle emerald border edge
+    x.fillStyle = 'rgba(4, 24, 14, 0.02)';
     x.fillRect(6, 4, LW - 12, LH - 8);
-    x.strokeStyle = 'rgba(56, 255, 140, 0.20)';
-    x.lineWidth = 1.2;
+    x.strokeStyle = 'rgba(92, 255, 158, 0.28)';
+    x.lineWidth = 1.4;
     x.strokeRect(6.5, 4.5, LW - 13, LH - 9);
 
     x.strokeStyle = PHOSPHOR;
@@ -226,10 +231,10 @@ export class HudGlass {
   ): void {
     buildPath();
     x.strokeStyle = HALO;
-    x.lineWidth = width + 2.4;
+    x.lineWidth = width + 2.8;
     x.stroke();
     x.strokeStyle = color;
-    x.lineWidth = width;
+    x.lineWidth = width + 0.15;
     x.stroke();
   }
 
@@ -241,7 +246,7 @@ export class HudGlass {
     color: string,
   ): void {
     x.strokeStyle = HALO;
-    x.lineWidth = 3.0;
+    x.lineWidth = 3.4;
     x.strokeText(text, tx, ty);
     x.fillStyle = color;
     x.fillText(text, tx, ty);
@@ -274,8 +279,6 @@ export class HudGlass {
     const pxPerHdgDeg = 4.2;
 
     x.save();
-    x.fillStyle = 'rgba(3, 14, 10, 0.44)';
-    x.fillRect(cx - tapeHalf, 26, tapeHalf * 2, 22);
     x.beginPath();
     x.rect(cx - tapeHalf, 6, tapeHalf * 2, 44);
     x.clip();
@@ -519,8 +522,6 @@ export class HudGlass {
     const tapeTop = cy - 110;
     const tapeBot = cy + 105;
     x.save();
-    x.fillStyle = 'rgba(3, 14, 10, 0.34)';
-    x.fillRect(tapeX - 26, tapeTop, 26, tapeBot - tapeTop);
     x.beginPath();
     x.rect(tapeX - 38, tapeTop, 42, tapeBot - tapeTop);
     x.clip();

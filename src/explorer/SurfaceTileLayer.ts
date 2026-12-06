@@ -353,17 +353,22 @@ const fragmentShader = /* glsl */ `
     vec3 light = mix(sunlit, vec3(1.0), uDaylight);
     col *= light;
 
-    // Subtle specular sheen on ocean/bay water and high-altitude sunlit snow
+    // GGX wind-wave ocean sun-glint with Toksvig pixel-footprint roughness & crystalline snow glint
     if (uHasRelief > 0.5 && uDaylight < 0.9) {
       vec3 V = normalize(cameraPosition - vWorldPosition);
       vec3 H = normalize(V + sunDir);
       float sunUp = smoothstep(-0.04, 0.18, dot(upW, sunDir));
       if (isWater > 0.05) {
         float fres = 0.02 + 0.98 * pow(1.0 - max(dot(upW, V), 0.0), 5.0);
-        float glint = pow(max(dot(upW, H), 0.0), 120.0) * 1.6;
-        col += (uHazeColor * 0.45 * fres + uSunTint * glint) * isWater * sunUp * (1.0 - uDaylight);
+        float pxW = clamp(length(fwidth(vDetailM)) * 0.00055, 0.0, 0.24);
+        float alphaW = clamp(0.08 + pxW, 0.08, 0.34);
+        float a2W = alphaW * alphaW;
+        float ndh = max(dot(upW, H), 0.0);
+        float den = (ndh * ndh) * (a2W - 1.0) + 1.0;
+        float ggx = (a2W / (3.14159265 * max(den * den, 1e-5))) * mix(0.24, 1.0, fres) * 0.24;
+        col += (uHazeColor * 0.48 * fres + uSunTint * (ggx + pow(ndh, 24.0) * 0.12)) * isWater * sunUp * (1.0 - uDaylight);
       } else if (colLum > 0.55 && vElevKm > 2.2) {
-        float snowSpec = pow(max(dot(N, H), 0.0), 48.0) * 0.22 * smoothstep(0.55, 0.8, colLum);
+        float snowSpec = pow(max(dot(N, H), 0.0), 48.0) * 0.26 * smoothstep(0.55, 0.8, colLum);
         col += uSunTint * snowSpec * sunUp * (1.0 - uDaylight);
       }
     }
@@ -426,7 +431,7 @@ export class SurfaceTileLayer {
   private shared = {
     uUnderlay: { value: 0 },
     uOpacity: { value: 1 },
-    uAmbient: { value: 0.07 },
+    uAmbient: { value: 0.055 },
     uDaylight: { value: 0 },
     uSunTint: { value: new THREE.Vector3(1, 1, 1) },
     uColorize: { value: 0 },

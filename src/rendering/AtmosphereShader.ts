@@ -66,6 +66,7 @@ const FRAG = /* glsl */ `
   uniform vec3 uAbsorb;
   uniform float uSunPower;
   uniform float uWeatherOvercast;
+  uniform float uIsEarth;
   varying vec3 vWorldPosition;
 
   float ign(vec2 p) {
@@ -134,23 +135,53 @@ const FRAG = /* glsl */ `
     float mu = dot(rd, sunDir);
     float phaseR = 3.0 / (16.0 * 3.14159265) * (1.0 + mu * mu);
     float g = uMieG;
-    float phaseM = 3.0 / (8.0 * 3.14159265) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+    float g2 = g * g;
+    float phaseCore = 3.0 / (8.0 * 3.14159265) * ((1.0 - g2) * (1.0 + mu * mu)) / ((2.0 + g2) * pow(max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
+    // Sharp forward solar aureole lobe blended with broad aerosol dust lobe
+    float gf = min(0.88, g + 0.11);
+    float gf2 = gf * gf;
+    float phaseFwd = 3.0 / (8.0 * 3.14159265) * ((1.0 - gf2) * (1.0 + mu * mu)) / ((2.0 + gf2) * pow(max(1.0 + gf2 - 2.0 * gf * mu, 1e-4), 1.5));
+    float phaseM = mix(phaseCore, phaseFwd, 0.34);
     vec3 inscatter = uSunPower * (sumR * uBetaR * phaseR + sumM * uBetaM * uMieTint * phaseM);
-    // Multiple scattering, approximated: single scattering alone paints a yellow band along the
-    // horizon at midday (the sunlight reaching a long, low path has lost its blue), but in the
-    // real sky that path is also lit by the whole sky above it, and the horizon is the pale,
-    // whitened colour of that world's own sky (blue-white on Earth, a warm white on Mars). Where
-    // the view crosses a lot of air with the Sun well up, the colour is drawn towards that,
-    // keeping its brightness; at sunrise and sunset the warm horizon stays
+    // Multiple scattering, approximated (Hillaire/Bruneton inspired): soft 2nd-order sky bounce
+    // fills twilight belts, shadows & horizon scattering smoothly.
     vec3 upHere = normalize(ro);
     float sunUpHere = dot(upHere, sunDir);
     float camAltKm = length(ro) - uRadius;
     float thick = 1.0 - exp(-(uBetaR.g * odView.x + uBetaM * odView.y) * 0.9);
-    float msK = thick * smoothstep(0.08, 0.35, sunUpHere) * 0.75;
+    float msK = thick * smoothstep(0.06, 0.35, sunUpHere) * 0.78;
     float inL = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
     vec3 skyTint = pow(uBetaR / max(max(uBetaR.r, uBetaR.g), uBetaR.b), vec3(0.15));
     skyTint /= dot(skyTint, vec3(0.2126, 0.7152, 0.0722));
     inscatter = mix(inscatter, inL * skyTint, msK);
+    // Warm crimson-magenta ozone belt glow right along deep dusk terminators
+    float termBand = exp(-pow((sunUpHere + 0.03) / 0.10, 2.0));
+    inscatter += uSunPower * sumR * uBetaR * (0.045 * termBand) * vec3(1.05, 0.62, 0.92);
+
+    // ISS Night Airglow Ribbon (~84-94 km atomic oxygen 557.7 nm emerald glow on dark night limb only)
+    if (uIsEarth > 0.5 && !hitsGround && t1 > t0) {
+      vec2 agHi = sphere(ro, rd, uRadius + 95.0);
+      vec2 agLo = sphere(ro, rd, uRadius + 83.0);
+      float s0 = max(t0, agHi.x);
+      float s1 = min(t1, agHi.y);
+      if (s1 > s0) {
+        float pathAirglow = s1 - s0;
+        if (agLo.y > agLo.x) {
+          float hole0 = max(s0, agLo.x);
+          float hole1 = min(s1, agLo.y);
+          if (hole1 > hole0) pathAirglow = max(0.0, pathAirglow - (hole1 - hole0));
+        }
+        float tMid = 0.5 * (s0 + s1);
+        vec3 pMid = ro + rd * tMid;
+        float sunAtLimb = dot(normalize(pMid), sunDir);
+        float nightLimb = smoothstep(-0.07, -0.26, sunAtLimb);
+        float shellH = length(pMid) - uRadius;
+        float bandProfile = exp(-pow((shellH - 89.0) / 4.2, 2.0));
+        float agIntensity = smoothstep(20.0, 180.0, pathAirglow) * bandProfile * nightLimb;
+        vec3 agColor = mix(vec3(0.10, 0.85, 0.42), vec3(0.82, 0.56, 0.18), smoothstep(140.0, 290.0, pathAirglow) * 0.22);
+        inscatter += agColor * agIntensity * 0.14;
+      }
+    }
 
     // Earth rain/snow/storm overcast sky deck when camera is inside the weather layer
     float belowCloud = 1.0 - smoothstep(6.0, 14.0, max(0.0, camAltKm));
@@ -223,6 +254,7 @@ export class AtmosphereShader {
         uAbsorb: { value: new THREE.Vector3(...air.absorption) },
         uSunPower: { value: ATMOSPHERE_SUN_POWER },
         uWeatherOvercast: planetName === 'Earth' ? SKY_OVERCAST : { value: 0 },
+        uIsEarth: { value: planetName === 'Earth' ? 1.0 : 0.0 },
       },
       vertexShader: VERT,
       fragmentShader: FRAG,

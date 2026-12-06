@@ -23,26 +23,28 @@ uniform float uAspect;
 uniform float uThreshold;
 varying vec2 vUv;
 void main() {
-  const int N = 40;
+  const int N = 48;
   vec2 d = (uSun - vUv) / float(N);
   float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   vec2 p = vUv + d * j;
-  float acc = 0.0;
+  vec3 acc = vec3(0.0);
   float decay = 1.0;
   for (int i = 0; i < N; i++) {
     p += d;
     if (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) break;
-    float sky = step(0.9999999, texture2D(tDepth, p).x);
-    float l = dot(texture2D(tDiffuse, p).rgb, vec3(0.2126, 0.7152, 0.0722));
-    // Only the Sun and the glare right round it feed the beams: a lower cut let every bright
-    // cloud and the whole sky pour light in, and the frame drowned in a white veil
-    acc += sky * clamp(l - uThreshold, 0.0, 6.0) * decay;
-    decay *= 0.955;
+    float sky = step(0.9999999, textureLod(tDepth, p, 0.0).x);
+    vec3 texel = textureLod(tDiffuse, p, 0.0).rgb;
+    float l = dot(texel, vec3(0.2126, 0.7152, 0.0722));
+    // Only the Sun and the bright aureole round it feed the shafts; preserve spectral warmth
+    float excess = clamp(l - uThreshold, 0.0, 8.0);
+    vec3 tint = mix(uCol, clamp(texel / max(l, 1e-4), vec3(0.4), vec3(1.4)), 0.35);
+    acc += tint * (sky * excess * decay);
+    decay *= 0.962;
   }
-  // Fades towards the frame's far side from the Sun
+  // Smooth falloff from the solar aureole across the sky
   float r = length((vUv - uSun) * vec2(uAspect, 1.0));
-  vec3 rays = uCol * (acc / float(N)) * exp(-r * 2.2) * uK;
-  gl_FragColor = vec4(rays, 1.0);
+  vec3 rays = (acc / float(N)) * exp(-r * 2.65) * uK;
+  gl_FragColor = vec4(max(rays, vec3(0.0)), 1.0);
 }`;
 
 const addFrag = /* glsl */ `
@@ -51,7 +53,14 @@ uniform sampler2D tRays;
 varying vec2 vUv;
 void main() {
   vec4 c = texture2D(tDiffuse, vUv);
-  gl_FragColor = vec4(c.rgb + texture2D(tRays, vUv).rgb, c.a);
+  vec2 px = 1.0 / max(vec2(textureSize(tRays, 0)), vec2(1.0));
+  // 5-tap cross filter melts radial raymarch stepping into silky atmospheric shafts
+  vec3 r = texture2D(tRays, vUv).rgb * 0.36
+         + texture2D(tRays, vUv + vec2(px.x * 1.5, 0.0)).rgb * 0.16
+         + texture2D(tRays, vUv - vec2(px.x * 1.5, 0.0)).rgb * 0.16
+         + texture2D(tRays, vUv + vec2(0.0, px.y * 1.5)).rgb * 0.16
+         + texture2D(tRays, vUv - vec2(0.0, px.y * 1.5)).rgb * 0.16;
+  gl_FragColor = vec4(c.rgb + r, c.a);
 }`;
 
 /** Records the scene's depth right after it is drawn (later passes read buffers without it). */
@@ -84,7 +93,7 @@ export class GodRaysPass extends Pass {
     this.enabled = false;
     this.needsSwap = true;
     this.mat = new THREE.ShaderMaterial({
-      uniforms: { tDiffuse: { value: null }, tDepth: { value: null }, uSun: { value: new THREE.Vector2(0.5, 0.5) }, uK: { value: 0 }, uCol: { value: new THREE.Color(1.0, 0.86, 0.66) }, uAspect: { value: 1 }, uThreshold: { value: 2.6 } },
+      uniforms: { tDiffuse: { value: null }, tDepth: { value: null }, uSun: { value: new THREE.Vector2(0.5, 0.5) }, uK: { value: 0 }, uCol: { value: new THREE.Color(1.0, 0.86, 0.66) }, uAspect: { value: 1 }, uThreshold: { value: 3.15 } },
       vertexShader: vert,
       fragmentShader: frag,
       depthTest: false,
@@ -104,7 +113,7 @@ export class GodRaysPass extends Pass {
     this.mat.uniforms.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5);
     // At full strength the beams washed the whole frame out round a low Sun: a film look keeps
     // them as shafts in the air, not a glow over everything
-    this.mat.uniforms.uK.value = k * 0.28;
+    this.mat.uniforms.uK.value = k * 0.20;
     this.mat.uniforms.uAspect.value = aspect;
   }
 

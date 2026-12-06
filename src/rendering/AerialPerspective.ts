@@ -145,26 +145,29 @@ uniform vec3 uMoonLight;
 uniform vec3 uMoonDir;
 uniform float uValleyFog;
 vec3 apSky(float sunUp) {
-  vec3 skyDay = vec3(0.42, 0.58, 0.86);
+  vec3 skyDay = vec3(0.32, 0.54, 0.88);
   vec3 skyLow = vec3(0.95, 0.58, 0.36);
   return mix(vec3(0.012, 0.018, 0.04), mix(skyLow, skyDay, smoothstep(0.02, 0.30, sunUp)), smoothstep(-0.14, 0.04, sunUp));
 }
 // col: the surface as lit; distKm: to the eye; hMeanKm: mean height of the path; haze: 1 clear air,
 // up to ~4.5 in poor visibility; toEye: unit vector from the point to the eye; sunDir: unit, to the
 // Sun; sunUp: the Sun's height (sine) at the point
-vec3 aerialPerspective(vec3 col, float distKm, float hMeanKm, float haze, vec3 toEye, vec3 sunDir, float sunUp) {
+// Simpson 3-point height-integrated optical density: pools mist inside deep valleys while peaks stay crisp!
+vec3 aerialPerspectiveEx(vec3 col, float distKm, float hCamKm, float hGndKm, float haze, vec3 toEye, vec3 sunDir, float sunUp) {
   float low = 1.0 - smoothstep(0.04, 0.36, sunUp);
   float lit = smoothstep(-0.12, 0.06, sunUp);
-  // Crisp real-world clear-sky Rayleigh + thin Mie aerosol scattering: preserves 60-160 km
-  // mountain & skyline visibility so 8,849 m peaks (Everest, Matterhorn) & cities feel truly 1:1 vast!
-  vec3 betaR = vec3(0.0046, 0.0108, 0.0265);
-  float betaM = (0.0042 + 0.0095 * haze) * (1.0 + 1.55 * low * lit);
+  vec3 betaR = vec3(0.0034, 0.0086, 0.0228);
+  float betaM = (0.0014 + 0.0038 * haze) * (1.0 + 1.35 * low * lit);
   float hM = mix(1.85, 1.0, low);
-  vec3 odR = distKm * betaR * exp(-hMeanKm / 8.0);
-  float odM = distKm * betaM * exp(-hMeanKm / hM);
-  // Exponential height-pooled valley fog (Yosemite clearing-storm mist + warm crepuscular Mie glow)
-  float fogPool = uValleyFog * exp(-max(hMeanKm, 0.0) / 0.85);
-  float odFog = distKm * fogPool * 0.22;
+  float h0 = max(hCamKm, 0.0);
+  float h1 = max(hGndKm, 0.0);
+  float hm = 0.5 * (h0 + h1);
+  float wR = (exp(-h0 / 8.0) + 4.0 * exp(-hm / 8.0) + exp(-h1 / 8.0)) / 6.0;
+  float wM = (exp(-h0 / hM) + 4.0 * exp(-hm / hM) + exp(-h1 / hM)) / 6.0;
+  float wF = (exp(-h0 / 0.85) + 4.0 * exp(-hm / 0.85) + exp(-h1 / 0.85)) / 6.0;
+  vec3 odR = distKm * betaR * wR;
+  float odM = distKm * betaM * wM;
+  float odFog = distKm * uValleyFog * wF * 0.22;
   vec3 od = odR + vec3(odM + odFog);
   vec3 trans = exp(-od);
   float mu = dot(-toEye, sunDir);
@@ -172,10 +175,13 @@ vec3 aerialPerspective(vec3 col, float distKm, float hMeanKm, float haze, vec3 t
   float hg = (1.0 - g * g) / (12.566 * pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5));
   vec3 sunC = mix(vec3(1.0, 0.6, 0.34), vec3(1.0, 0.95, 0.88), smoothstep(0.04, 0.4, sunUp));
   vec3 shareR = odR / max(od, vec3(1e-6));
-  vec3 aerosol = mix(vec3(0.66, 0.69, 0.74), vec3(0.96, 0.76, 0.58), low) * lit + uNightAir;
-  // Crepuscular Mie forward-scattering shaft glow through valley mist toward a low sun
-  float crepuscular = pow(max(mu, 0.0), 8.0) * (0.65 + 1.4 * fogPool) * lit;
-  vec3 inscat = mix(aerosol + sunC * (hg * 2.4 + crepuscular * 0.45) * lit, apSky(sunUp) * (0.7 + 0.3 * lit) + uNightAir * 0.8, shareR);
+  vec3 aerosol = mix(vec3(0.56, 0.66, 0.82), vec3(0.95, 0.74, 0.56), low) * lit + uNightAir;
+  float fogPoolMid = uValleyFog * wF;
+  float crepuscular = pow(max(mu, 0.0), 8.0) * (0.65 + 1.45 * fogPoolMid) * lit;
+  vec3 inscat = mix(aerosol + sunC * (hg * 2.4 + crepuscular * 0.48) * lit, apSky(sunUp) * (0.7 + 0.3 * lit) + uNightAir * 0.8, shareR);
   return col * trans + inscat * (1.0 - trans);
+}
+vec3 aerialPerspective(vec3 col, float distKm, float hMeanKm, float haze, vec3 toEye, vec3 sunDir, float sunUp) {
+  return aerialPerspectiveEx(col, distKm, hMeanKm, hMeanKm, haze, toEye, sunDir, sunUp);
 }
 `;

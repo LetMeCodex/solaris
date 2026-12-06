@@ -241,15 +241,19 @@ export class SagittariusAStar {
           return vec4(col * uExposure * edgeIn * edgeOut, alpha);
         }
 
-        // Sparse procedural sky, seen through the lens (only blended near the hole)
+        // Sparse stars + continuous warped galactic dust ribbon, seen through the lens (blended near hole)
         vec3 lensedSky(vec3 d) {
           vec3 a = abs(d);
           vec2 uv = a.x > a.y && a.x > a.z ? d.yz / a.x : (a.y > a.z ? d.xz / a.y : d.xy / a.z);
           vec2 cell = floor(uv * 180.0);
           float h = fract(sin(dot(cell + floor(d.xy * 3.0), vec2(12.9898, 78.233))) * 43758.5453);
           vec2 f = fract(uv * 180.0) - 0.5;
-          float star = h > 0.9995 ? exp(-dot(f, f) * 70.0) * (h - 0.9995) * 1200.0 : 0.0;
-          return vec3(star) * vec3(1.0, 0.92, 0.82);
+          float star = h > 0.9994 ? exp(-dot(f, f) * 70.0) * (h - 0.9994) * 1350.0 : 0.0;
+          // Warped galactic plane dust band streaks visibly into an Einstein ring arc near photon sphere
+          float band = exp(-pow((d.y * 0.85 + d.x * 0.35) / 0.22, 2.0));
+          float neb = fbm(d * 3.8 + vec3(1.4, -0.7, 2.1));
+          vec3 mw = vec3(0.24, 0.16, 0.11) * band * smoothstep(0.32, 0.82, neb);
+          return vec3(star) * vec3(1.0, 0.92, 0.82) + mw;
         }
 
         void main() {
@@ -275,9 +279,11 @@ export class SagittariusAStar {
           vec3 col = vec3(0.0);
           float alpha = 0.0;
           bool captured = false;
+          float minR = 1e9;
 
           for (int i = 0; i < MAX_STEPS; i++) {
             float r = length(pos);
+            minR = min(minR, r);
             if (r < uRs * 1.002) { captured = true; break; }
             if (r > uBoundingR * 1.001 && dot(pos, dir) > 0.0) break;
 
@@ -305,6 +311,13 @@ export class SagittariusAStar {
             pos = next;
             dir = ndir;
           }
+
+          // Razor-sharp luminous n=1 photon ring hugging the shadow boundary (critical impact b ~ 2.598 r_s)
+          float bc = 2.598076 * uRs;
+          float photonRing = exp(-abs(impact - bc) / (0.022 * uRs)) * smoothstep(1.95 * uRs, 1.50 * uRs, minR);
+          vec3 ringHue = mix(vec3(1.0, 0.70, 0.36), vec3(1.0, 0.95, 0.88), clamp(photonRing, 0.0, 1.0));
+          col += (1.0 - alpha * 0.65) * ringHue * photonRing * 1.15 * uExposure;
+          alpha = max(alpha, photonRing * 0.68);
 
           // Near the hole the real sky is replaced by a lensed one; further out it fades away
           float near = 1.0 - smoothstep(4.0 * uRs, 12.0 * uRs, impact);

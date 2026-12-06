@@ -91,10 +91,10 @@ interface CameraTargetPose {
 const EPOXY_REFLECTOR_SHADER = {
   name: 'SolarisHangarEpoxyReflector',
   uniforms: {
-    color: { value: new THREE.Color(0x9cb4cf) },
+    color: { value: new THREE.Color(0x7c8492) },
     tDiffuse: { value: null as THREE.Texture | null },
     textureMatrix: { value: new THREE.Matrix4() },
-    uFloorBase: { value: new THREE.Color(0x070a10) },
+    uFloorBase: { value: new THREE.Color(0x040508) },
     uWorldTint: { value: new THREE.Color(0x4ea8ff) },
     uSkinAccent: { value: new THREE.Color(0xff6218) },
     uFresnelMin: { value: 0.24 },
@@ -166,16 +166,28 @@ const EPOXY_REFLECTOR_SHADER = {
       float turntableBand = smoothstep(11.35, 11.0, r);
       float outerFade = 1.0 - smoothstep(15.2, 18.0, r);
 
-      // Reactive turntable perimeter ring harmonic + aft jet-blast thermal ripple + radial shockwave
+      // Subtle turntable hairline ring harmonic + aft afterburner shimmer + clean radial shockwave
       float gNorm = clamp((uGLoad - 1.0) / 8.0, 0.0, 1.0);
-      float ringHarmonic = exp(-pow((r - 11.12) / 0.36, 2.0)) * (0.35 + 0.45 * sin(uTime * 2.4 - atan(vLocalPos.y, vLocalPos.x) * 3.0) * 0.5 + 0.65 * uAfterburner + 0.45 * gNorm);
+      float ringHarmonic = exp(-pow((r - 11.12) / 0.28, 2.0)) * (0.14 + 0.14 * sin(uTime * 1.8 - atan(vLocalPos.y, vLocalPos.x) * 2.0) + 0.55 * uAfterburner + 0.35 * gNorm);
       float jetBlastWave = smoothstep(4.5, 13.5, vWorldPos.z) * exp(-(vWorldPos.x * vWorldPos.x) / 9.5) * uAfterburner * (0.65 + 0.35 * sin(vWorldPos.z * 2.2 - uTime * 14.0));
       float dPulse = length(vWorldPos.xz - uPulseOriginXZ) - uPulseAge * 20.0;
-      float pulseRing = exp(-dPulse * dPulse * 1.4) * exp(-uPulseAge * 1.25) * step(uPulseAge, 3.2);
+      float pulseRing = exp(-dPulse * dPulse * 1.6) * exp(-uPulseAge * 1.35) * step(uPulseAge, 3.0);
 
-      vec3 base = uFloorBase * (0.62 + 0.52 * poolGlow + 0.42 * uStudioBoost);
-      base += uWorldTint * (0.018 + 0.025 * poolGlow) * turntableBand;
-      base += mix(uWorldTint, uSkinAccent, 0.72) * (ringHarmonic * 0.14 + jetBlastWave * 0.32 + pulseRing * 0.52);
+      // Wet concrete slab expansion seams, industrial micro-grain & subtle amber nose-taxi guideline (frame_1.5s / frame_8.6s)
+      float apronNoise = fract(sin(dot(floor(vWorldPos.xz * 26.0), vec2(12.9898, 78.233))) * 43758.5453);
+      float concreteMicro = 0.88 + 0.12 * apronNoise;
+      vec2 slabGrid = abs(fract((vWorldPos.xz + vec2(2.4, 2.0)) / 4.8) - 0.5);
+      float slabSeam = smoothstep(0.492, 0.498, max(slabGrid.x, slabGrid.y));
+      float underJetPool = exp(-(vWorldPos.x * vWorldPos.x) / 9.5 - ((vWorldPos.z - 2.2) * (vWorldPos.z - 2.2)) / 24.0);
+      float centerLine = smoothstep(0.085, 0.032, abs(vWorldPos.x)) * smoothstep(13.5, 5.0, abs(vWorldPos.z)) * (1.0 - smoothstep(0.015, 0.032, abs(vWorldPos.x)) * 0.15);
+
+      vec3 base = uFloorBase * (0.72 + 0.58 * poolGlow + 0.34 * uStudioBoost) * concreteMicro;
+      base *= 1.0 - slabSeam * 0.28;
+      base += vec3(0.018, 0.020, 0.025) * poolGlow * turntableBand * concreteMicro;
+      base += vec3(0.075, 0.048, 0.012) * centerLine * (0.42 + 0.35 * turntableBand);
+      base += uWorldTint * (0.002 + 0.006 * poolGlow) * turntableBand;
+      base += uSkinAccent * underJetPool * (0.022 + 0.065 * uAfterburner);
+      base += mix(uWorldTint, uSkinAccent, 0.85) * (ringHarmonic * 0.035 + jetBlastWave * 0.28 + pulseRing * 0.42);
 
       vec3 col = base + refl * fresnel * color * mix(0.96, 1.12, uStudioBoost);
       col *= mix(0.76, 1.0, outerFade);
@@ -185,7 +197,7 @@ const EPOXY_REFLECTOR_SHADER = {
 };
 
 const WORLD_PALETTE_ACCENT: Record<string, { hex: number; mist: number; mistOp: number; rim: number }> = {
-  Earth: { hex: 0x62b6ff, mist: 0x3b86d6, mistOp: 0.14, rim: 2.6 },
+  Earth: { hex: 0x62b6ff, mist: 0x263242, mistOp: 0.055, rim: 2.3 },
   Mars: { hex: 0xff8d52, mist: 0xd96b38, mistOp: 0.18, rim: 2.5 },
   Venus: { hex: 0xffd070, mist: 0xe8af4a, mistOp: 0.22, rim: 2.7 },
   Titan: { hex: 0xff9a38, mist: 0xd97324, mistOp: 0.24, rim: 2.5 },
@@ -193,7 +205,7 @@ const WORLD_PALETTE_ACCENT: Record<string, { hex: number; mist: number; mistOp: 
   Jupiter: { hex: 0xf0ad78, mist: 0xc98455, mistOp: 0.14, rim: 2.5 },
   Uranus: { hex: 0x72ebe4, mist: 0x4bc2bd, mistOp: 0.16, rim: 2.5 },
   Neptune: { hex: 0x5292ff, mist: 0x346cd6, mistOp: 0.16, rim: 2.6 },
-  Observatory: { hex: 0x99b8ff, mist: 0x2a3b68, mistOp: 0.03, rim: 2.1 },
+  Observatory: { hex: 0x99b8ff, mist: 0x161d2b, mistOp: 0.025, rim: 2.0 },
 };
 
 function computeWorldMood(worldId: string): WorldMood {
@@ -213,7 +225,7 @@ function computeWorldMood(worldId: string): WorldMood {
   }
   const mist = new THREE.Color(pal.mist);
   const accent = rim.clone().lerp(new THREE.Color(0xffffff), 0.18);
-  const floorTint = rim.clone().lerp(new THREE.Color(0x8bb6e8), 0.35);
+  const floorTint = rim.clone().lerp(new THREE.Color(0x3a404c), 0.82);
   return {
     rimColor: rim,
     mistColor: mist,
@@ -282,6 +294,7 @@ export class HangarStudio {
   private reflector!: Reflector;
   private reflectionBackdrop!: THREE.Mesh;
   private reflectionBackdropMat!: THREE.MeshBasicMaterial;
+  private fwdStormBackdrop!: THREE.Group;
   private overheadRoofGroup = new THREE.Group();
   private softboxMats: THREE.MeshBasicMaterial[] = [];
   private worldAccentMats: THREE.MeshBasicMaterial[] = [];
@@ -319,6 +332,7 @@ export class HangarStudio {
   private readonly surfacesScratch = createJetSurfaceState();
   private readonly rendererRef: THREE.WebGLRenderer | null;
   private eqChockMat!: THREE.MeshStandardMaterial;
+  private eqChockStripeMat!: THREE.MeshStandardMaterial;
   private eqRubberMat!: THREE.MeshStandardMaterial;
   private eqSteelMat!: THREE.MeshStandardMaterial;
   private eqCartMat!: THREE.MeshStandardMaterial;
@@ -370,66 +384,78 @@ export class HangarStudio {
 
     const es = new THREE.Scene();
     const bgCol = hero
-      ? new THREE.Color(0x05070c).lerp(mood.mistColor, 0.08)
-      : new THREE.Color(0x222630).lerp(mood.mistColor, 0.05);
+      ? new THREE.Color(0x05070c)
+      : new THREE.Color(0x1e2128);
     es.background = bgCol;
 
-    const domeGeo = new THREE.SphereGeometry(24, 24, 16);
-    const domeMat = new THREE.MeshBasicMaterial({
-      color: bgCol.clone().multiplyScalar(hero ? 1.35 : 1.75),
+    // HDR Studio Softbox & Automotive Atelier PMREM Sphere: continuous soft-edged light-formers
+    // wrap cleanly across sculpted intakes, spine curves, & gold-iridescent canopy with zero hard seams.
+    const hdrDomeGeo = new THREE.SphereGeometry(24, 48, 32);
+    const hdrDomeMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
-    });
-    es.add(new THREE.Mesh(domeGeo, domeMat));
+      uniforms: {
+        uHero: { value: hero ? 1.0 : 0.0 },
+        uObservatory: { value: worldId === 'Observatory' ? 1.0 : 0.0 },
+        uAccent: { value: mood.accentColor.clone() },
+        uRim: { value: mood.rimColor.clone() },
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uHero;
+        uniform float uObservatory;
+        uniform vec3 uAccent;
+        uniform vec3 uRim;
+        varying vec3 vDir;
+        void main() {
+          vec3 d = normalize(vDir);
+          float h = d.y;
+          // Studio backdrop base gradient (rich obsidian floor bounce -> satin dark ceiling)
+          vec3 studioBase = mix(
+            mix(vec3(0.06, 0.07, 0.09), vec3(0.025, 0.03, 0.045), smoothstep(-0.3, 0.4, h)),
+            mix(vec3(0.18, 0.20, 0.24), vec3(0.12, 0.14, 0.18), smoothstep(-0.3, 0.5, h)),
+            1.0 - uHero
+          );
+          // 3 soft-feathered overhead linear studio softboxes (sculpt fuselage chines cleanly!)
+          float topMask = smoothstep(0.35, 0.88, h);
+          float stripC = exp(-pow(d.x / 0.14, 2.0)) * exp(-pow((h - 0.82) / 0.22, 2.0));
+          float stripL = exp(-pow((d.x + 0.54) / 0.13, 2.0)) * exp(-pow((h - 0.68) / 0.25, 2.0));
+          float stripR = exp(-pow((d.x - 0.54) / 0.13, 2.0)) * exp(-pow((h - 0.68) / 0.25, 2.0));
+          float softboxes = (stripC * 1.45 + (stripL + stripR) * 1.10) * topMask * mix(1.22, 1.08, uHero);
+          vec3 boxCol = mix(vec3(1.0, 0.98, 0.95), vec3(0.96, 0.98, 1.0), 0.35) * softboxes * 2.2;
 
-    const stripGeo = new THREE.PlaneGeometry(20, 2.2);
-    const stripMat = new THREE.MeshBasicMaterial({
-      color: hero
-        ? new THREE.Color(1.55, 1.58, 1.64)
-        : new THREE.Color(1.75, 1.78, 1.84),
-      side: THREE.DoubleSide,
-    });
-    for (const sx of [-6.5, 0, 6.5]) {
-      const s = new THREE.Mesh(stripGeo, stripMat);
-      s.position.set(sx, 11.8, 0);
-      s.rotation.x = Math.PI / 2;
-      es.add(s);
-    }
+          // Broad side rim cyclorama scrims + faint world-mood horizon scatter
+          float sideScrim = exp(-pow((abs(d.x) - 0.92) / 0.24, 2.0)) * exp(-pow((h - 0.14) / 0.28, 2.0));
+          vec3 sideCol = mix(vec3(0.85, 0.88, 0.94), uAccent, 0.08) * sideScrim * mix(1.35, 0.55, uHero);
 
-    const sidePanelGeo = new THREE.PlaneGeometry(18, 4.6);
-    const sideMat = new THREE.MeshBasicMaterial({
-      color: hero
-        ? new THREE.Color(0.32, 0.36, 0.44).lerp(mood.rimColor, 0.25)
-        : new THREE.Color(1.15, 1.18, 1.24).lerp(mood.accentColor, 0.10),
-      side: THREE.DoubleSide,
-    });
-    for (const sx of [-16, 16]) {
-      const p = new THREE.Mesh(sidePanelGeo, sideMat);
-      p.position.set(sx, 4.0, 0);
-      p.rotation.y = sx > 0 ? -Math.PI / 2 : Math.PI / 2;
-      es.add(p);
-    }
+          // Grazing world-tinted horizon ribbon + aft silhouette kicker
+          float hz = exp(-pow((h - 0.04) / 0.16, 2.0));
+          vec3 rimTint = mix(vec3(0.18, 0.22, 0.28), uRim, 0.28);
+          vec3 aftRim = rimTint * hz * (0.28 + 0.45 * smoothstep(0.2, 0.95, d.z));
 
-    // World atmosphere planetary arc reflected cleanly down the fuselage & wings
-    const backMat = new THREE.MeshBasicMaterial({
-      color: hero
-        ? mood.rimColor.clone().multiplyScalar(0.78)
-        : mood.rimColor.clone().lerp(new THREE.Color(0xffffff), 0.30).multiplyScalar(0.72),
-      side: THREE.DoubleSide,
-    });
-    const back = new THREE.Mesh(new THREE.PlaneGeometry(26, 10), backMat);
-    back.position.set(0, 5.2, 16);
-    back.rotation.y = Math.PI;
-    es.add(back);
+          // Observatory starlight micro-specks for crisp diamond canopy & metallic sheen
+          vec3 obsStars = vec3(0.0);
+          if (uObservatory > 0.5 && h > -0.1) {
+            vec2 sp = floor(d.xz / max(abs(d.y) + 0.25, 0.25) * 32.0);
+            float sh = fract(sin(dot(sp, vec2(127.1, 311.7))) * 43758.5453);
+            if (sh > 0.978) obsStars = vec3(0.95, 0.97, 1.0) * (sh - 0.978) * 110.0;
+          }
 
-    const rt = pmrem.fromScene(es, 0.042);
-    domeGeo.dispose();
-    domeMat.dispose();
-    stripGeo.dispose();
-    stripMat.dispose();
-    sidePanelGeo.dispose();
-    sideMat.dispose();
-    back.geometry.dispose();
-    backMat.dispose();
+          vec3 col = studioBase + boxCol + sideCol + aftRim + obsStars;
+          gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+        }
+      `,
+    });
+    es.add(new THREE.Mesh(hdrDomeGeo, hdrDomeMat));
+
+    const rt = pmrem.fromScene(es, 0.032);
+    hdrDomeGeo.dispose();
+    hdrDomeMat.dispose();
     pmrem.dispose();
 
     this.worldEnvCache.set(key, rt);
@@ -604,17 +630,17 @@ export class HangarStudio {
     }
     this.camera.updateMatrixWorld();
 
-    // Hide overhead ceiling baffles during high overhead top-planform inspection
-    this.overheadRoofGroup.visible = camY < 13.0;
+    // Hide overhead ceiling baffles and side roof haunches during high-angle or top-planform inspection
+    this.overheadRoofGroup.visible = camY < 9.2;
 
-    // Subtle animated specular sweep + ceiling highlight pulse so glossy clearcoat feels alive continuously!
-    const sweepWave = Math.sin(timeSec * 0.48);
-    const baseKeyX = this.state.lighting === 'hero' ? -12 : -8;
-    this.keyLight.position.x = baseKeyX + sweepWave * 3.4;
+    // Subtle specular gallery key sweep + balanced softbox pulse (positioned high-center to prevent wing-root glare)
+    const sweepWave = Math.sin(timeSec * 0.42);
+    const baseKeyX = this.state.lighting === 'hero' ? -5.5 : -2.5;
+    this.keyLight.position.x = baseKeyX + sweepWave * (this.state.lighting === 'hero' ? 1.8 : 0.6);
     for (let i = 0; i < this.softboxMats.length; i++) {
-      const stripPulse = 0.86 + 0.14 * Math.sin(timeSec * 1.1 - i * 0.85);
-      const baseMul = this.state.lighting === 'hero' ? 2.0 : 2.35;
-      this.softboxMats[i].color.setRGB(baseMul * stripPulse, (baseMul + 0.1) * stripPulse, (baseMul + 0.25) * stripPulse);
+      const stripPulse = 0.94 + 0.06 * Math.sin(timeSec * 0.9 - i * 0.85);
+      const baseMul = this.state.lighting === 'hero' ? 1.30 : 1.38;
+      this.softboxMats[i].color.setRGB(baseMul * stripPulse, baseMul * 0.98 * stripPulse, baseMul * 0.95 * stripPulse);
     }
 
     // Update live aircraft preview + epoxy reflector deck uniforms
@@ -629,10 +655,19 @@ export class HangarStudio {
       reflMat.uniforms.uPulseAge.value = this.floorPulseAge;
     }
 
-    this.abGlowLight.intensity = ab > 0.02 ? 2.5 + ab * 26.0 : 0.25;
-    this.abGlowLight.color.setRGB(1.0, 0.42 + 0.34 * ab, 0.1 + 0.25 * ab);
-    const abPosZ = this.state.airframe === 'su30' ? 8.2 : 6.4;
-    this.abGlowLight.position.set(0, this.state.airframe === 'su30' ? 1.7 : 1.4, abPosZ);
+    const isMyth = this.state.skin === 'myth_sovereign';
+    this.abGlowLight.intensity = ab > 0.02
+      ? (isMyth ? 3.5 + ab * 26.0 : 2.5 + ab * 26.0)
+      : (isMyth ? 3.4 : 0.25);
+    if (isMyth) {
+      this.abGlowLight.color.setRGB(0.48 + 0.14 * ab, 0.22 + 0.18 * ab, 1.0);
+    } else {
+      this.abGlowLight.color.setRGB(1.0, 0.42 + 0.34 * ab, 0.1 + 0.25 * ab);
+    }
+    const abPosZ = isMyth && ab <= 0.02
+      ? (this.state.airframe === 'su30' ? 1.6 : 0.8)
+      : (this.state.airframe === 'su30' ? 8.2 : 6.4);
+    this.abGlowLight.position.set(0, isMyth && ab <= 0.02 ? 0.55 : (this.state.airframe === 'su30' ? 1.7 : 1.4), abPosZ);
 
     if (this.activeModel) {
       const s = this.surfacesScratch;
@@ -747,12 +782,12 @@ export class HangarStudio {
       this.groundShadowMesh.position.set(0, 0.006, 0.5);
     }
 
-    this.rebuildGroundEquipment(id, anchors);
+    this.rebuildGroundEquipment(anchors);
     this.activeModel = model;
     this.snapGearOnNextUpdate = true;
   }
 
-  private rebuildGroundEquipment(id: 'su30' | 'gripen', anchors: AirframeAnchors): void {
+  private rebuildGroundEquipment(anchors: AirframeAnchors): void {
     while (this.chockRigGroup.children.length > 0) {
       const ch = this.chockRigGroup.children[0];
       this.chockRigGroup.remove(ch);
@@ -764,6 +799,7 @@ export class HangarStudio {
     }
 
     const chockMat = this.eqChockMat;
+    const chockStripeMat = this.eqChockStripeMat;
     const rubberMat = this.eqRubberMat;
     const steelMat = this.eqSteelMat;
     const cartMat = this.eqCartMat;
@@ -778,73 +814,34 @@ export class HangarStudio {
       ];
       for (const ws of wheelSpots) {
         for (const dir of [-1, 1] as const) {
-          const wedge = new THREE.Mesh(new THREE.BoxGeometry(ws.width, 0.14, 0.2), chockMat);
-          wedge.position.set(ws.pos.x, 0.07, ws.pos.z + dir * (ws.rad + 0.09));
-          wedge.rotation.x = dir * -0.22;
+          // Beveled tactical chock prism with amber visibility end-cap strips flush against tire patch
+          const chockGeo = new THREE.CylinderGeometry(0.095, 0.095, ws.width, 3);
+          chockGeo.rotateZ(Math.PI / 2);
+          const wedge = new THREE.Mesh(chockGeo, chockMat);
+          wedge.position.set(ws.pos.x, 0.062, ws.pos.z + dir * (ws.rad + 0.068));
+          wedge.rotation.x = dir * 0.18;
           wedge.castShadow = true;
           wedge.receiveShadow = true;
           this.chockRigGroup.add(wedge);
 
-          const pad = new THREE.Mesh(new THREE.BoxGeometry(ws.width * 1.04, 0.03, 0.24), rubberMat);
-          pad.position.set(ws.pos.x, 0.015, ws.pos.z + dir * (ws.rad + 0.1));
+          const stripeGeo = new THREE.BoxGeometry(ws.width * 0.22, 0.025, 0.048);
+          for (const sx of [-ws.width * 0.34, ws.width * 0.34]) {
+            const stripe = new THREE.Mesh(stripeGeo, chockStripeMat);
+            stripe.position.set(ws.pos.x + sx, 0.115, ws.pos.z + dir * (ws.rad + 0.068));
+            this.chockRigGroup.add(stripe);
+          }
+
+          const pad = new THREE.Mesh(new THREE.BoxGeometry(ws.width * 1.04, 0.018, 0.19), rubberMat);
+          pad.position.set(ws.pos.x, 0.009, ws.pos.z + dir * (ws.rad + 0.07));
           this.chockRigGroup.add(pad);
         }
       }
     }
 
-    // Ground Power Unit (GPU) + service cart parked off the 11.45 m turntable on the starboard-forward perimeter apron
-    const cartX = id === 'su30' ? 13.8 : 11.8;
-    const cartZ = id === 'su30' ? -11.5 : -9.0;
-    const cart = new THREE.Group();
-    cart.position.set(cartX, 0, cartZ);
-    cart.rotation.y = -0.52;
-
-    const body = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.92, 2.3), cartMat);
-    body.position.y = 0.64;
-    body.castShadow = true;
-    body.receiveShadow = true;
-    const bumper = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.12, 2.42), steelMat);
-    bumper.position.y = 0.22;
-    const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.26), screenMat);
-    panel.position.set(-0.785, 0.78, 0.35);
-    panel.rotation.y = -Math.PI / 2;
-    panel.userData.noAO = true;
-    cart.add(body, bumper, panel);
-
-    for (const wx of [-0.65, 0.65]) {
-      for (const wz of [-0.75, 0.75]) {
-        const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.12, 14), rubberMat);
-        wheel.rotation.z = Math.PI / 2;
-        wheel.position.set(wx, 0.18, wz);
-        wheel.castShadow = true;
-        cart.add(wheel);
-      }
-    }
-    this.chockRigGroup.add(cart);
-
-    // Compact dark aerospace maintenance stand parked off the 11.45 m turntable on the port-forward perimeter apron
-    const standX = id === 'su30' ? -13.6 : -11.6;
-    const standZ = id === 'su30' ? -10.5 : -8.5;
-    const stand = new THREE.Group();
-    stand.position.set(standX, 0, standZ);
-    stand.rotation.y = 0.48;
-    const base = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 1.75), steelMat);
-    base.position.y = 0.08;
-    const deck = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.06, 1.18), cartMat);
-    deck.position.set(0, 1.28, -0.15);
-    deck.castShadow = true;
-    const deckRim = new THREE.Mesh(new THREE.BoxGeometry(1.04, 0.03, 1.22), steelMat);
-    deckRim.position.set(0, 1.24, -0.15);
-    stand.add(base, deck, deckRim);
-    for (const sx of [-0.45, 0.45]) {
-      for (const sz of [-0.66, 0.36]) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 1.24, 8), steelMat);
-        post.position.set(sx, 0.68, sz);
-        post.castShadow = true;
-        stand.add(post);
-      }
-    }
-    this.chockRigGroup.add(stand);
+    // Ground Power Unit (GPU) & maintenance prop omitted from showroom floor so jet sculpture reads museum-pure
+    void cartMat;
+    void steelMat;
+    void screenMat;
   }
 
   // ------------------------------------------------------------------ 3D Hangar architecture
@@ -853,45 +850,58 @@ export class HangarStudio {
     this.keyLight = new THREE.DirectionalLight(0xf6f9ff, 2.7);
     this.keyLight.position.set(-11, 16, -12);
     this.keyLight.castShadow = perf.settings.shadowMap > 0;
-    const sm = Math.max(512, perf.settings.shadowMap || 1024);
+    const sm = Math.max(2048, perf.settings.shadowMap || 2048);
     this.keyLight.shadow.mapSize.set(sm, sm);
     const sc = this.keyLight.shadow.camera;
-    sc.left = -15;
-    sc.right = 15;
-    sc.top = 15;
-    sc.bottom = -15;
-    sc.near = 2;
-    sc.far = 48;
+    sc.left = -12;
+    sc.right = 12;
+    sc.top = 12;
+    sc.bottom = -12;
+    sc.near = 3;
+    sc.far = 42;
     sc.updateProjectionMatrix();
-    this.keyLight.shadow.bias = -0.0002;
-    this.keyLight.shadow.normalBias = 0.035;
-    this.keyLight.shadow.radius = 2.4;
+    this.keyLight.shadow.bias = -0.0014;
+    this.keyLight.shadow.normalBias = 0.14;
+    this.keyLight.shadow.radius = 4.2;
     this.scene.add(this.keyLight);
 
     this.rimLight = new THREE.DirectionalLight(0x62b6ff, 1.6);
     this.rimLight.position.set(10, 12, 24);
     this.scene.add(this.rimLight);
 
-    this.fillHemi = new THREE.HemisphereLight(0xa3c2e0, 0x161c26, 0.9);
+    // Dual balanced warm-neutral gallery aft rims + center-port nozzle kicker so BOTH bronze AL-31FP nozzles gleam clearly
+    const aftStudioRim = new THREE.DirectionalLight(0xf6efe4, 1.24);
+    aftStudioRim.position.set(-13, 11, 17);
+    const tailPortRim = new THREE.DirectionalLight(0xf6efe4, 1.12);
+    tailPortRim.position.set(12, 8.5, 19);
+    const lowNozzleRim = new THREE.DirectionalLight(0xfff0dd, 1.02);
+    lowNozzleRim.position.set(-3.8, 2.2, 22.0);
+    this.scene.add(aftStudioRim, tailPortRim, lowNozzleRim);
+
+    this.fillHemi = new THREE.HemisphereLight(0xf2ede4, 0x262523, 0.9);
     this.scene.add(this.fillHemi);
 
-    this.underFillL = new THREE.PointLight(0xd9e8ff, 1.6, 26, 1.2);
-    this.underFillL.position.set(-5.2, 0.65, 0.2);
-    this.underFillR = new THREE.PointLight(0xd9e8ff, 1.6, 26, 1.2);
-    this.underFillR.position.set(5.2, 0.65, 0.2);
-    this.abGlowLight = new THREE.PointLight(0xff7a2a, 0.25, 22, 1.5);
+    // Move bounce fill lights slightly forward outboard to wash lower nose cheek cleanly in warm neutral tones
+    this.underFillL = new THREE.PointLight(0xf6f3ee, 0.82, 42, 1.55);
+    this.underFillL.position.set(-11.5, 1.6, -3.8);
+    this.underFillR = new THREE.PointLight(0xf6f3ee, 0.82, 42, 1.55);
+    this.underFillR.position.set(11.5, 1.6, -3.8);
+    this.abGlowLight = new THREE.PointLight(0xff7a2a, 0.20, 22, 1.5);
     this.abGlowLight.position.set(0, 1.7, 8.2);
     this.scene.add(this.underFillL, this.underFillR, this.abGlowLight);
   }
 
   private buildArchitecture(): void {
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x141922, roughness: 0.62, metalness: 0.62 });
-    const ribMat = new THREE.MeshStandardMaterial({ color: 0x1d2431, roughness: 0.45, metalness: 0.78 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0x2a3342, roughness: 0.42, metalness: 0.75 });
-    const cautionMat = new THREE.MeshStandardMaterial({ color: 0xd49626, roughness: 0.48, metalness: 0.25 });
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x12151c, roughness: 0.64, metalness: 0.58 });
+    const ribMat = new THREE.MeshStandardMaterial({ color: 0x1a1f29, roughness: 0.46, metalness: 0.76 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x252c38, roughness: 0.42, metalness: 0.74 });
+    // Muted architectural anodized bronze trim (no loud yellow stripes bleeding behind right HUD dock)
+    const cautionMat = new THREE.MeshStandardMaterial({ color: 0x2b2824, roughness: 0.52, metalness: 0.55 });
     const grilleMat = new THREE.MeshStandardMaterial({ color: 0x090c11, roughness: 0.78, metalness: 0.45 });
-    this.eqChockMat = new THREE.MeshStandardMaterial({ color: 0xe29a1e, roughness: 0.45, metalness: 0.2 });
-    this.eqRubberMat = new THREE.MeshStandardMaterial({ color: 0x15181d, roughness: 0.9, metalness: 0.05 });
+    // Graphite-steel aerospace wheel chocks with muted safety amber end-cap trim for clear wheel contact framing
+    this.eqChockMat = new THREE.MeshStandardMaterial({ color: 0x353944, roughness: 0.44, metalness: 0.55 });
+    this.eqChockStripeMat = new THREE.MeshStandardMaterial({ color: 0xc28a2e, roughness: 0.38, metalness: 0.35 });
+    this.eqRubberMat = new THREE.MeshStandardMaterial({ color: 0x181a1f, roughness: 0.85, metalness: 0.10 });
     this.eqSteelMat = new THREE.MeshStandardMaterial({ color: 0x3b424d, roughness: 0.48, metalness: 0.72 });
     this.eqCartMat = new THREE.MeshStandardMaterial({ color: 0x1c222c, roughness: 0.55, metalness: 0.58 });
     this.eqScreenMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.25, 1.5, 2.2) });
@@ -902,6 +912,7 @@ export class HangarStudio {
       cautionMat,
       grilleMat,
       this.eqChockMat,
+      this.eqChockStripeMat,
       this.eqRubberMat,
       this.eqSteelMat,
       this.eqCartMat,
@@ -926,7 +937,7 @@ export class HangarStudio {
       textureWidth: reflRes,
       textureHeight: reflRes,
       clipBias: 0.003,
-      color: 0xb2c6de,
+      color: 0x7c8492,
       multisample: 0,
       shader: EPOXY_REFLECTOR_SHADER,
     });
@@ -937,7 +948,7 @@ export class HangarStudio {
 
     // Hidden world-glow strip rendered ONLY inside Reflector pass so outside planet atmosphere mirrors onto epoxy floor
     this.reflectionBackdropMat = track(
-      new THREE.MeshBasicMaterial({ color: 0x5599dd, side: THREE.DoubleSide }),
+      new THREE.MeshBasicMaterial({ color: 0x181c24, side: THREE.DoubleSide }),
     );
     this.reflectionBackdrop = new THREE.Mesh(
       track(new THREE.PlaneGeometry(42, 16)),
@@ -1013,24 +1024,9 @@ export class HangarStudio {
       this.scene.add(puck);
     }
 
-    // 6. Aft Exhaust Blast Trench Grate behind tail nozzles (+Z)
-    const trenchGroup = new THREE.Group();
-    trenchGroup.position.set(0, 0.005, 13.6);
-    const trenchBed = new THREE.Mesh(track(new THREE.BoxGeometry(6.6, 0.02, 7.2)), grilleMat);
-    trenchGroup.add(trenchBed);
-    const louverGeo = track(new THREE.BoxGeometry(6.2, 0.045, 0.12));
-    for (let i = -14; i <= 14; i++) {
-      const louver = new THREE.Mesh(louverGeo, ribMat);
-      louver.position.set(0, 0.015, i * 0.24);
-      louver.rotation.x = -0.35;
-      trenchGroup.add(louver);
-    }
-    for (const sx of [-3.35, 3.35]) {
-      const rail = new THREE.Mesh(track(new THREE.BoxGeometry(0.16, 0.03, 7.4)), cautionMat);
-      rail.position.set(sx, 0.012, 0);
-      trenchGroup.add(rail);
-    }
-    this.scene.add(trenchGroup);
+    // 6. Aft Exhaust Blast Trench Grate omitted so circular museum turntable reads seamless from top & Mars views
+    void grilleMat;
+    void cautionMat;
 
     // 7. Vaulted Aerospace Rib Trusses, Side Acoustic Walls & Recessed Vent Grilles
     const bayHalfW = 24.5;
@@ -1057,9 +1053,9 @@ export class HangarStudio {
       this.overheadRoofGroup.add(beam);
     }
 
-    // Side knee-walls, upper wall cladding & recessed ventilation grilles
+    // Side knee-walls, upper wall cladding & recessed ventilation grilles (tall upper wall seals corner slit cleanly)
     const lowerWallGeo = track(new THREE.BoxGeometry(0.6, 2.2, 49));
-    const upperWallGeo = track(new THREE.BoxGeometry(0.55, 6.8, 49));
+    const upperWallGeo = track(new THREE.BoxGeometry(0.55, 8.8, 49));
     const stripeGeo = track(new THREE.BoxGeometry(0.68, 0.16, 49));
     const ventFrameGeo = track(new THREE.BoxGeometry(0.3, 2.1, 4.6));
     const ventSlatGeo = track(new THREE.BoxGeometry(0.36, 0.08, 4.3));
@@ -1070,7 +1066,7 @@ export class HangarStudio {
       lw.position.set(xWall, 1.1, 0);
       lw.receiveShadow = true;
       const uw = new THREE.Mesh(upperWallGeo, wallMat);
-      uw.position.set(xWall, 5.6, 0);
+      uw.position.set(xWall, 6.6, 0);
       const stripe = new THREE.Mesh(stripeGeo, cautionMat);
       stripe.position.set(xWall - side * 0.06, 2.25, 0);
       this.scene.add(lw, uw, stripe);
@@ -1080,21 +1076,21 @@ export class HangarStudio {
       purlin.position.set(xWall - side * 0.6, 9.0, 0);
       this.scene.add(purlin);
 
-      // Recessed backlit ventilation grilles along each bay
+      // Muted architectural wall louver bays (zero distracting white horizontal blinds behind canopy)
+      const mutedSlatMat = track(new THREE.MeshStandardMaterial({ color: 0x0e1116, roughness: 0.82, metalness: 0.35 }));
       for (const vz of [-10.2, 2.8, 15.8]) {
         const ventBg = new THREE.Mesh(ventFrameGeo, grilleMat);
         ventBg.position.set(xWall - side * 0.25, 4.4, vz);
         this.scene.add(ventBg);
 
-        const glowMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.35, 0.9, 1.5) }));
-        this.worldAccentMats.push(glowMat);
-        const ventStrip = new THREE.Mesh(track(new THREE.BoxGeometry(0.12, 0.09, 4.3)), glowMat);
+        const glowMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.08, 0.14, 0.22) }));
+        const ventStrip = new THREE.Mesh(track(new THREE.BoxGeometry(0.12, 0.06, 4.3)), glowMat);
         ventStrip.position.set(xWall - side * 0.34, 5.55, vz);
         ventStrip.userData.noAO = true;
         this.scene.add(ventStrip);
 
         for (let k = -3; k <= 3; k++) {
-          const slat = new THREE.Mesh(ventSlatGeo, trimMat);
+          const slat = new THREE.Mesh(ventSlatGeo, mutedSlatMat);
           slat.position.set(xWall - side * 0.35, 4.4 + k * 0.24, vz);
           slat.rotation.z = side * 0.32;
           this.scene.add(slat);
@@ -1108,30 +1104,26 @@ export class HangarStudio {
       const sr = new THREE.Mesh(sideRoofGeo, wallMat);
       sr.position.set(side * 18.0, 12.4, 0);
       sr.rotation.z = side * 0.58;
-      this.scene.add(sr);
+      this.overheadRoofGroup.add(sr);
     }
 
     const centerBaffle = new THREE.Mesh(track(new THREE.BoxGeometry(22, 0.35, 49)), wallMat);
     centerBaffle.position.set(0, 14.9, 0);
     this.overheadRoofGroup.add(centerBaffle);
 
-    // Parallel Overhead Linear LED Softbox Light Fixtures (mirrored vividly on turntable floor!)
-    const housingGeo = track(new THREE.BoxGeometry(0.75, 0.26, 26));
-    const diffuserGeo = track(new THREE.PlaneGeometry(0.58, 25.4));
-    for (const sx of [-9.2, -4.6, 0, 4.6, 9.2]) {
+    // Broad diffused Pagani-atelier overhead softbox skylights — ALL inside overheadRoofGroup so Top Planform stays pure!
+    const housingGeo = track(new THREE.BoxGeometry(1.85, 0.20, 22));
+    const diffuserGeo = track(new THREE.PlaneGeometry(1.65, 21.4));
+    for (const sx of [-7.5, 0, 7.5]) {
       const housing = new THREE.Mesh(housingGeo, trimMat);
       housing.position.set(sx, 12.8, -0.5);
-      const sm = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(2.9, 3.1, 3.4) }));
+      const sm = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.38, 1.35, 1.30) }));
       this.softboxMats.push(sm);
       const diffuser = new THREE.Mesh(diffuserGeo, sm);
       diffuser.rotation.x = Math.PI / 2;
-      diffuser.position.set(sx, 12.66, -0.5);
+      diffuser.position.set(sx, 12.68, -0.5);
       diffuser.userData.noAO = true;
-      if (Math.abs(sx) < 6.0) {
-        this.overheadRoofGroup.add(housing, diffuser);
-      } else {
-        this.scene.add(housing, diffuser);
-      }
+      this.overheadRoofGroup.add(housing, diffuser);
     }
     this.scene.add(this.overheadRoofGroup);
 
@@ -1163,25 +1155,20 @@ export class HangarStudio {
     aftLintel.position.set(0, 14.2, aftZ);
     this.scene.add(aftSill, aftLintel);
 
-    // Subtle energy/armoured glass pane across the panoramic airlock (lets live planet shine right through)
+    // Open panoramic airlock aperture (no translucent screen across stars/planet to prevent env/noise streaking)
     this.airlockGlassMat = track(
       new THREE.MeshPhysicalMaterial({
         color: 0xaad4ff,
         transparent: true,
-        opacity: 0.04,
+        opacity: 0.0,
         roughness: 0.06,
         metalness: 0.1,
         depthWrite: false,
         side: THREE.DoubleSide,
       }),
     );
-    const glassPane = new THREE.Mesh(track(new THREE.PlaneGeometry(43.0, 12.8)), this.airlockGlassMat);
-    glassPane.position.set(0, 6.8, aftZ);
-    glassPane.userData.noAO = true;
-    glassPane.renderOrder = 2;
-    this.scene.add(glassPane);
 
-    // 9. Forward Launch Aperture at -Z (z = -24.8 m) with retracted blast-gate leaves
+    // 9. Forward Launch Aperture at -Z (z = -24.8 m) with retracted blast-gate leaves & Earth stormy bay sky portal
     const fwdZ = -24.8;
     const leafGeo = track(new THREE.BoxGeometry(7.2, 12.4, 1.8));
     for (const side of [-1, 1] as const) {
@@ -1196,9 +1183,50 @@ export class HangarStudio {
       gateGlow.userData.noAO = true;
       this.scene.add(gateGlow);
     }
-    const fwdLintel = new THREE.Mesh(track(new THREE.BoxGeometry(48, 2.6, 2.2)), ribMat);
-    fwdLintel.position.set(0, 14.2, fwdZ);
+
+    const fwdLintel = new THREE.Mesh(track(new THREE.BoxGeometry(48, 3.2, 2.2)), ribMat);
+    fwdLintel.position.set(0, 13.8, fwdZ);
     this.scene.add(fwdLintel);
+
+    // Overcast dusk sky & tarmac horizon framing the open Earth hangar bay door in aft views (frame_8.6s)
+    this.fwdStormBackdrop = new THREE.Group();
+    this.fwdStormBackdrop.position.set(0, 0, fwdZ - 2.6);
+    const stormSkyMat = track(
+      new THREE.ShaderMaterial({
+        uniforms: {},
+        vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `
+          varying vec2 vUv;
+          float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+          float vnoise(vec2 p) {
+            vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+            return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), u.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), u.x), u.y);
+          }
+          void main() {
+            float y = vUv.y;
+            float cloud = vnoise(vec2(vUv.x * 5.2, y * 3.8)) * 0.62 + vnoise(vec2(vUv.x * 11.5 + 1.7, y * 8.4)) * 0.38;
+            vec3 horizon = vec3(0.068, 0.082, 0.108);
+            vec3 overcast = vec3(0.038, 0.046, 0.064);
+            vec3 cloudHighlight = vec3(0.11, 0.128, 0.160);
+            vec3 col = mix(horizon, overcast, smoothstep(0.15, 0.85, y));
+            col = mix(col, cloudHighlight, smoothstep(0.45, 0.88, cloud) * smoothstep(0.12, 0.72, y) * 0.55);
+            float groundFog = 1.0 - smoothstep(0.0, 0.14, y);
+            col = mix(col, vec3(0.025, 0.030, 0.042), groundFog * 0.75);
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+        depthWrite: false,
+      }),
+    );
+    const stormSkyMesh = new THREE.Mesh(track(new THREE.PlaneGeometry(36, 15)), stormSkyMat);
+    stormSkyMesh.position.set(0, 6.4, 0);
+    stormSkyMesh.userData.noAO = true;
+    const bayWindowRowGeo = track(new THREE.BoxGeometry(36, 0.18, 0.25));
+    const mullion = new THREE.Mesh(bayWindowRowGeo, wallMat);
+    mullion.position.set(0, 1.6, 0.2);
+    this.fwdStormBackdrop.visible = this.state.world.toLowerCase() === 'earth';
+    this.fwdStormBackdrop.add(stormSkyMesh, mullion);
+    this.scene.add(this.fwdStormBackdrop);
 
     // 10. World-Adaptive Atmospheric Deck Mist Ring
     const mistTex = track(this.createMistRingTexture());
@@ -1241,63 +1269,32 @@ export class HangarStudio {
       ctx.restore();
     };
 
-    ring(11.12, 'rgba(226, 158, 42, 0.72)', 5);
-    ring(10.85, 'rgba(116, 198, 255, 0.34)', 2.5, [28, 18]);
-    ring(8.2, 'rgba(255, 255, 255, 0.14)', 2, [16, 22]);
-    ring(5.2, 'rgba(116, 198, 255, 0.16)', 1.5);
+    // Minimalist Haute-Horlogerie single hairline dial ring + cardinal micro-ticks + subtle centerline nose taxi guide
+    ring(11.12, 'rgba(218, 178, 108, 0.26)', 2.2);
 
-    // Degree tick marks around outer turntable ring
-    for (let deg = 0; deg < 360; deg += 5) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(205, 152, 62, 0.32)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 10.9 * pxPerM);
+    ctx.lineTo(cx, cy + 10.9 * pxPerM);
+    ctx.stroke();
+    ctx.restore();
+
+    for (let deg = 0; deg < 360; deg += 15) {
       const a = (deg * Math.PI) / 180;
-      const major = deg % 30 === 0;
-      const mid = deg % 15 === 0;
-      const r0 = (major ? 10.35 : mid ? 10.58 : 10.72) * pxPerM;
-      const r1 = 10.95 * pxPerM;
-      ctx.strokeStyle = major ? 'rgba(245, 248, 255, 0.65)' : 'rgba(160, 190, 220, 0.32)';
-      ctx.lineWidth = major ? 3 : 1.5;
+      const major = deg % 45 === 0;
+      const r0 = (major ? 10.72 : 10.88) * pxPerM;
+      const r1 = 11.02 * pxPerM;
+      ctx.strokeStyle = major ? 'rgba(240, 236, 226, 0.34)' : 'rgba(180, 185, 196, 0.16)';
+      ctx.lineWidth = major ? 2 : 1;
       ctx.beginPath();
       ctx.moveTo(cx + Math.sin(a) * r0, cy + Math.cos(a) * r0);
       ctx.lineTo(cx + Math.sin(a) * r1, cy + Math.cos(a) * r1);
       ctx.stroke();
     }
 
-    // Nose-to-tail tactical alignment axis (note canvas Y down corresponds to +Z on rotated floor)
-    ctx.strokeStyle = 'rgba(226, 158, 42, 0.55)';
-    ctx.lineWidth = 4;
-    ctx.setLineDash([26, 18]);
-    ctx.beginPath();
-    ctx.moveTo(cx, cy - 10.4 * pxPerM);
-    ctx.lineTo(cx, cy + 10.4 * pxPerM);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Forward nose alignment chevron (-Z => -Y in canvas)
-    ctx.strokeStyle = 'rgba(116, 198, 255, 0.65)';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(cx - 0.85 * pxPerM, cy - 7.8 * pxPerM);
-    ctx.lineTo(cx, cy - 9.0 * pxPerM);
-    ctx.lineTo(cx + 0.85 * pxPerM, cy - 7.8 * pxPerM);
-    ctx.stroke();
-
-    // Aft jet-blast danger arc (+Z => +Y in canvas)
-    ctx.save();
-    ctx.strokeStyle = 'rgba(232, 92, 46, 0.68)';
-    ctx.lineWidth = 6;
-    ctx.setLineDash([18, 14]);
-    ctx.beginPath();
-    ctx.arc(cx, cy, 9.6 * pxPerM, Math.PI * 0.28, Math.PI * 0.72);
-    ctx.stroke();
-    ctx.restore();
-
-    // Crisp bay callouts
-    ctx.fillStyle = 'rgba(225, 234, 246, 0.44)';
-    ctx.font = '700 24px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('SOLARIS HANGAR · BAY 01', cx, cy - 9.45 * pxPerM);
-    ctx.fillStyle = 'rgba(232, 162, 54, 0.56)';
-    ctx.font = '700 20px "JetBrains Mono", monospace';
-    ctx.fillText('CAUTION · JET BLAST CORRIDOR', cx, cy + 9.25 * pxPerM);
+    // Minimalist Swiss compass ring ticks cleanly framing the turntable (zero overlapping floor typography!)
 
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -1337,22 +1334,27 @@ export class HangarStudio {
 
   private applyWorldMood(worldId: string): void {
     const mood = computeWorldMood(worldId);
-    this.rimLight.color.copy(mood.rimColor);
+    // Keep rim light champagne-neutral (cool silver on Observatory) so Mars never flares wings or washes obsidian brown
+    const rimNeutral = worldId === 'observatory' ? 0xbdd6ff : 0xf4ede4;
+    this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(rimNeutral), 0.78);
     this.rimLight.intensity =
-      this.state.lighting === 'hero' ? mood.rimIntensity : mood.rimIntensity * 0.75;
+      this.state.lighting === 'hero' ? mood.rimIntensity * 0.14 : mood.rimIntensity * 0.12;
 
     this.deckMistMat.color.copy(mood.mistColor);
     this.deckMistMat.opacity =
-      this.state.lighting === 'hero' ? mood.mistOpacity : mood.mistOpacity * 0.5;
+      this.state.lighting === 'hero' ? mood.mistOpacity * 0.24 : mood.mistOpacity * 0.16;
 
     this.airlockGlassMat.color.copy(mood.accentColor);
-    this.reflectionBackdropMat.color.copy(mood.rimColor).multiplyScalar(0.85);
+    this.reflectionBackdropMat.color.copy(mood.rimColor).multiplyScalar(0.14).lerp(new THREE.Color(0x0b0e14), 0.55);
+    if (this.fwdStormBackdrop) {
+      this.fwdStormBackdrop.visible = worldId.toLowerCase() === 'earth';
+    }
 
     for (const m of this.worldAccentMats) {
-      m.color.copy(mood.accentColor).multiplyScalar(1.15);
+      m.color.copy(mood.accentColor).multiplyScalar(0.55);
     }
     for (const m of this.airlockTrimMats) {
-      m.color.copy(mood.accentColor).multiplyScalar(0.45);
+      m.color.copy(mood.accentColor).multiplyScalar(0.24);
     }
 
     const reflMat = this.reflector.material as THREE.ShaderMaterial;
@@ -1369,30 +1371,40 @@ export class HangarStudio {
 
   private applyLightingPreset(preset: HangarLightingPreset): void {
     const mood = computeWorldMood(this.state.world);
+    const isObs = this.state.world === 'observatory';
+    const isMars = this.state.world === 'mars';
     const reflMat = this.reflector.material as THREE.ShaderMaterial;
     if (preset === 'hero') {
-      this.keyLight.position.set(-12, 13.5, -13);
-      this.keyLight.color.setHex(0xf4f8ff);
-      this.keyLight.intensity = 1.45;
-      this.rimLight.intensity = mood.rimIntensity * 0.34;
-      this.fillHemi.color.copy(mood.rimColor).lerp(new THREE.Color(0x9fbce0), 0.55);
-      this.fillHemi.groundColor.setHex(0x161b25);
-      this.fillHemi.intensity = 0.68;
-      this.underFillL.intensity = 0.95;
-      this.underFillR.intensity = 0.95;
-      for (const sm of this.softboxMats) sm.color.setRGB(1.9, 2.0, 2.15);
+      // Soft high-center gallery key prevents port LERX white clip while illuminating nose & canopy cleanly
+      this.keyLight.position.set(-5.5, 18.0, -9.0);
+      this.keyLight.color.setHex(0xfffaf2);
+      this.keyLight.intensity = isMars ? 0.84 : isObs ? 0.78 : 0.86;
+      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xf4ede4), 0.78);
+      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.24 : isMars ? 0.10 : 0.14);
+      this.fillHemi.color.copy(mood.rimColor).lerp(new THREE.Color(0xf2ede4), 0.95);
+      this.fillHemi.groundColor.setHex(0x282725);
+      this.fillHemi.intensity = 0.80;
+      this.underFillL.color.setHex(0xf6f3ee);
+      this.underFillR.color.setHex(0xf6f3ee);
+      this.underFillL.intensity = 0.68;
+      this.underFillR.intensity = 0.68;
+      for (const sm of this.softboxMats) sm.color.setRGB(1.04, 1.02, 0.99);
       if (reflMat.uniforms?.uStudioBoost) reflMat.uniforms.uStudioBoost.value = 0.0;
     } else {
-      this.keyLight.position.set(-8, 17, -11);
-      this.keyLight.color.setHex(0xffffff);
-      this.keyLight.intensity = 1.68;
-      this.rimLight.intensity = mood.rimIntensity * 0.30;
-      this.fillHemi.color.setHex(0xf4f8ff);
-      this.fillHemi.groundColor.setHex(0x465062);
-      this.fillHemi.intensity = 1.15;
-      this.underFillL.intensity = 1.48;
-      this.underFillR.intensity = 1.48;
-      for (const sm of this.softboxMats) sm.color.setRGB(2.15, 2.25, 2.38);
+      // Centered overhead Studio lighting keeps TOP PLANFORM evenly lit left-to-right & alabaster never clips
+      this.keyLight.position.set(-2.5, 19.0, -4.5);
+      this.keyLight.color.setHex(0xfffcf8);
+      this.keyLight.intensity = 0.94;
+      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xf4ede4), 0.78);
+      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.20 : 0.12);
+      this.fillHemi.color.setHex(0xf4f1eb);
+      this.fillHemi.groundColor.setHex(0x3a3936);
+      this.fillHemi.intensity = 0.76;
+      this.underFillL.color.setHex(0xf8f6f2);
+      this.underFillR.color.setHex(0xf8f6f2);
+      this.underFillL.intensity = 0.78;
+      this.underFillR.intensity = 0.78;
+      for (const sm of this.softboxMats) sm.color.setRGB(1.12, 1.10, 1.06);
       if (reflMat.uniforms?.uStudioBoost) reflMat.uniforms.uStudioBoost.value = 1.0;
     }
     if (this.rendererRef && this.state.active) {
@@ -1423,19 +1435,19 @@ export class HangarStudio {
         };
       case 'nozzle':
         return {
-          theta: -Math.PI * 0.14,
-          phi: THREE.MathUtils.degToRad(82),
-          dist: su ? 7.8 : 6.0,
-          target: new THREE.Vector3(0, su ? 1.75 : 1.4, su ? 6.1 : 4.7),
-          fov: 44,
+          theta: -Math.PI * 0.20,
+          phi: THREE.MathUtils.degToRad(74),
+          dist: su ? 10.4 : 7.4,
+          target: new THREE.Vector3(su ? -1.05 : -0.35, su ? 1.50 : 1.35, su ? 6.25 : 4.75),
+          fov: 45,
         };
       case 'cockpit':
         return {
-          theta: -Math.PI * 0.78,
-          phi: THREE.MathUtils.degToRad(81),
-          dist: su ? 6.9 : 5.4,
-          target: new THREE.Vector3(0, su ? 2.55 : 1.85, su ? -6.4 : -4.4),
-          fov: 38,
+          theta: -Math.PI * 0.73,
+          phi: THREE.MathUtils.degToRad(77.5),
+          dist: su ? 8.8 : 6.6,
+          target: new THREE.Vector3(0, su ? 2.15 : 1.65, su ? -7.4 : -5.0),
+          fov: 40,
         };
       case 'orbit':
         return {
@@ -1446,20 +1458,27 @@ export class HangarStudio {
           fov: 43,
         };
       case 'three_quarter':
-      default:
+      default: {
+        const st = this.state.lighting === 'studio';
         return {
-          theta: -Math.PI * 0.84,
-          phi: THREE.MathUtils.degToRad(84.5),
-          dist: su ? 18.8 : 13.6,
-          target: new THREE.Vector3(su ? -0.5 : -0.3, su ? 1.45 : 1.25, su ? -2.8 : -1.2),
-          fov: 43,
+          theta: st ? -Math.PI * 0.68 : -Math.PI * 0.77,
+          phi: THREE.MathUtils.degToRad(st ? 58.0 : 76.5),
+          dist: su ? (st ? 22.0 : 23.8) : (st ? 15.8 : 16.8),
+          target: new THREE.Vector3(su ? -0.15 : -0.10, su ? 0.68 : 0.65, su ? -2.35 : -0.75),
+          fov: 42,
         };
+      }
     }
   }
 
   private snapCameraToPreset(preset: HangarCameraPreset, immediate: boolean): void {
     const p = this.presetPose(preset);
-    this.targetTheta = p.theta;
+    let nextTheta = p.theta;
+    if (!immediate) {
+      while (nextTheta - this.curTheta > Math.PI) nextTheta -= Math.PI * 2;
+      while (nextTheta - this.curTheta < -Math.PI) nextTheta += Math.PI * 2;
+    }
+    this.targetTheta = nextTheta;
     this.targetPhi = p.phi;
     this.targetDist = p.dist;
     this.targetAim.copy(p.target);

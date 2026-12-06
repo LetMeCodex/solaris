@@ -283,10 +283,17 @@ export class PlanetFactory {
             if (ringTexCol.a < 0.02) discard;
 
             vec3 sunDir = normalize(uSunWorld - vWorldPosition);
+            vec3 viewDir = normalize(cameraPosition - vWorldPosition);
             vec3 normal = normalize(vWorldNormal);
 
-            // Double-sided lighting: sunlight illuminates ring from both top and bottom
-            float lightDot = max(0.12, abs(dot(normal, sunDir)));
+            // Icy phase scattering: bright opposition backscatter + warm translucent forward scatter
+            float muV = dot(-viewDir, sunDir);
+            float backOpp = pow(max(0.0, -muV), 6.0) * 0.28;
+            float fwdIce = pow(max(0.0, muV), 5.0) * 0.45 * (1.0 - ringTexCol.a * 0.5);
+            float lightDot = max(0.16, abs(dot(normal, sunDir)) * 0.85 + 0.15);
+
+            // Fine icy radial optical ringlets shimmer
+            float ringlets = 0.94 + 0.06 * sin(vUv.x * 260.0);
 
             // Analytical spherical shadow cast by Saturn's globe onto its rings:
             vec3 saturnToSun = normalize(uSunWorld - saturnCenter);
@@ -302,11 +309,11 @@ export class PlanetFactory {
               shadowFactor = smoothstep(saturnRadius * 0.985, saturnRadius * 1.015, distToAxis);
             }
 
-            // Direct sunlight + soft ambient for dark-side silhouette visibility
-            vec3 directIllum = vec3(1.0, 0.97, 0.90) * 1.85 * lightDot * shadowFactor;
-            vec3 ambientIllum = vec3(0.045, 0.048, 0.06);
+            // Direct sunlight + phase scatter + soft ambient for dark-side silhouette visibility
+            vec3 directIllum = vec3(1.0, 0.97, 0.90) * (1.75 * lightDot + backOpp + fwdIce) * shadowFactor;
+            vec3 ambientIllum = vec3(0.038, 0.042, 0.056);
 
-            vec3 color = ringTexCol.rgb * (directIllum + ambientIllum);
+            vec3 color = ringTexCol.rgb * ringlets * (directIllum + ambientIllum);
             gl_FragColor = vec4(color, ringTexCol.a * 0.96);
 
             #include <tonemapping_fragment>

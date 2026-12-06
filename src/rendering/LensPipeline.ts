@@ -5,7 +5,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
-import { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
+import { FullScreenQuad, Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
@@ -108,30 +108,30 @@ export const LENS_PROFILES: Record<LensProfileName, LensProfile> = {
   cinematic: {
     name: 'cinematic',
     label: 'Cinematic',
-    distortion: 0.1,
+    distortion: 0.010,
     fisheyeMask: 0,
-    chromatic: 0.0035,
-    edgeBlur: 2.2,
-    vignette: 0.42,
-    grain: 0.016,
+    chromatic: 0.00045,
+    edgeBlur: 0.0,
+    vignette: 0.14,
+    grain: 0.0020,
     shutter: 0,
-    bloomStrength: 0.4,
-    bloomRadius: 0.55,
-    bloomThreshold: 0.9,
+    bloomStrength: 0.22,
+    bloomRadius: 0.34,
+    bloomThreshold: 1.42,
   },
   fisheye: {
     name: 'fisheye',
     label: 'Fisheye',
-    distortion: 0.55,
+    distortion: 0.52,
     fisheyeMask: 1.12,
-    chromatic: 0.007,
-    edgeBlur: 4.5,
-    vignette: 0.6,
-    grain: 0.03,
+    chromatic: 0.0055,
+    edgeBlur: 3.6,
+    vignette: 0.56,
+    grain: 0.024,
     shutter: 0,
-    bloomStrength: 0.48,
-    bloomRadius: 0.6,
-    bloomThreshold: 0.88,
+    bloomStrength: 0.44,
+    bloomRadius: 0.58,
+    bloomThreshold: 0.95,
   },
   clean: {
     name: 'clean',
@@ -212,9 +212,9 @@ const LensShader = {
     varying vec2 vUv;
 
     float hash(vec2 p) {
-      p = fract(p * vec2(123.34, 456.21));
-      p += dot(p, p + 45.32);
-      return fract(p.x * p.y);
+      vec3 q = fract(vec3(p.xyx) * 0.1031);
+      q += dot(q, q.yzx + 33.33);
+      return fract((q.x + q.y) * q.z);
     }
 
     // Lateral chromatic aberration: red focuses slightly outside, blue slightly inside
@@ -236,13 +236,13 @@ const LensShader = {
       //    edges, so the horizon bows harder and harder the further out it runs. The angle off
       //    axis is theta(rho) = atan(k rho) + a max(rho - r0, 0)^2; the scene was rendered
       //    rectilinear and wider, so its point for that angle is tan(theta) / tan(half fov).
-      vec2 ps;
-      if (uProj > 0.5) {
+      vec2 psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
+      vec2 ps = psBarrel;
+      if (uProj > 0.001) {
         float rho = length(p);
         float th = min(atan(uProjK * rho) + uProjA * pow(max(rho - uProjR0, 0.0), 2.0), 1.53);
-        ps = rho > 1e-5 ? p * (tan(th) / (uSrcTan * rho)) : p * (uProjK / uSrcTan);
-      } else {
-        ps = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
+        vec2 psProj = rho > 1e-5 ? p * (tan(th) / (uSrcTan * rho)) : p * (uProjK / uSrcTan);
+        ps = mix(psBarrel, psProj, clamp(uProj, 0.0, 1.0));
       }
       vec2 uv = ps / (vec2(aspect, 1.0) * 2.0) + 0.5;
 
@@ -322,15 +322,193 @@ const LensShader = {
         color *= 1.0 - edge * smoothstep(0.45, 1.0, red) * 0.45;
       }
 
-      // 6. Grain, strongest in the mid-tones like film
+      // 6. Grain, triangular-PDF float-safe cinema response strongest in the mid-tones
       float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-      float n = hash(vUv * uResolution + fract(uTime * 37.0) * 91.7) - 0.5;
+      float n1 = hash(gl_FragCoord.xy + fract(uTime * 37.0) * 91.7);
+      float n2 = hash(gl_FragCoord.xy + vec2(41.0, 19.0) + fract(uTime * 53.0) * 73.1);
+      float n = (n1 + n2) - 1.0;
       color += n * uGrain * (0.35 + 0.65 * (1.0 - abs(luma * 2.0 - 1.0)));
 
       gl_FragColor = vec4(max(color, 0.0), 1.0);
     }
   `,
 };
+
+/**
+ * Physical HDR optical lens flare: 9-tap depth+luminance occlusion around the Sun, 6-blade
+ * aperture diffraction starburst, subtle horizontal anamorphic streak, and multi-coated iris
+ * chromatic ghosts. Runs in linear HDR before Bloom & AgX OutputPass.
+ */
+class OpticalFlarePass extends Pass {
+  public depthSource: () => THREE.Texture | null = () => null;
+  private quad: FullScreenQuad;
+  private mat: THREE.ShaderMaterial;
+  // Half-size depthless buffer avoids sampling tDepth while Composer's framebuffer holds it attached
+  private flareTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+  private addMat: THREE.ShaderMaterial;
+  private addQuad: FullScreenQuad;
+
+  constructor() {
+    super();
+    this.enabled = false;
+    this.needsSwap = true;
+    this.mat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null as THREE.Texture | null },
+        tDepth: { value: null as THREE.Texture | null },
+        uSun: { value: new THREE.Vector3(0.5, 0.5, 0) }, // uv, strength
+        uAspect: { value: 1 },
+        uAnamorphic: { value: 0.45 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform sampler2D tDepth;
+        uniform vec3 uSun;
+        uniform float uAspect;
+        uniform float uAnamorphic;
+        varying vec2 vUv;
+
+        void main() {
+          float strength = uSun.z;
+          if (strength <= 0.002) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          vec2 sUv = uSun.xy;
+          // 9-tap solar visibility: open sky depth (>= 0.999998) OR blinding HDR photosphere
+          // counts as visible; planet limbs / mountain ridges / aircraft hulls block it cleanly.
+          float vis = 0.0;
+          for (int i = 0; i < 9; i++) {
+            vec2 off = vec2(0.0);
+            if (i > 0) {
+              float a = float(i - 1) * 0.78539816;
+              off = vec2(cos(a) / max(uAspect, 0.5), sin(a)) * 0.013;
+            }
+            vec2 q = sUv + off;
+            if (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0) {
+              float d = textureLod(tDepth, q, 0.0).x;
+              vec3 c = textureLod(tDiffuse, q, 0.0).rgb;
+              float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+              float openSky = step(0.999998, d) * smoothstep(0.15, 1.2, lum);
+              float hdrSun = smoothstep(2.0, 4.0, lum);
+              vis += max(openSky, hdrSun);
+            }
+          }
+          vis /= 9.0;
+          if (vis <= 0.003) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          // Off-screen edge fade so the flare dies gracefully as the Sun leaves frame
+          vec2 edgeD = max(vec2(0.0) - sUv, sUv - vec2(1.0));
+          float onScreen = 1.0 - smoothstep(0.0, 0.25, max(edgeD.x, edgeD.y));
+          float k = strength * vis * onScreen;
+
+          vec2 asp = vec2(uAspect, 1.0);
+          vec2 p = (vUv - 0.5) * asp;
+          vec2 sp = (sUv - 0.5) * asp;
+          vec2 d = p - sp;
+          float r = length(d);
+          float ang = atan(d.y, d.x);
+
+          // 1. Tight optical veil + Mie aureole glow (kept tight so horizon clouds stay crisp and high-contrast)
+          vec3 sunTint = vec3(1.0, 0.94, 0.84);
+          vec3 flare = sunTint * (exp(-r * 10.0) * 0.11 + exp(-r * 3.8) * 0.015);
+
+          // 2. Crisp 6-blade Hasselblad-style aperture diffraction starburst
+          float hex = pow(abs(cos(ang * 3.0 + 0.26)), 38.0) * 0.85
+                    + pow(abs(cos(ang * 6.0 + 0.26)), 88.0) * 0.35;
+          float coreMask = smoothstep(0.004, 0.032, r) * exp(-r * 3.8);
+          flare += mix(sunTint, vec3(0.92, 0.96, 1.0), clamp(r * 2.2, 0.0, 1.0)) * hex * coreMask * 0.38;
+
+          // 3. Restrained horizontal anamorphic lens streak (thin & spectral, never cheesy)
+          float streakY = exp(-abs(d.y) * 95.0);
+          float streakX = exp(-abs(d.x) * 3.2) * (1.0 - smoothstep(0.0, 0.02, abs(d.x)) * 0.3);
+          vec3 streakCol = mix(vec3(0.42, 0.72, 1.0), sunTint, exp(-abs(d.x) * 8.0));
+          flare += streakCol * streakY * streakX * 0.24 * uAnamorphic;
+
+          // 4. Multi-coated optical iris ghosts along axis opposite screen center
+          vec2 axis = -sp;
+          for (int i = 0; i < 4; i++) {
+            float fi = float(i);
+            float t = 0.62 + fi * 0.48;
+            float sz = (0.022 + fi * 0.016) * (0.85 + 0.15 * sin(fi * 2.1));
+            vec2 gp = sp + axis * t;
+            float gd = length(p - gp);
+            float disc = smoothstep(sz, sz * 0.68, gd);
+            float rim = exp(-pow((gd - sz * 0.92) / max(sz * 0.14, 0.002), 2.0));
+            vec3 gc = i == 0 ? vec3(0.32, 0.88, 0.72)
+                    : i == 1 ? vec3(0.95, 0.62, 0.28)
+                    : i == 2 ? vec3(0.45, 0.68, 1.0)
+                    :          vec3(0.82, 0.42, 0.96);
+            flare += gc * (disc * 0.018 + rim * 0.028);
+          }
+
+          gl_FragColor = vec4(max(flare * k, vec3(0.0)), 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.quad = new FullScreenQuad(this.mat);
+    this.addMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null as THREE.Texture | null },
+        tFlare: { value: this.flareTarget.texture },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform sampler2D tFlare;
+        varying vec2 vUv;
+        void main() {
+          vec4 c = texture2D(tDiffuse, vUv);
+          gl_FragColor = vec4(c.rgb + texture2D(tFlare, vUv).rgb, c.a);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.addQuad = new FullScreenQuad(this.addMat);
+  }
+
+  public setSize(width: number, height: number): void {
+    this.flareTarget.setSize(Math.max(1, Math.round(width / 2)), Math.max(1, Math.round(height / 2)));
+  }
+
+  public set(ndcX: number, ndcY: number, strength: number, aspect: number, anamorphic: number): void {
+    this.mat.uniforms.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5, Math.max(0, strength));
+    this.mat.uniforms.uAspect.value = aspect;
+    this.mat.uniforms.uAnamorphic.value = anamorphic;
+  }
+
+  public render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {
+    this.mat.uniforms.tDiffuse.value = readBuffer.texture;
+    this.mat.uniforms.tDepth.value = this.depthSource() ?? readBuffer.depthTexture;
+    renderer.setRenderTarget(this.flareTarget);
+    this.quad.render(renderer);
+    this.addMat.uniforms.tDiffuse.value = readBuffer.texture;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.addQuad.render(renderer);
+  }
+
+  public dispose(): void {
+    this.mat.dispose();
+    this.quad.dispose();
+    this.addMat.dispose();
+    this.addQuad.dispose();
+    this.flareTarget.dispose();
+  }
+}
 
 /**
  * Post-processing chain of the observation camera:
@@ -385,6 +563,7 @@ const ActionCamShader = {
     uResolution: { value: new THREE.Vector2(1, 1) },
     uTime: { value: 0 },
     uVibration: { value: 0 },
+    uAmount: { value: 1 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -395,24 +574,28 @@ const ActionCamShader = {
     uniform vec2 uResolution;
     uniform float uTime;
     uniform float uVibration;
+    uniform float uAmount;
     varying vec2 vUv;
     void main() {
+      vec3 orig = texture2D(tDiffuse, vUv).rgb;
+      if (uAmount < 0.001) { gl_FragColor = vec4(orig, 1.0); return; }
       // Rolling shutter: each row was read a little later, so vibration shears the frame
       vec2 uv = vUv;
-      uv.x += uVibration * 0.0022 * sin(uv.y * 14.0 + uTime * 61.0) * sin(uTime * 23.0);
+      uv.x += uVibration * uAmount * 0.0018 * sin(uv.y * 14.0 + uTime * 61.0) * sin(uTime * 23.0);
       vec2 px = 1.0 / uResolution;
       vec3 c = texture2D(tDiffuse, uv).rgb;
       // In-camera sharpening (unsharp mask)
       vec3 blur = (texture2D(tDiffuse, uv + vec2(px.x, 0.0)).rgb + texture2D(tDiffuse, uv - vec2(px.x, 0.0)).rgb +
                    texture2D(tDiffuse, uv + vec2(0.0, px.y)).rgb + texture2D(tDiffuse, uv - vec2(0.0, px.y)).rgb) * 0.25;
-      c += (c - blur) * 0.55;
+      c += (c - blur) * 0.48;
       // Vivid profile: S-curve contrast and saturation, slightly cool shadows and warm highlights
       c = clamp(c, 0.0, 1.0);
-      c = c * c * (3.0 - 2.0 * c) * 0.55 + c * 0.45;
+      c = c * c * (3.0 - 2.0 * c) * 0.45 + c * 0.55;
       float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-      c = mix(vec3(l), c, 1.22);
-      c += vec3(-0.012, 0.0, 0.016) * (1.0 - l) + vec3(0.02, 0.008, -0.012) * l;
-      gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+      c = mix(vec3(l), c, 1.18);
+      c += vec3(-0.010, 0.0, 0.014) * (1.0 - l) + vec3(0.018, 0.007, -0.010) * l;
+      vec3 outCol = mix(orig, clamp(c, 0.0, 1.0), clamp(uAmount, 0.0, 1.0));
+      gl_FragColor = vec4(outCol, 1.0);
     }
   `,
 };
@@ -472,15 +655,16 @@ const CanopyShader = {
       vec2 asp = vec2(uAspect, 1.0);
       vec2 p = (vUv - 0.5) * asp;
       float k = uSun.z;
-      // The glass itself: a cool tint, a sheen where it curves away at the edges
+      float centerClear = smoothstep(0.08, 0.52, length(p * vec2(0.75, 1.1)));
+      // The glass itself: a crisp tint, subtle sheen at curved edges, and clear center sightline
       float edge = smoothstep(0.35, 1.0, length(p * vec2(0.78, 1.18)));
-      col *= mix(vec3(1.0), vec3(0.94, 0.975, 1.02), uInside);
-      col += uInside * edge * vec3(0.045, 0.07, 0.11) * (0.5 + 0.5 * k);
+      col *= mix(vec3(1.0), vec3(0.955, 0.98, 1.015), uInside);
+      col += uInside * edge * vec3(0.04, 0.065, 0.10) * (0.45 + 0.55 * k);
       float arcR = length((p - vec2(0.0, -0.62)) * vec2(0.82, 1.0));
-      col += uInside * exp(-(((arcR - 1.02) / 0.06) * ((arcR - 1.02) / 0.06))) * vec3(0.22, 0.32, 0.46) * 0.05;
-      // A faint layer of dust everywhere
-      float dust = specks(p + 0.13, 34.0, 0.32) + 0.6 * specks(p * 1.7 + 0.71, 61.0, 0.22);
-      col += uInside * dust * vec3(0.55, 0.62, 0.7) * 0.012;
+      col += uInside * exp(-(((arcR - 1.02) / 0.06) * ((arcR - 1.02) / 0.06))) * vec3(0.22, 0.32, 0.46) * 0.038;
+      // Very subtle outer dust only (forward HUD window stays razor-clear)
+      float dust = specks(p + 0.13, 34.0, 0.24) + 0.55 * specks(p * 1.7 + 0.71, 61.0, 0.18);
+      col += uInside * dust * vec3(0.55, 0.62, 0.7) * 0.003 * centerClear;
       if (k > 0.002) {
         vec3 sunCol = vec3(1.0, 0.93, 0.82);
         vec2 sp = (uSun.xy - 0.5) * asp;
@@ -488,28 +672,28 @@ const CanopyShader = {
         float r = length(d);
         float ang = atan(d.y, d.x);
         // Veiling glare: the glass scatters a little of the Sun over everything near it
-        col += sunCol * k * (exp(-r * 6.0) * 0.3 + exp(-r * 1.8) * 0.05);
+        col += sunCol * k * (exp(-r * 6.0) * 0.26 + exp(-r * 1.8) * 0.045);
         // Starburst: long rays and fine streaks
-        float rays = pow(abs(cos(ang * 6.0 + 0.3)), 70.0) * 0.9 + pow(abs(cos(ang * 17.0 + 1.1)), 140.0) * 0.6;
-        rays *= exp(-r * 4.2) * (0.55 + 0.45 * h2(vec2(floor(ang * 36.0), 2.0)));
-        col += sunCol * k * rays * 0.15;
-        // Polishing scratches: short concentric arcs round the Sun
+        float rays = pow(abs(cos(ang * 6.0 + 0.3)), 70.0) * 0.8 + pow(abs(cos(ang * 17.0 + 1.1)), 140.0) * 0.45;
+        rays *= exp(-r * 4.6) * (0.55 + 0.45 * h2(vec2(floor(ang * 36.0), 2.0)));
+        col += sunCol * k * rays * 0.11;
+        // Polishing scratches localized tightly round sun glare
         float arcs = 0.0;
         for (int i = 0; i < 2; i++) {
           float freq = i == 0 ? 140.0 : 61.0;
           float band = floor(r * freq);
           float f = fract(r * freq);
           float line = 1.0 - smoothstep(0.0, 0.11, abs(f - 0.5));
-          float on = step(0.72, h1(band + float(i) * 91.0));
+          float on = step(0.76, h1(band + float(i) * 91.0));
           float centre = h1(band * 3.7 + 11.0 + float(i)) * 6.2831;
           float halfLen = 0.15 + 0.55 * h1(band * 7.1 + 5.0);
           float da = abs(mod(ang - centre + 3.14159, 6.28318) - 3.14159);
           float seg = 1.0 - smoothstep(halfLen * 0.7, halfLen, da);
           arcs += line * on * seg * (0.55 + 0.45 * h1(band + 3.0));
         }
-        col += sunCol * k * arcs * (exp(-r * 6.0) + 0.25 * exp(-r * 2.0)) * 0.08;
-        // Dust and droplets lit from behind by the Sun
-        col += sunCol * k * dust * exp(-r * 2.4) * 0.3;
+        col += sunCol * k * arcs * (exp(-r * 9.0) + 0.14 * exp(-r * 3.2)) * 0.036;
+        // Dust and droplets lit from behind strictly near sun cone
+        col += sunCol * k * dust * exp(-r * 3.2) * 0.22;
         // Ghosts: reflections between the glass layers, along the line through the centre
         vec2 axis = -sp;
         for (int i = 0; i < 5; i++) {
@@ -607,6 +791,7 @@ export class LensPipeline {
   public readonly exposure = new AutoExposurePass();
   private depthTap = new DepthTapPass();
   private godRays = new GodRaysPass();
+  private opticalFlare = new OpticalFlarePass();
   private gradePass = new ShaderPass(ColorGradeShader);
   public readonly clouds = new VolumetricCloudPass(perf.cloudScale);
 
@@ -653,6 +838,8 @@ export class LensPipeline {
     this.composer.addPass(this.exposure);
     this.godRays.depthSource = () => this.depthTap.depth;
     this.composer.addPass(this.godRays);
+    this.opticalFlare.depthSource = () => this.depthTap.depth;
+    this.composer.addPass(this.opticalFlare);
     // Speed blur smears the world only: it runs before the overlay (the jet stays sharp)
     this.speedBlurPass.enabled = false;
     this.composer.addPass(this.speedBlurPass);
@@ -698,14 +885,15 @@ export class LensPipeline {
     }
 
     this.setSize(initW, initH);
-    // First visit: the clean lens. Afterwards, whatever the viewer chose last time.
+    // First visit: cinematic optics on capable GPUs (clean fast-path on low tier), or saved choice.
     let saved: string | null = null;
     try {
       saved = localStorage.getItem(LensPipeline.STORAGE_KEY);
     } catch {
       /* storage blocked */
     }
-    this.setProfile(saved && saved in LENS_PROFILES ? (saved as LensProfileName) : 'clean');
+    const fallbackProfile: LensProfileName = perf.tier === 'low' ? 'clean' : 'cinematic';
+    this.setProfile(saved && saved in LENS_PROFILES ? (saved as LensProfileName) : fallbackProfile);
   }
 
   /** Remembers the viewer's lens between visits. */
@@ -723,10 +911,30 @@ export class LensPipeline {
 
   /** Optical values for a camera that brings its own lens (jet mode's GoPro), or null. */
   private override: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null = null;
+  private goproOpticsBlend = 0;
 
-  /** The profile's optics with any camera override applied. */
+  /** Continuously blend GoPro optical signature [0..1] without frame-history resets. */
+  public setGoProOpticsBlend(weight: number): void {
+    const w = THREE.MathUtils.clamp(weight, 0, 1);
+    if (Math.abs(w - this.goproOpticsBlend) < 1e-3) return;
+    this.goproOpticsBlend = w;
+    this.applyProfileUniforms();
+  }
+
+  /** The profile's optics with any camera override or continuous GoPro blend applied. */
   private optics(): LensProfile {
-    return this.override ? { ...this.profile, ...this.override } : this.profile;
+    const base = this.override ? { ...this.profile, ...this.override } : this.profile;
+    const g = this.goproOpticsBlend;
+    if (g <= 0.001 || this.override) return base;
+    return {
+      ...base,
+      distortion: THREE.MathUtils.lerp(base.distortion, 0, g),
+      fisheyeMask: THREE.MathUtils.lerp(base.fisheyeMask, 0, g),
+      chromatic: THREE.MathUtils.lerp(base.chromatic, 0.0010, g),
+      edgeBlur: THREE.MathUtils.lerp(base.edgeBlur, 0.16, g),
+      vignette: THREE.MathUtils.lerp(base.vignette, 0.38, g),
+      grain: THREE.MathUtils.lerp(base.grain, 0.0015, g),
+    };
   }
 
   /**
@@ -755,13 +963,17 @@ export class LensPipeline {
     this.bloomPass.threshold = this.bloomThresholdOverride ?? this.profile.bloomThreshold;
     // Over a map the terrain keeps threshold high; in Hangar or Jet Space mode, selective HDR sparks & veins shimmer
     if (this.hangarBloom) {
-      this.bloomPass.strength = 0.28 * this.bloomGain;
-      this.bloomPass.radius = 0.48;
-      this.bloomPass.threshold = 2.08;
+      this.bloomPass.strength = 0.16 * this.bloomGain;
+      this.bloomPass.radius = 0.36;
+      this.bloomPass.threshold = 2.38;
     } else if (this.overlayPass.enabled && this.profile.name === 'clean') {
-      this.bloomPass.strength = 0.24 * this.bloomGain;
-      this.bloomPass.radius = 0.42;
-      this.bloomPass.threshold = 1.85; // sparks & living flame tips glow while sunlit paint stays crisp
+      this.bloomPass.strength = 0.19 * this.bloomGain;
+      this.bloomPass.radius = 0.38;
+      this.bloomPass.threshold = 2.10; // preserve fiery crimson-gold saturation without highlight bleach
+    } else if (this.overlayPass.enabled && this.profile.name === 'cinematic') {
+      this.bloomPass.strength = 0.19 * k * this.bloomGain;
+      this.bloomPass.radius = 0.30;
+      this.bloomPass.threshold = this.bloomThresholdOverride ?? 1.56;
     }
   }
 
@@ -870,24 +1082,43 @@ export class LensPipeline {
     this.setSize(size.x, size.y);
   }
 
-  /** Map a click in output NDC to the NDC the scene was rendered at (inverse of the lens warp). */
+  private projWeight = 0;
+
+  /** Map a click in output NDC to the NDC the scene was rendered at (inverse of continuous lens warp + projection). */
   public outputToSceneNdc(x: number, y: number, aspect: number): [number, number] {
-    const [sx, sy] = lensSourcePoint(x * aspect, y, aspect, this.optics().distortion * this.effectScale);
+    const px = x * aspect;
+    const py = y;
+    const [bx, by] = lensSourcePoint(px, py, aspect, this.optics().distortion * this.effectScale);
+    if (this.projWeight <= 0.001) return [bx / aspect, by];
+    const u = this.lensPass.uniforms;
+    const rho = Math.hypot(px, py);
+    const k = u.uProjK.value;
+    const r0 = u.uProjR0.value;
+    const a = u.uProjA.value;
+    const srcTan = Math.max(1e-4, u.uSrcTan.value);
+    const th = Math.min(Math.atan(k * rho) + a * Math.pow(Math.max(rho - r0, 0), 2), 1.53);
+    const sProj = rho > 1e-5 ? Math.tan(th) / (srcTan * rho) : k / srcTan;
+    const sx = bx + (px * sProj - bx) * this.projWeight;
+    const sy = by + (py * sProj - by) * this.projWeight;
     return [sx / aspect, sy];
   }
 
-  /** Where a point rendered at scene NDC appears on screen after the lens warp (for HUD markers). */
+  /** Where a point rendered at scene NDC appears on screen after continuous lens warp + projection (for HUD markers). */
   public sceneToOutputNdc(x: number, y: number, aspect: number): [number, number] {
-    const k = this.optics().distortion * this.effectScale;
-    if (k === 0) return [x, y];
-    // Invert the radial warp by fixed-point iteration (it is smooth and close to identity)
-    let ox = x * aspect, oy = y;
+    const dK = this.optics().distortion * this.effectScale;
+    if (dK === 0 && this.projWeight <= 0.001) return [x, y];
+    let ox = x * aspect;
+    let oy = y;
     for (let i = 0; i < 6; i++) {
-      const [sx, sy] = lensSourcePoint(ox, oy, aspect, k);
-      ox += x * aspect - sx;
+      const [sx, sy] = this.outputToSceneNdc(ox / aspect, oy, aspect);
+      ox += x * aspect - sx * aspect;
       oy += y - sy;
     }
     return [ox / aspect, oy];
+  }
+
+  public resetTemporalHistory(): void {
+    this.hasPrev = false;
   }
 
   /** The off-screen target the scene itself is rendered into (for shader pre-compilation). */
@@ -913,15 +1144,18 @@ export class LensPipeline {
     // Flight is filmed: metered exposure and the grade (the observatory keeps its own look)
     this.exposure.enabled = on;
     this.gradePass.enabled = on;
-    if (!on) this.godRays.enabled = false;
+    if (!on) {
+      this.godRays.enabled = false;
+      this.opticalFlare.enabled = false;
+    }
     // Ambient occlusion on the jet: only where the GPU has room for it
     const size = this.renderer.getSize(this.tmpSize);
     if (on && scene && camera && !this.aoPass && perf.settings.ao) {
       const aoPr = Math.min(1, perf.pixelRatio(1, size.x, size.y));
       this.aoPass = new OverlayAOPass(scene, camera, Math.max(1, Math.round(size.x * aoPr)), Math.max(1, Math.round(size.y * aoPr)));
-      this.aoPass.updateGtaoMaterial({ radius: 0.35, distanceExponent: 1.2, thickness: 1.2, scale: 1.1, samples: 8 });
-      this.aoPass.updatePdMaterial({ radius: 5, rings: 2, samples: 8 });
-      this.aoPass.blendIntensity = 0.85;
+      this.aoPass.updateGtaoMaterial({ radius: 0.24, distanceExponent: 1.4, thickness: 1.0, scale: 1.0, samples: 12 });
+      this.aoPass.updatePdMaterial({ radius: 4, rings: 2, samples: 8 });
+      this.aoPass.blendIntensity = 0.46;
       this.composer.insertPass(this.aoPass, this.composer.passes.indexOf(this.overlayPass) + 1);
     } else if (on && scene && camera && this.aoPass) {
       this.aoPass.setTarget(scene, camera);
@@ -947,10 +1181,12 @@ export class LensPipeline {
    * Radial speed blur while flying (0 = off), centred on the heading in output NDC (-1..1).
    * Respects reduced-motion preferences.
    */
-  /** The action-camera look (GoPro view) on or off; vibration 0..1 drives the rolling-shutter shear. */
-  public setActionCam(on: boolean, vibration: number, timeSec: number): void {
-    this.actionCamPass.enabled = on && this.overlayPass.enabled;
+  /** The action-camera look (GoPro view): accepts continuous weight [0..1] or boolean; vibration 0..1 drives jello. */
+  public setActionCam(weightOrOn: boolean | number, vibration: number, timeSec: number): void {
+    const amt = typeof weightOrOn === 'boolean' ? (weightOrOn ? 1 : 0) : THREE.MathUtils.clamp(weightOrOn, 0, 1);
+    this.actionCamPass.enabled = amt > 0.003 && this.overlayPass.enabled;
     const u = this.actionCamPass.uniforms;
+    u.uAmount.value = amt;
     u.uVibration.value = this.reducedMotion ? 0 : vibration;
     u.uTime.value = timeSec;
     const size = this.renderer.getDrawingBufferSize(this.tmpSize);
@@ -958,17 +1194,18 @@ export class LensPipeline {
   }
 
   /**
-   * The action-camera projection (null: off, the barrel distortion applies). `aspect` is the
-   * frame's, `srcHalfFovDeg` the rendering camera's vertical half angle (it must render wider
-   * than the output shows at its edges).
+   * The action-camera projection (`weightOrOn` 0..1 or boolean). `aspect` is the frame's,
+   * `srcHalfFovDeg` the rendering camera's vertical half angle.
    */
-  public setProjection(on: boolean, aspect = 1, srcHalfFovDeg = 60): void {
+  public setProjection(weightOrOn: boolean | number, aspect = 1, srcHalfFovDeg = 60): void {
+    const w = typeof weightOrOn === 'boolean' ? (weightOrOn ? 1 : 0) : THREE.MathUtils.clamp(weightOrOn, 0, 1);
+    this.projWeight = w;
     const u = this.lensPass.uniforms;
-    u.uProj.value = on ? 1 : 0;
-    if (!on) return;
+    u.uProj.value = w;
+    if (w <= 0.001) return;
     const d = THREE.MathUtils.degToRad;
     const safeAspect = Math.max(0.25, aspect);
-    const srcTan = Math.tan(d(srcHalfFovDeg));
+    const srcTan = Math.tan(d(THREE.MathUtils.clamp(srcHalfFovDeg, 12, 82)));
     // Rectilinear core: 40 degrees at the top edge's height; the bending starts 0.6 half-heights out
     const k = Math.tan(d(40));
     const r0 = 0.6;
@@ -1009,6 +1246,24 @@ export class LensPipeline {
   }
 
   /**
+   * Optical solar diffraction starburst & anamorphic lens flare for space orbit, surface horizon
+   * and external flight cameras (automatically masked off in Hangar / Clean / low-weight map views).
+   */
+  public setOpticalSun(ndcX: number, ndcY: number, strength: number): void {
+    const allowed = !this.hangarBloom && (this.overlayPass.enabled || this.profile.name !== 'clean');
+    const eff = strength * this.effectScale * (this.profile.name === 'clean' && !this.overlayPass.enabled ? 0 : 1);
+    if (!allowed || eff <= 0.003) {
+      this.opticalFlare.enabled = false;
+      return;
+    }
+    const size = this.renderer.getSize(this.tmpSize);
+    const aspect = size.x / Math.max(1, size.y);
+    const anamorphic = this.profile.name === 'fisheye' ? 0.25 : 0.48;
+    this.opticalFlare.enabled = true;
+    this.opticalFlare.set(ndcX, ndcY, eff, aspect, anamorphic);
+  }
+
+  /**
    * The helmet round the eyes (0 off .. 1), with the Sun's position (output NDC) and strength for
    * the visor's smudges.
    */
@@ -1023,9 +1278,10 @@ export class LensPipeline {
   }
 
   /** Sunlight on the canopy (from inside): the Sun's position (output NDC) and strength 0..1 (0 off). */
-  public setCanopySun(ndcX: number, ndcY: number, strength: number, inside = false): void {
-    this.canopyPass.enabled = this.overlayPass.enabled && (inside || strength > 0.002);
-    this.canopyPass.uniforms.uInside.value = inside ? 1 : 0;
+  public setCanopySun(ndcX: number, ndcY: number, strength: number, inside: boolean | number = false): void {
+    const inW = typeof inside === 'boolean' ? (inside ? 1 : 0) : THREE.MathUtils.clamp(inside, 0, 1);
+    this.canopyPass.enabled = this.overlayPass.enabled && (inW > 0.002 || strength > 0.002);
+    this.canopyPass.uniforms.uInside.value = inW;
     const u = this.canopyPass.uniforms;
     u.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5, strength);
     const size = this.renderer.getSize(this.tmpSize);
@@ -1074,6 +1330,7 @@ export class LensPipeline {
     this.clouds.dispose();
     this.exposure.dispose();
     this.godRays.dispose();
+    this.opticalFlare.dispose();
     this.bloomPass.dispose();
     this.lensPass.dispose?.();
   }

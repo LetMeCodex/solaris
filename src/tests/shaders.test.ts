@@ -5,6 +5,7 @@ import { AtmosphereShader, ATMOSPHERE_CONFIGS, atmosphereShellScale } from '../r
 import { EarthMaterial } from '../rendering/EarthMaterial';
 import { PlanetMaterial } from '../rendering/PlanetMaterial';
 import { PlanetFactory } from '../rendering/PlanetFactory';
+import { AERIAL_PERSPECTIVE_GLSL } from '../rendering/AerialPerspective';
 import { CatalogueManager } from '../data/CatalogueManager';
 
 describe('Astrophysical Shaders & Materials Suite', () => {
@@ -147,5 +148,27 @@ describe('Astrophysical Shaders & Materials Suite', () => {
     const saturnBundle = PlanetFactory.createPlanet(saturnDef);
     expect(saturnBundle.surfaceMesh).toBeDefined();
     expect(saturnBundle.ringMesh).toBeDefined();
+  });
+
+  it('6. Photorealism shaders expose airglow, GGX ocean glint, Simpson aerial perspective & HDR solar radiance', () => {
+    expect(AERIAL_PERSPECTIVE_GLSL).toContain('aerialPerspectiveEx');
+
+    const earthAtmo = AtmosphereShader.createAtmosphereMaterial('Earth', 6371)!;
+    expect(earthAtmo.uniforms.uIsEarth.value).toBe(1.0);
+    expect(earthAtmo.fragmentShader).toContain('nightLimb');
+
+    const dummyTex = new THREE.Texture();
+    const earthSurf = EarthMaterial.createSurfaceMaterial(dummyTex);
+    expect(earthSurf.fragmentShader).toContain('dGgx');
+    expect(earthSurf.fragmentShader).toContain('coastWater');
+
+    const moonMat = PlanetMaterial.createMaterial({ name: 'Moon', category: 'moon', map: dummyTex });
+    expect(moonMat.fragmentShader).toContain('oppSurge');
+    expect(moonMat.fragmentShader).toContain('pxS');
+    expect(moonMat.fragmentShader).toContain('lommel');
+
+    const sunMat = SolarShader.createPhotosphereMaterial(dummyTex);
+    expect(sunMat.fragmentShader).toContain('hdrDrive');
+    expect(sunMat.fragmentShader).toContain('#include <tonemapping_fragment>');
   });
 });

@@ -124,40 +124,52 @@ export class EarthMaterial {
           float NdotL = dot(normal, sunDir);
           float dayFactor = smoothstep(-0.06, 0.22, NdotL);
 
-          // 3. Restrained Ocean Specular reflection (Blinn-Phong lobe):
+          // 3. Bruneton/GGX Slope-Variance Ocean Glint BRDF with Toksvig pixel-footprint anti-aliasing
           vec3 halfRaw = sunDir + viewDir;
           vec3 halfVec = dot(halfRaw, halfRaw) > 1e-8 ? normalize(halfRaw) : viewDir;
           float NdotH = max(0.0, dot(normal, halfVec));
-          float specularPower = 64.0;
-          float oceanSpecular = pow(NdotH, specularPower) * waterMask * dayFactor * 1.35;
+          float NdotV = max(0.001, dot(normal, viewDir));
+          // Expand effective wave roughness with screen UV footprint so far oceans never firefly
+          float uvFootprint = clamp(length(fwidth(vUv)) * 520.0, 0.0, 0.24);
+          float alpha = clamp(0.095 + uvFootprint, 0.095, 0.34);
+          float a2 = alpha * alpha;
+          float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+          float dGgx = a2 / (3.14159265 * max(denom * denom, 1e-5));
+          float fresOcean = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
+          float oceanSpecular = dGgx * mix(0.28, 1.0, fresOcean) * waterMask * dayFactor * 0.24;
 
-          // 4. Night-side city lights (strictly dark side only):
+          // Subtle coastal bathymetric cyan-turquoise scatter around continental shelves
+          float coastEdge = waterMask * smoothstep(0.06, 0.32, dayColor.r + dayColor.g * 0.45);
+          vec3 coastWater = mix(dayColor.rgb, vec3(0.04, 0.28, 0.34), coastEdge * 0.38);
+
+          // 4. Night-side city lights (strictly dark side only, slight sodium/LED spectral spread):
           float nightFactor = 1.0 - smoothstep(-0.12, 0.02, NdotL);
           vec3 cityLights = vec3(0.0);
           if (hasNightMap > 0.5) {
             vec4 nightTex = texture2D(nightMap, vUv);
-            cityLights = nightTex.rgb * vec3(1.25, 1.10, 0.90) * nightFactor * 1.35;
+            cityLights = nightTex.rgb * vec3(1.38, 1.08, 0.78) * nightFactor * 1.55;
           }
 
-          // 5. Twilight sunset reddening along the terminator:
-          float twilightBand = smoothstep(-0.06, 0.02, NdotL) * (1.0 - smoothstep(0.02, 0.20, NdotL));
-          vec3 twilightGlow = vec3(0.85, 0.35, 0.12) * twilightBand * 0.35;
+          // 5. Twilight sunset reddening + ozone limb tint along the terminator:
+          float twilightBand = smoothstep(-0.07, 0.02, NdotL) * (1.0 - smoothstep(0.02, 0.22, NdotL));
+          vec3 twilightGlow = vec3(0.92, 0.36, 0.14) * twilightBand * 0.38;
 
-          // 6. Direct sunlight illumination with soft ambient fill:
-          vec3 sunlightColor = vec3(1.0, 0.98, 0.92) * 1.35;
-          vec3 ambientColor = vec3(0.022, 0.025, 0.035); // Deep space starlight fill
+          // 6. Direct sunlight illumination with deep orbital space contrast + subtle grazing ocean limb sheen:
+          vec3 sunlightColor = vec3(1.0, 0.98, 0.92) * 1.45;
+          vec3 ambientColor = vec3(0.018, 0.022, 0.032); // Deep space starlight fill
 
-          vec3 surfaceColor = dayColor.rgb * (sunlightColor * dayFactor + twilightGlow + ambientColor);
+          vec3 surfaceColor = coastWater * (sunlightColor * dayFactor + twilightGlow + ambientColor);
+          surfaceColor += apSky(max(NdotL, -0.05)) * fresOcean * waterMask * (0.14 + 0.42 * dayFactor);
 
           // 7. Cloud shadows cast onto terrain & ocean:
           if (hasCloudsMap > 0.5) {
-            vec2 cloudUVOffset = vec2(dot(T, sunDir), dot(B, sunDir)) * 0.0035;
+            vec2 cloudUVOffset = vec2(dot(T, sunDir), dot(B, sunDir)) * 0.0042;
             float cloudShadow = texture2D(cloudsMap, vUv + cloudUVOffset).r;
-            float shadowFactor = 1.0 - smoothstep(0.12, 0.75, cloudShadow) * 0.42 * dayFactor;
+            float shadowFactor = 1.0 - smoothstep(0.10, 0.72, cloudShadow) * 0.48 * dayFactor;
             surfaceColor *= shadowFactor;
           }
 
-          surfaceColor += vec3(0.95, 0.98, 1.0) * oceanSpecular; // Crisp specular glint
+          surfaceColor += vec3(1.0, 0.96, 0.88) * oceanSpecular; // Luminous orbital sun-glint track
           surfaceColor += cityLights; // Night cities
 
           // 8. Low over Earth: the tiles' water and aerial perspective (see PhotorealEarth)
@@ -287,18 +299,26 @@ export class EarthMaterial {
           vec3 normal = dot(vWorldNormal, vWorldNormal) > 1e-10 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
           vec3 sunRaw = uSunWorld - vWorldPosition;
           vec3 sunDir = dot(sunRaw, sunRaw) > 1e-8 ? normalize(sunRaw) : vec3(1.0, 0.0, 0.0);
+          vec3 viewDir = normalize(cameraPosition - vWorldPosition);
 
-          // Sunlight on clouds
+          // Relief self-shadowing across cloud tops & hurricane walls from finite-difference density slope
+          float sunOffset = 0.0022;
+          float cSun = texture2D(cloudsMap, vUv + vec2(0.7, 0.35) * sunOffset).r;
+          float relief = clamp((cloudTex.r - cSun) * 2.4, -0.35, 0.45);
           float NdotL = dot(normal, sunDir);
-          float dayFactor = smoothstep(-0.06, 0.22, NdotL);
+          float dayFactor = smoothstep(-0.06, 0.24, NdotL);
+          float selfShade = 1.0 + relief * dayFactor * 0.55;
 
-          // Twilight sunset rim on clouds
-          float twilight = smoothstep(-0.06, 0.04, NdotL) * (1.0 - smoothstep(0.04, 0.22, NdotL));
-          vec3 cloudSunColor = mix(vec3(1.0, 0.98, 0.95), vec3(0.95, 0.48, 0.25), twilight * 0.75);
+          // Forward Mie cloud-rim silver lining when looking sunward across Earth's horizon
+          float fwd = pow(max(dot(-viewDir, sunDir), 0.0), 6.0) * smoothstep(0.85, 0.15, cloudDensity);
 
-          vec3 cloudColor = cloudSunColor * (dayFactor * 1.25 + 0.035);
+          // Twilight sunset rim on high-altitude clouds
+          float twilight = smoothstep(-0.07, 0.04, NdotL) * (1.0 - smoothstep(0.04, 0.24, NdotL));
+          vec3 cloudSunColor = mix(vec3(1.0, 0.99, 0.96), vec3(1.0, 0.48, 0.24), twilight * 0.78);
 
-          gl_FragColor = vec4(cloudColor, cloudDensity * (0.35 + dayFactor * 0.55) * uFade);
+          vec3 cloudColor = cloudSunColor * (dayFactor * 1.42 * selfShade + 0.028) + cloudSunColor * fwd * dayFactor * 0.55;
+
+          gl_FragColor = vec4(cloudColor, cloudDensity * (0.36 + dayFactor * 0.58) * uFade);
 
           #include <tonemapping_fragment>
           #include <colorspace_fragment>

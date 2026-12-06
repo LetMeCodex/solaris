@@ -158,8 +158,14 @@ export class SolarShader {
           float rim = smoothstep(0.82, 1.0, om);
           col = mix(col, vec3(1.0, 0.38, 0.06), rim * 0.55);
           col += vec3(1.0, 0.3, 0.05) * pow(rim, 3.0) * 0.5;
+          // Selective HDR solar radiance: preserve rich magma-orange granules & sunspot contrast while
+          // driving bright white-hot plasma filaments & chromosphere rims into clean AgX bloom
+          float hdrDrive = mix(1.22, 2.45, smoothstep(0.65, 1.25, h)) * mix(1.0, 0.65, umbra) * mix(1.0, 0.78, rim);
+          col *= hdrDrive;
 
           gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });

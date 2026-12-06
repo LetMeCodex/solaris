@@ -8,6 +8,7 @@ export type JetSkinId =
   | 'plasma_ion'
   | 'nebula_prism'
   | 'aurora_jade'
+  | 'myth_sovereign'
   | 'stock';
 
 export type CanopyTintId = 'clear' | 'smoked' | 'gold';
@@ -20,7 +21,7 @@ export interface JetSkinSpec {
   subtitle: string;
   description: string;
   badge: string;
-  /** Numeric shader mode uniform (0 = stock, 1 = Flame Phantom, 2 = Ion Plasma, 3 = Nebula Prism, 4 = Aurora Jade). */
+  /** Numeric shader mode uniform (0 = stock, 1 = Flame Phantom, 2 = Ion Plasma, 3 = Nebula Prism, 4 = Aurora Jade, 5 = Myth Sovereign). */
   shaderMode: number;
   /** Primary accent hex (sRGB) for spark emitters, Holo Aura, and Hangar deck highlights. */
   accentHex: number;
@@ -42,12 +43,12 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     name: 'Flame Phantom · Solar Flare',
     subtitle: 'Indian Air Force · SB-143',
     description:
-      'Iridescent pearl forebody with reactive billowing solar-crimson flames, 3D parallax obsidian-nebula wings, live molten veins, IAF markings & thermal ember aura.',
-    badge: 'INDIAN AIR FORCE · LIVING 3D',
+      'Titanium-pearl forebody flowing via liquid solar flames into satin obsidian wings & SB-143 emblems.',
+    badge: 'INDIAN AIR FORCE · ATELIER',
     shaderMode: 1,
     accentHex: 0xff6218,
     coreHex: 0xffcf54,
-    swatchCss: 'linear-gradient(125deg, #edeae2 0%, #ef4618 40%, #ffcb52 56%, #0b0c12 72%, #19131e 100%)',
+    swatchCss: 'linear-gradient(125deg, #f0efeb 0%, #ef4618 42%, #ffcb52 58%, #07080b 74%, #12141a 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
   },
   {
@@ -55,38 +56,52 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     name: 'Cherenkov · Ion Surge',
     subtitle: 'Afterburner Arc · SB-143',
     description:
-      'Cryo-platinum pearlescent nose sweeping into electric cyan & ultraviolet plasma tongues, live lightning filigree veins, thin-film sapphire coat & G-reactive voltage spikes.',
-    badge: 'REACTIVE PLASMA · LIVING 3D',
+      'Cryo-alabaster forebody sweeping cleanly into electric sapphire & cyan plasma blades over midnight carbon.',
+    badge: 'ATELIER PLASMA · LIVING 3D',
     shaderMode: 2,
     accentHex: 0x26c6ff,
     coreHex: 0x9cf7ff,
-    swatchCss: 'linear-gradient(125deg, #e2eef7 0%, #2b64ff 42%, #47f0ff 56%, #070d1a 74%, #111c36 100%)',
+    swatchCss: 'linear-gradient(125deg, #e8eef4 0%, #2b64ff 42%, #47f0ff 56%, #060a14 74%, #0f1628 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
   },
   {
     id: 'nebula_prism',
     name: 'Nebula · Sovereign Prism',
-    subtitle: 'Deep-Space Parallax · SB-143',
+    subtitle: 'Deep-Space Clearcoat · SB-143',
     description:
-      'Moonstone satin lacquer over deep 3D parallax glass-obsidian wings containing drifting magenta-violet starfields, prism diffraction highlights & liquid rose-gold flame rims.',
-    badge: 'PARALLAX COSMOS · LIVING 3D',
+      'Moonstone pearl flowing into royal plum-amethyst & rose-gold flames over satin obsidian.',
+    badge: 'COSMIC ATELIER · LIVING 3D',
     shaderMode: 3,
     accentHex: 0xd946ef,
     coreHex: 0xffc6f6,
-    swatchCss: 'linear-gradient(125deg, #ebe6f2 0%, #b829d6 42%, #ff99d8 58%, #0a0616 74%, #1f1038 100%)',
+    swatchCss: 'linear-gradient(125deg, #efeaf5 0%, #b829d6 42%, #ff99d8 58%, #080512 74%, #160c26 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
   },
   {
     id: 'aurora_jade',
     name: 'Solaris · Aurora Borealis',
-    subtitle: 'Oil-Slick Curtain · SB-143',
+    subtitle: 'Optical Clearcoat · SB-143',
     description:
-      'Brushed silver-frost airframe flowing into liquid jade-teal & solar-gold aurora ribbons with optical oil-slick interference and night-orbit bioluminescence.',
-    badge: 'OIL-SLICK AURORA · LIVING 3D',
+      'Champagne-frost airframe gliding into emerald-jade & warm gold ribbons over satin basalt lacquer.',
+    badge: 'OPTICAL AURORA · LIVING 3D',
     shaderMode: 4,
     accentHex: 0x2df5a8,
     coreHex: 0xffe488,
-    swatchCss: 'linear-gradient(125deg, #e5eeea 0%, #10b981 42%, #f4d36e 58%, #061414 74%, #0f292b 100%)',
+    swatchCss: 'linear-gradient(125deg, #eaece9 0%, #10b981 42%, #f4d36e 58%, #061010 74%, #0d2022 100%)',
+    airframes: ['su30', 'gripen', 'kestrel'],
+  },
+  {
+    id: 'myth_sovereign',
+    name: 'Myth × Machine · Legend',
+    subtitle: 'Sculpted Bas-Relief · SB-143',
+    description:
+      'Carved ivory guardian relief surging with ultraviolet lightning veins over midnight carbon.',
+    badge: 'MYTH × MACHINE · ATELIER',
+    shaderMode: 5,
+    accentHex: 0xa855f7,
+    coreHex: 0xf3e8ff,
+    swatchCss:
+      'linear-gradient(125deg, #ebe6dc 0%, #cfc7ba 34%, #9333ea 56%, #f3e8ff 68%, #090612 85%, #160c28 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
   },
   {
@@ -109,7 +124,8 @@ export const JET_SKIN_BY_ID: Readonly<Record<JetSkinId, JetSkinSpec>> = {
   plasma_ion: JET_SKINS[1],
   nebula_prism: JET_SKINS[2],
   aurora_jade: JET_SKINS[3],
-  stock: JET_SKINS[4],
+  myth_sovereign: JET_SKINS[4],
+  stock: JET_SKINS[5],
 };
 
 export interface CanopyTintSpec {
@@ -171,6 +187,7 @@ export function isJetSkinId(v: unknown): v is JetSkinId {
     v === 'plasma_ion' ||
     v === 'nebula_prism' ||
     v === 'aurora_jade' ||
+    v === 'myth_sovereign' ||
     v === 'stock'
   );
 }

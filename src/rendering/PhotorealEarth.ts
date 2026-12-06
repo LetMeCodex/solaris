@@ -307,13 +307,13 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     vec3 nFMix = mix(nF, upW, levelK);
     float nFLen = length(nFMix);
     nF = nFLen > 1e-9 ? nFMix / nFLen : upW;
-    // Procedural Earth-fixed triplanar granite/rock/alpine micro-relief on mountain slopes:
-    // transforms coarse remote DEM triangles (Lofoten, Everest, Lauterbrunnen, Yosemite) into
-    // crisp sunlit crags, rock fissures & wind-scoured snow ridges with zero flat-polygon look!
-    float slopeMask = (1.0 - smoothstep(0.45, 0.90, flatness)) * (1.0 - water);
+    // Procedural Earth-fixed triplanar granite/rock/alpine micro-relief on mountain & canyon slopes (Nyquist-faded):
+    // sharpens sunlit crags, canyon fissures & wind-scoured ridges with zero distant shimmer!
+    float rockDistFade = 1.0 - smoothstep(14.0, 95.0, pxW);
+    float slopeMask = (1.0 - smoothstep(0.45, 0.94, flatness)) * (1.0 - water) * rockDistFade;
     if (slopeMask > 0.02 && uDaylight < 0.5) {
       vec3 kmP = loc * 6378.137;
-      vec2 rockUv = kmP.xz * 18.0 + vec2(kmP.y * 26.0, -kmP.y * 14.0);
+      vec2 rockUv = kmP.xz * 22.0 + vec2(kmP.y * 30.0, -kmP.y * 16.0);
       float r0 = phNoise(rockUv) * 0.55 + phNoise(rockUv * 2.8 + 4.3) * 0.30 + phNoise(rockUv * 7.5 - 2.1) * 0.15;
       float rx = phNoise(rockUv + vec2(0.08, 0.0)) - phNoise(rockUv - vec2(0.08, 0.0));
       float ry = phNoise(rockUv + vec2(0.0, 0.08)) - phNoise(rockUv - vec2(0.0, 0.08));
@@ -321,19 +321,19 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
       vec3 tRef = abs(nF.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
       vec3 tU = normalize(cross(tRef, nF));
       vec3 tV = cross(nF, tU);
-      nF = normalize(nF + (tU * rx + tV * ry) * 1.45 * slopeMask);
-      // Crisp micro-crevice darkening & granite strata texture contrast
-      float strata = 0.82 + 0.36 * r0;
-      col *= mix(1.0, strata, slopeMask * 0.58);
+      nF = normalize(nF + (tU * rx + tV * ry) * 1.60 * slopeMask);
+      // Crisp micro-crevice darkening & granite/canyon strata contrast
+      float strata = 0.80 + 0.40 * r0;
+      col *= mix(1.0, strata, slopeMask * 0.62);
     }
 
     float facing = dot(nF, sunDir);
     float lowSun = 1.0 - smoothstep(0.05, 0.42, sunUp);
-    // Dramatic photographic sun-vs-shadow relief (@RiadEtm Lauterbrunnen / Yosemite / Khumbu):
-    // sunlit faces glow warm while shadow-facing cliffs & valleys fall into deep cobalt shade!
-    float relief = 0.54 * day * (1.0 - uDaylight);
-    vec3 shadowCool = vec3(0.32, 0.42, 0.62);
-    vec3 sunlitWarm = vec3(1.18, 1.13, 1.06);
+    // Dramatic photographic sun-vs-shadow relief (@RiadEtm Lauterbrunnen / Yosemite / Grand Canyon):
+    // sunlit faces glow warm while shadow-facing cliffs & valleys fall into rich cool shade!
+    float relief = 0.62 * day * (1.0 - uDaylight);
+    vec3 shadowCool = vec3(0.28, 0.38, 0.58);
+    vec3 sunlitWarm = vec3(1.20, 1.14, 1.06);
     vec3 dirGrade = mix(shadowCool, sunlitWarm, smoothstep(-0.18, 0.58, facing));
     col *= mix(vec3(1.0), dirGrade, relief * (1.0 - lowSun * 0.55));
     // With a low Sun the light is two lights: the Sun's, warm coral-amber (alpenglow on snow &
@@ -405,18 +405,27 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     vec3 N = nwLen > 1e-9 ? nwRaw / nwLen : upW;
     float NdV = clamp(dot(N, V), 0.0, 1.0);
     float fres = 0.02 + 0.98 * pow(1.0 - NdV, 5.0);
+    // Bruneton/Toksvig pixel-footprint ocean roughness: crisp near ripples, smooth glitter track out to horizon
+    float waterFootprint = clamp(length(fwidth(nlPlane)) * 3.8e3, 0.0, 0.26);
+    float wAlpha = clamp(0.075 + waterFootprint, 0.075, 0.34);
+    float wA2 = wAlpha * wAlpha;
     vec3 hSunRaw = V + sunDir;
     float hSunLen = length(hSunRaw);
     vec3 H = hSunLen > 1e-9 ? hSunRaw / hSunLen : N;
-    float glint = pow(max(dot(N, H), 0.0), 260.0) * 9.0 + pow(max(dot(N, H), 0.0), 40.0) * 0.28;
+    float ndh = max(dot(N, H), 0.0);
+    float wDen = (ndh * ndh) * (wA2 - 1.0) + 1.0;
+    float ggxGlint = (wA2 / (3.14159265 * max(wDen * wDen, 1e-5))) * mix(0.22, 1.0, fres) * 0.22;
+    float broadSheen = pow(ndh, 24.0) * 0.14;
     vec3 reflSky = skyCol * (0.28 + 0.72 * day) + auroraReflect * 0.95;
-    vec3 wcol = mix(col * 0.82, reflSky, fres);
-    wcol += sunCol * glint * day * (1.0 - snow);
-    // The Moon's path of light on the water
+    vec3 wcol = mix(col * 0.80, reflSky, fres);
+    wcol += sunCol * (ggxGlint + broadSheen) * day * (1.0 - snow);
+    // The Moon's GGX path of light on water
     vec3 hMoonRaw = V + uMoonDir;
     float hMoonLen = length(hMoonRaw);
     vec3 Hm = hMoonLen > 1e-9 ? hMoonRaw / hMoonLen : N;
-    float mGlint = pow(max(dot(N, Hm), 0.0), 220.0) * 6.0 + pow(max(dot(N, Hm), 0.0), 30.0) * 0.12;
+    float ndhm = max(dot(N, Hm), 0.0);
+    float wDenM = (ndhm * ndhm) * (wA2 - 1.0) + 1.0;
+    float mGlint = (wA2 / (3.14159265 * max(wDenM * wDenM, 1e-5))) * mix(0.22, 1.0, fres) * 0.14 + pow(ndhm, 22.0) * 0.08;
     wcol += uMoonLight * mGlint * (1.0 - day);
     wcol = mix(wcol, wcol + uNightAir * 0.6 + auroraReflect * 0.35, fres * (1.0 - day));
     col = mix(col, wcol, water);
@@ -456,16 +465,14 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     col += warm * ((lamps * (2.6 + 2.4 * streets) + wallWin * 1.45) * wetBoost + wash) * night * (1.0 - water);
   }
 
-  // --- Aerial perspective: blue-grey with distance, golden towards a low Sun (AerialPerspective.ts);
-  // none in the plain-light capture (uDaylight 1, for reading the ground's colours)
-  float hMean = max(0.0, (uCamAltKm + max(hKm, 0.0)) * 0.5);
-  col = mix(aerialPerspective(col, distKm, hMean, uHaze, V, sunDir, sunUp), col, uDaylight);
+  // --- 3-point height-integrated Aerial Perspective (valleys hold mist while peaks pierce crisp air)
+  col = mix(aerialPerspectiveEx(col, distKm, uCamAltKm, max(hKm, 0.0), uHaze, V, sunDir, sunUp), col, uDaylight);
 
   // The picture goes through the filmic tone curve with everything else, which flattens a
-  // finished photograph: a little contrast and colour are put back
-  col = mix(col, col * col * (3.0 - 2.0 * col), 0.18);
+  // finished photograph: crisp micro-contrast and colour vibrance are put back
+  col = mix(col, col * col * (3.0 - 2.0 * col), 0.24);
   float l2 = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  col = mix(vec3(l2), col, 1.12);
+  col = mix(vec3(l2), col, 1.16);
   outgoingLight = max(col, vec3(0.0));
 }
 `;
@@ -555,7 +562,7 @@ export class PhotorealEarth {
     // Calibrated sharp-3D / fast-streaming SSE target (Google Earth default is 16-20):
     // renders razor-sharp 1:1 buildings & mountain ridges while cutting pending queues 4x
     // so full city blankets load in ~3-5s with zero request-abort thrashing during fast banks.
-    this.baseError = tier === 'high' ? 12.0 : tier === 'medium' ? 14.0 : 18.0;
+    this.baseError = tier === 'high' ? 8.5 : tier === 'medium' ? 11.0 : 16.0;
     this.tiles.errorTarget = this.baseError;
     this.tiles.errorThreshold = 3;
     const mb = 1024 * 1024;
@@ -797,7 +804,7 @@ export class PhotorealEarth {
       this.renderer = renderer;
       const css = renderer.getSize(this.cssSize);
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-      const lodRatio = Math.min(dpr, perf.tier === 'high' ? 1.15 : perf.tier === 'medium' ? 1.05 : 1.0);
+      const lodRatio = Math.min(dpr, perf.tier === 'high' ? 1.45 : perf.tier === 'medium' ? 1.2 : 1.0);
       this.tiles.setResolution(camera, Math.max(1, css.x * lodRatio), Math.max(1, css.y * lodRatio));
 
       const alt = Math.max(0.2, altKm ?? 1);

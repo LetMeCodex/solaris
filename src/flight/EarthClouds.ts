@@ -47,11 +47,11 @@ export interface LiveWeather {
   label: string;
 }
 
-// CloudSea reference lighting palettes calibrated for Solaris ACESFilmic + AutoExposure HDR
-const DAY_SUN = new THREE.Color('#fffaf2').multiplyScalar(3.35);
-const DAY_SKY = new THREE.Color('#86b5f2').multiplyScalar(1.45);
-const DAY_BOUNCE = new THREE.Color('#b6cce8').multiplyScalar(1.05);
-const DAY_HORIZON = new THREE.Color('#9ec8f5').multiplyScalar(1.30);
+// CloudSea reference lighting palettes calibrated for AgX + 5:1 sculptural 4K cumulus contrast
+const DAY_SUN = new THREE.Color('#fff8ed').multiplyScalar(3.55);
+const DAY_SKY = new THREE.Color('#5486d4').multiplyScalar(0.78);
+const DAY_BOUNCE = new THREE.Color('#6d86ab').multiplyScalar(0.62);
+const DAY_HORIZON = new THREE.Color('#a6cff6').multiplyScalar(1.12);
 
 const GOLD_SUN = new THREE.Color('#ffaa74').multiplyScalar(4.0);
 const GOLD_SKY = new THREE.Color('#b49ee0').multiplyScalar(1.12);
@@ -277,7 +277,7 @@ export class EarthClouds {
           ? 0.84
           : rainy
             ? 0.62
-            : THREE.MathUtils.lerp(0.32, 0.54, liveCover) * (1 - nightPre * 0.35);
+            : THREE.MathUtils.lerp(0.38, 0.58, liveCover) * (1 - nightPre * 0.35);
 
     const overcastT = rainy;
     // Calibrated volumetric cumulus deck: Clear starry nights & Aurora skies open up completely (0.0);
@@ -290,7 +290,7 @@ export class EarthClouds {
           ? 0.58
           : rainy
             ? 0.36
-            : THREE.MathUtils.lerp(0.22, 0.44, liveCover) * (1 - nightPre * 0.45);
+            : THREE.MathUtils.lerp(0.22, 0.30, liveCover) * (1 - nightPre * 0.45);
 
     // Authentic ISA Lifting Condensation Level (LCL) clearance: fair-weather cumulus bases float
     // ~1.85-2.15 km above low-to-mid terrain/rooftops (e.g. Sao Paulo 0.76 km -> ~2.6 km MSL),
@@ -299,9 +299,9 @@ export class EarthClouds {
     const liftT = manualClear ? 2.15 : storm ? 1.55 : rainy ? 1.75 : 1.85;
     const minMslKm = manualClear ? 2.2 : storm ? 1.65 : rainy ? 1.85 : 1.9;
     const maxBaseMslKm = manualClear ? 3.85 : storm ? 4.8 : rainy ? 4.45 : 4.15;
-    const thickT = manualClear ? 1.65 : storm ? 4.5 : rainy ? 2.6 : 1.95 + 0.45 * coverT;
+    const thickT = manualClear ? 1.65 : storm ? 4.5 : rainy ? 2.6 : 2.25 + 0.45 * coverT;
     const stratusT = overcastT && !storm ? THREE.MathUtils.smoothstep(coverT, 0.76, 0.96) : 0;
-    const densityT = manualClear ? 1.22 : storm ? 1.72 : rainy ? 1.44 : 1.38;
+    const densityT = manualClear ? 1.48 : storm ? 1.95 : rainy ? 1.65 : 1.68;
 
     const e = (this.eased ??= {
       cover: coverT,
@@ -374,9 +374,8 @@ export class EarthClouds {
     u.uPatchNorth.value.copy(this.patchNorth);
 
     u.uSunDir.value.copy(sunDirWorld).normalize();
-    // Temporal reprojection accumulates 6-8 frames of IGN-jittered samples smoothly, allowing
-    // crisp anti-aliased clouds at 36-52 steps/frame with zero pixelation or framerate penalty.
-    u.uSteps.value = perf.tier === 'high' ? 52 : perf.tier === 'medium' ? 44 : 34;
+    // Temporal reprojection accumulates IGN-jittered samples smoothly for crisp sculptural cumulus.
+    u.uSteps.value = perf.tier === 'high' ? 58 : perf.tier === 'medium' ? 48 : 34;
     u.uSunSteps.value = perf.tier === 'low' ? 3 : 4;
     u.uDetail.value = perf.tier === 'low' ? 0 : 1;
     u.uFlash.value = lightningFlash;

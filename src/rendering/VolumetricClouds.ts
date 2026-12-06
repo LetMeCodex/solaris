@@ -115,50 +115,58 @@ float cloudAt(vec3 pKm, float detailW) {
   weatherAt(i, wide, farW, field, edge);
 
   float coverGate = smoothstep(0.0, 0.12, uCover);
-  float m = smoothstep(edge, edge + 0.1, field) * 0.86 * coverGate;
-  float v = uDeck;
+  float m = smoothstep(edge, edge + 0.1, field) * 0.88 * coverGate;
+  // In fair weather keep broken sculpted cumulus pockets with crisp clearings to canyons/lakes below
+  float v = uDeck * mix(smoothstep(0.32, 0.74, field * 0.65 + (wide * 0.5 + 0.5) * 0.35), 1.0, smoothstep(0.20, 0.58, uStratus));
   float billow = (readNoise(vec3(i.x, uAge * 0.15 + 11.0, i.z) / CS_IS).g - 0.5) * 2.0;
-  float E = clamp(smoothstep(edge, edge + 0.2, field) * 0.82 + 0.24 + billow * 0.22, 0.12, 1.0);
-  float I = smoothstep(0.0, 0.11, o) * (1.0 - smoothstep(E * 0.5, E, o));
-  float f = farW * 0.1 + 0.13;
-  float z = smoothstep(0.0, 0.11, o) * (1.0 - smoothstep(f * 0.45, f, o));
+  float E = clamp(smoothstep(edge, edge + 0.2, field) * 0.86 + 0.26 + billow * 0.26, 0.14, 1.0);
+  float I = smoothstep(0.0, 0.10, o) * (1.0 - smoothstep(E * 0.54, E, o));
+  float f = farW * 0.12 + mix(0.09, 0.14, uStratus);
+  float z = smoothstep(0.0, 0.10, o) * (1.0 - smoothstep(f * 0.48, f, o));
 
   if (I <= (1.0 - m) && z <= (1.0 - v)) return 0.0;
 
   vec3 V = i + vec3(wide, farW - 0.5, -wide) * CS_SS;
   vec3 F = vec3(uAge * 0.004, uAge * 0.0025, 0.0);
   float B = readNoise(V / CS_AS + F).r * 0.55 + readNoise(V / CS_XS + F.zxy + 0.37).r * 0.45;
-  float D = clamp((B - CS_Q) / (CS_VS - CS_Q), 0.0, 1.0);
+  float qFloor = mix(0.285, CS_Q, smoothstep(0.2, 0.6, uStratus));
+  float D = clamp((B - qFloor) / (CS_VS - qFloor), 0.0, 1.0);
 
   float r0 = clamp((D * I - (1.0 - m)) / max(m, 0.001), 0.0, 1.0);
   float r1 = clamp((D * z - (1.0 - v)) / max(v, 0.001), 0.0, 1.0);
   float e = max(r0, r1);
 
-  if (detailW > 0.02 && e > 0.0) {
+  if (detailW > 0.01 && e > 0.0) {
     vec4 C = readNoise(i / CS_NS - F * 9.0);
-    float d = C.g * 0.6 + C.b * 0.4;
-    // Soft billowy erosion preserves smooth photographic cloud rims without harsh dark speckles
-    float N = mix(d, 1.0 - d, clamp(o * 2.5, 0.0, 1.0)) * 0.24 * detailW;
-    e = smoothstep(0.0, 0.14, e) * clamp((e - N) / max(1.0 - N, 1e-4), 0.0, 1.0);
+    // Worley channels G/B/A encode (1 - distance): 1 at puffy cell centers, 0 at seams.
+    // Eroding by (1 - worley) carves crisp seams between convex rounded cauliflower turrets!
+    float billowHi = C.b * 0.54 + C.a * 0.46;
+    float wisps = readNoise(i / 0.85 - F * 16.0).b;
+    float domeField = mix(C.g * 0.46 + billowHi * 0.54, mix(billowHi, wisps, 0.36), clamp(o * 1.15, 0.0, 1.0));
+    float seam = 1.0 - domeField;
+    float erode = mix(0.42, 0.22, smoothstep(0.35, 0.85, uStratus));
+    float N = mix(seam, seam * 0.68 + (1.0 - C.a) * 0.32, clamp(o * 1.8, 0.0, 1.0)) * erode * detailW;
+    e = smoothstep(0.0, 0.075, e) * clamp((e - N) / max(1.0 - N, 1e-4), 0.0, 1.0);
   }
   return e;
 }
 
-float towardsSun(vec3 pKm) {
+float towardsSun(vec3 pKm, float detailSun) {
   float acc = 0.0;
   float prev = 0.0;
-  float s0 = 0.45 * uUnitKm;
-  float s1 = 1.40 * uUnitKm;
-  float s2 = 3.60 * uUnitKm;
-  float s3 = 8.50 * uUnitKm;
+  float s0 = 0.28 * uUnitKm;
+  float s1 = 1.15 * uUnitKm;
+  float s2 = 3.10 * uUnitKm;
+  float s3 = 7.60 * uUnitKm;
 
-  if (uSunSteps > 0.5) { acc += cloudAt(pKm + uSunDir * s0, 0.0) * (s0 - prev); prev = s0; }
+  if (uSunSteps > 0.5) { acc += cloudAt(pKm + uSunDir * s0, detailSun * 0.78) * (s0 - prev); prev = s0; }
   if (uSunSteps > 1.5) { acc += cloudAt(pKm + uSunDir * s1, 0.0) * (s1 - prev); prev = s1; }
   if (uSunSteps > 2.5) { acc += cloudAt(pKm + uSunDir * s2, 0.0) * (s2 - prev); prev = s2; }
   if (uSunSteps > 3.5) { acc += cloudAt(pKm + uSunDir * s3, 0.0) * (s3 - prev); }
 
-  float i = acc * uDensity * (0.55 / uUnitKm);
-  return (exp(-i) + 0.4 * exp(-0.22 * i)) / 1.4;
+  float i = acc * uDensity * (0.58 / uUnitKm);
+  // 5:1 photographic sunlit-to-shadow cauliflower turret sculpting
+  return 0.62 * exp(-i) + 0.26 * exp(-0.26 * i) + 0.12 * exp(-0.075 * i);
 }
 
 float hg(float mu, float g) {
@@ -224,7 +232,8 @@ void main() {
   float thick = max(uTop - uBase, 0.2);
 
   float mu = dot(rd, uSunDir);
-  float D = min(mix(hg(mu, 0.62), hg(mu, -0.25), 0.3), 2.6);
+  // Triple-lobe Henyey-Greenstein phase: sharp forward silver lining + broad forward + soft back-scatter
+  float D = min(hg(mu, 0.82) * 0.24 + hg(mu, 0.48) * 0.52 + hg(mu, -0.22) * 0.24, 3.4);
 
   // Horizon haze with subtle forward solar glare so far clouds melt smoothly into Solaris's sky dome
   vec3 upCam = normalize(-uEarthC);
@@ -238,26 +247,53 @@ void main() {
     float tMid = f + dStep * 0.5;
     vec3 N = ro + rd * tMid;
     float dUnits = tMid / uUnitKm;
-    float ss = uDetail > 0.5 ? (1.0 - smoothstep(6.0, 45.0, dUnits)) : 0.0;
-    float nearFade = smoothstep(-1.5, 5.0, dUnits) * 0.75 + 0.25;
-    float farFade = smoothstep(reach, reach * 0.80, tMid);
+    // Keep high-frequency Worley cauliflower detail sharp out to ~42 km ahead!
+    float ss = uDetail > 0.5 ? (1.0 - smoothstep(24.0, 240.0, dUnits)) : 0.0;
+    float nearFade = smoothstep(-1.5, 4.0, dUnits) * 0.8 + 0.2;
+    float farFade = smoothstep(reach, reach * 0.82, tMid);
     float Z = cloudAt(N, ss) * nearFade * farFade;
 
     if (Z > 0.003) {
-      float ts = towardsSun(N);
+      float ts = towardsSun(N, ss);
       float J = clamp((length(N - uEarthC) - rb) / thick, 0.0, 1.0);
-      // Physically-inspired Beer-Powder multi-scattering: luminous sunlit silver-lining rims + rich shaded bases
-      float powder = 1.0 - 0.65 * exp(-Z * 5.0);
+      // Physical Beer-Powder + Earthshine bottom bounce: crisp cream-gold cauliflower domes & cool sapphire-slate folds
+      float powder = 1.0 - 0.76 * exp(-Z * 6.0);
       float es = pow(ts, 1.15);
-      vec3 os = uSunCol * mix(min(D, 1.0) * 0.10, D * (0.72 + 0.55 * powder), es) * 0.85;
-      vec3 as = mix(uGroundAmb, uSkyAmb, smoothstep(0.05, 0.65, J)) * mix(0.75, 1.0, J);
+      vec3 os = uSunCol * mix(min(D, 1.05) * 0.08, D * (0.82 + 0.66 * powder), es) * 0.94;
+      // Clean cool sapphire-periwinkle undersides preserving sculptural 3D shadow crevices
+      vec3 earthBounce = uGroundAmb * (1.0 - J * 0.42);
+      vec3 as = mix(earthBounce, uSkyAmb, smoothstep(0.06, 0.76, J)) * mix(0.76, 1.02, J);
       vec3 flashLit = vec3(0.75, 0.85, 1.0) * uFlash * (0.4 + 0.6 * (1.0 - ts));
-      vec3 is = mix(R, os + as + flashLit, exp(-tMid / (reach * 0.62)));
+      // Keep horizon clouds bright luminous sunlit white-silver cleanly blended into horizon glow
+      vec3 RHorizon = mix(R, uSunCol * 0.42 + R * 0.62, 0.35 * smoothstep(-0.08, 0.22, sunUp));
+      vec3 is = mix(RHorizon, os + as + flashLit, exp(-max(tMid - 18.0, 0.0) / (reach * 1.35)));
       float K = 1.0 - exp(-Z * uDensity * dStep / uUnitKm);
       V += is * K * T;
       T *= (1.0 - K);
     }
     f += dStep;
+  }
+
+  // Subtle stratospheric 11.5 km ice-cirrus parallax layer (2-tap) for towering multi-layer scale
+  float rCirrus = uR0 + max(uTop + 4.2, 11.5);
+  if (T > 0.05 && camR < rCirrus) {
+    vec2 tC = sphere(ro, rd, uEarthC, rCirrus);
+    float dC = tC.y;
+    if (dC > 0.0 && dC < min(sceneKm, reach * 1.25)) {
+      vec3 pC = ro + rd * dC;
+      vec3 qC = uEarthRot * (pC - uEarthC);
+      vec2 cu = vec2(dot(qC, uPatchEast), dot(qC, uPatchNorth)) / max(uUnitKm * 28.0, 1.0) + uDrift * 0.04;
+      float w1 = readNoise(vec3(cu * 0.35, uAge * 0.002)).r;
+      float w2 = readNoise(vec3(cu * 1.15 + w1 * 0.45, uAge * 0.004 + 0.31)).g;
+      float wisp = smoothstep(0.48, 0.84, w1 * 0.55 + w2 * 0.45) * smoothstep(reach * 1.25, reach * 0.45, dC);
+      if (wisp > 0.01) {
+        float cFade = clamp(0.18 + uCover * 0.28, 0.0, 0.42);
+        vec3 cCol = mix(uSkyAmb * 0.65, uSunCol * (0.42 + 0.35 * pow(max(mu, 0.0), 4.0)), smoothstep(-0.08, 0.16, sunUp));
+        float aC = wisp * cFade * T;
+        V += mix(R, cCol, exp(-dC / (reach * 0.75))) * aC;
+        T *= (1.0 - aC);
+      }
+    }
   }
 
   gl_FragColor = vec4(V, T);
@@ -282,7 +318,7 @@ float linearDepth(float d) {
 }
 
 void main() {
-  vec4 curr = texture2D(tCurrent, vUv);
+  vec4 curr = textureLod(tCurrent, vUv, 0.0);
   if (uBlend <= 0.001) {
     gl_FragColor = curr;
     return;
@@ -305,7 +341,7 @@ void main() {
   vec4 m2 = vec4(0.0);
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
-      vec4 s = texture2D(tCurrent, vUv + vec2(float(x), float(y)) * uTexelSize);
+      vec4 s = textureLod(tCurrent, vUv + vec2(float(x), float(y)) * uTexelSize, 0.0);
       m1 += s;
       m2 += s * s;
     }
@@ -315,7 +351,7 @@ void main() {
   vec4 cMin = mean - sigma * 1.25;
   vec4 cMax = mean + sigma * 1.25;
 
-  vec4 hist = clamp(texture2D(tHistory, prevUv), cMin, cMax);
+  vec4 hist = clamp(textureLod(tHistory, prevUv, 0.0), cMin, cMax);
 
   // Reduce history weight across sharp foreground depth edges (buildings/ridges) and fast motion
   float dCur = linearDepth(textureLod(tDepth, vUv, 0.0).x);
@@ -371,17 +407,19 @@ void main() {
 
     float wSum = w00 + w10 + w01 + w11;
     if (wSum > 1e-4) {
-      c = (
-        texture2D(tClouds, uv00) * w00 +
-        texture2D(tClouds, uv10) * w10 +
-        texture2D(tClouds, uv01) * w01 +
-        texture2D(tClouds, uv11) * w11
-      ) / wSum;
+      vec4 s00 = textureLod(tClouds, uv00, 0.0);
+      vec4 s10 = textureLod(tClouds, uv10, 0.0);
+      vec4 s01 = textureLod(tClouds, uv01, 0.0);
+      vec4 s11 = textureLod(tClouds, uv11, 0.0);
+      c = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / wSum;
+      vec4 avg4 = (s00 + s10 + s01 + s11) * 0.25;
+      // Zero-cost edge-preserving cloud rim crispness against upsampling blur
+      c = clamp(c + (c - avg4) * 0.42, vec4(0.0), vec4(24.0, 24.0, 24.0, 1.0));
     } else {
-      c = texture2D(tClouds, vUv);
+      c = textureLod(tClouds, vUv, 0.0);
     }
   } else {
-    c = texture2D(tClouds, vUv);
+    c = textureLod(tClouds, vUv, 0.0);
   }
   gl_FragColor = vec4(max(c.rgb, 0.0), clamp(c.a, 0.0, 1.0));
 }
@@ -588,8 +626,8 @@ export class VolumetricCloudPass extends Pass {
 
   /** Adaptively update CloudSea target resolution and raymarch step scale. */
   public setAdaptiveQuality(scale: number, stepScale = 1): void {
-    const nextScale = Math.max(0.36, Math.min(0.85, scale));
-    this.u.uStepScale.value = Math.max(0.45, Math.min(1, stepScale));
+    const nextScale = Math.max(0.40, Math.min(0.95, scale));
+    this.u.uStepScale.value = Math.max(0.55, Math.min(1, stepScale));
     this.scale = nextScale;
     const nextW = Math.max(1, Math.round(this.lastWidth * this.scale));
     const nextH = Math.max(1, Math.round(this.lastHeight * this.scale));

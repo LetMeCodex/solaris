@@ -181,14 +181,21 @@ void main() {
     vec3 skyRef = apSky(sunUpS) * (0.25 + 0.75 * dayS) + uNightAir;
     vec3 sunColS = mix(vec3(1.0, 0.62, 0.38), vec3(1.0, 0.96, 0.9), smoothstep(0.02, 0.32, sunUpS));
     vec3 wcol = mix(deep * (0.15 + 0.85 * dayS), skyRef, fres);
+    // Bruneton/Toksvig GGX wave-slope ocean glint antialiased across pxM
+    float wAlpha = clamp(0.075 + smoothstep(10.0, 380.0, pxM) * 0.24, 0.075, 0.33);
+    float wA2 = wAlpha * wAlpha;
     vec3 hsRaw = Vs + sunDirS;
-    float gl = length(hsRaw) > 1e-9 ? max(dot(Nw, normalize(hsRaw)), 0.0) : 0.0;
-    wcol += sunColS * (pow(gl, 260.0) * 9.0 + pow(gl, 40.0) * 0.25) * dayS;
+    float ndh = length(hsRaw) > 1e-9 ? max(dot(Nw, normalize(hsRaw)), 0.0) : 0.0;
+    float wDen = (ndh * ndh) * (wA2 - 1.0) + 1.0;
+    float ggx = (wA2 / (3.14159265 * max(wDen * wDen, 1e-5))) * mix(0.22, 1.0, fres) * 0.22;
+    wcol += sunColS * (ggx + pow(ndh, 24.0) * 0.14) * dayS;
     vec3 hmRaw = Vs + uMoonDir;
     float gm = length(hmRaw) > 1e-9 ? max(dot(Nw, normalize(hmRaw)), 0.0) : 0.0;
-    wcol += uMoonLight * (pow(gm, 220.0) * 6.0 + pow(gm, 30.0) * 0.12) * (1.0 - dayS);
+    float wDenM = (gm * gm) * (wA2 - 1.0) + 1.0;
+    float mGlint = (wA2 / (3.14159265 * max(wDenM * wDenM, 1e-5))) * mix(0.22, 1.0, fres) * 0.14 + pow(gm, 22.0) * 0.08;
+    wcol += uMoonLight * mGlint * (1.0 - dayS);
     float dKm = length(cameraPosition - vWorld) * uKmPerUnit;
-    wcol = aerialPerspective(wcol, dKm, max(0.0, uCamAltKm * 0.5), uHaze, Vs, sunDirS, sunUpS);
+    wcol = aerialPerspectiveEx(wcol, dKm, uCamAltKm, 0.0, uHaze, Vs, sunDirS, sunUpS);
     gl_FragColor = vec4(max(wcol, vec3(0.0)), 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -323,9 +330,8 @@ void main() {
   float specDot = length(hSpecRaw) > 1e-9 ? max(dot(N, normalize(hSpecRaw)), 0.0) : 0.0;
   col += sunCol * pow(specDot, 60.0) * snow * 0.35 * day * shade;
 
-  float distKm = length(cameraPosition - vWorld) * uKmPerUnit;
-  float hMean = max(0.0, (uCamAltKm + hKm) * 0.5);
-  col = aerialPerspective(col, distKm, hMean, uHaze, V, sunDir, sunUp);
+  float dKm = length(cameraPosition - vWorld) * uKmPerUnit;
+  col = aerialPerspectiveEx(col, dKm, uCamAltKm, max(hKm, 0.0), uHaze, V, sunDir, sunUp);
   col = mix(col, col * col * (3.0 - 2.0 * col), 0.18);
   gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
   #include <tonemapping_fragment>

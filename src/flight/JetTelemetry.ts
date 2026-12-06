@@ -155,6 +155,19 @@ export interface JetTelemetry {
   blur: number;
   blurNdc: { x: number; y: number };
   lens: 'gopro' | null;
+  goproWeight?: number;
+  goproProjectionWeight?: number;
+  helmetWeight?: number;
+  interiorWeight?: number;
+  hudGlassWeight?: number;
+  externalHudWeight?: number;
+  preWarpFovDeg?: number;
+  displayedFovDeg?: number;
+  goproLensMode?: 'superview' | 'wide' | 'linear';
+  goproRollMode?: 'fpv' | 'horizon-lock';
+  isCameraCut?: boolean;
+  exposureTargetBias?: number;
+  cameraHorizonDistKm?: number;
   sunInView: number;
   canopySun: { x: number; y: number; k: number };
   sunNdc: { x: number; y: number; k: number };
@@ -329,6 +342,18 @@ export function createDefaultJetTelemetry(
     blur: 0,
     blurNdc: { x: 0, y: 0 },
     lens: null,
+    goproWeight: 0,
+    goproProjectionWeight: 0,
+    helmetWeight: 0,
+    interiorWeight: 1,
+    hudGlassWeight: 1,
+    externalHudWeight: 0,
+    preWarpFovDeg: 76,
+    displayedFovDeg: 76,
+    goproLensMode: 'superview',
+    goproRollMode: 'fpv',
+    isCameraCut: false,
+    exposureTargetBias: 0.98,
     sunInView: 0,
     canopySun: { x: 0.5, y: 0.5, k: 0 },
     sunNdc: { x: 0.5, y: 0.5, k: 0 },

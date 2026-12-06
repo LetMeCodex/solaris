@@ -264,7 +264,7 @@ function panelTextures(): { color: THREE.CanvasTexture; rough: THREE.CanvasTextu
     const t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(1 / 4, 1 / 4); // UVs are metres; one tile is 4 m
-    t.anisotropy = 8;
+    t.anisotropy = 16;
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     return t;
   };
@@ -347,6 +347,7 @@ const PLUME_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uLength;
   uniform float uCore;      // 1: the inner Mach shock-diamond core, 0: translucent outer flame sheath
+  uniform float uSkinMode;
   varying vec3 vPos;
   varying vec3 vNormalV;
   varying vec3 vViewDir;
@@ -379,31 +380,60 @@ const PLUME_FRAG = /* glsl */ `
     diamonds *= airMask;
     diamondHalo *= airMask;
 
-    // View-angle compensated volumetric body: stays vividly visible from dead-astern chase view!
+    // View-angle compensated volumetric body: continuous cohesive translucent plasma cone enclosing focused diamonds!
     float axialBoost = smoothstep(0.54, 0.93, vAxialView);
-    float cellWave = 0.76 + 0.24 * cos((t - 0.085) * 43.3);
-    float bodyOuter = mix(pow(facing, 1.35), 0.78, axialBoost);
-    float bodyCore = mix(pow(facing, 1.95), 0.92, axialBoost);
-    float fadeOuter = pow(1.0 - t, mix(1.35, 2.2, uVacuum)) * lipFade;
-    float fadeCore = pow(1.0 - t, 1.2) * lipFade;
+    float cellWave = 0.86 + 0.14 * cos((t - 0.085) * 43.3);
+    float bodyOuter = mix(pow(facing, 1.25), 0.82, axialBoost);
+    float bodyCore = mix(pow(facing, 1.85), 0.94, axialBoost);
+    float fadeOuter = pow(1.0 - t, mix(1.05, 1.85, uVacuum)) * lipFade;
+    float fadeCore = pow(1.0 - t, 1.05) * lipFade;
 
     vec3 dryCol = vec3(0.28, 0.54, 0.96);                  // military dry power: crisp translucent heat-blue
     vec3 blueCollar = vec3(0.36, 0.58, 1.0);               // stoichiometric blue-violet combustion collar at lip
-    vec3 abOuter = mix(vec3(1.0, 0.54, 0.12), vec3(1.0, 0.24, 0.03), smoothstep(0.10, 0.80, t));
-    vec3 abCol = mix(blueCollar, abOuter, smoothstep(0.02, 0.18, t));
+    vec3 abOuter = mix(vec3(1.0, 0.30, 0.05), vec3(0.84, 0.07, 0.01), smoothstep(0.06, 0.85, t));
+    vec3 abCol = mix(blueCollar, abOuter, smoothstep(0.02, 0.14, t));
     vec3 envCol = mix(dryCol, abCol, smoothstep(0.05, 0.35, uBoost));
-    vec3 diamondCol = mix(vec3(1.0, 0.78, 0.38), vec3(0.94, 0.97, 1.0), smoothstep(0.22, 0.90, diamonds));
-
+    vec3 diamondCol = mix(vec3(1.0, 0.64, 0.18), vec3(1.0, 0.88, 0.42), smoothstep(0.28, 0.94, diamonds));
     float pwrDry = 0.05 + 0.28 * uThrottle;
     float pwrAb = 1.15 + 1.55 * uBoost;
     float pwr = mix(pwrDry, pwrAb, smoothstep(0.04, 0.35, uBoost));
-
-    // Outer translucent shear cone (uCore == 0) frames the flame clearly in daylight without whiteout
     float aOuter = bodyOuter * fadeOuter * cellWave * (0.42 + 0.38 * flow) * pwr * 0.56;
-    // Inner Mach shock-diamond train (uCore == 1): dark inter-shock troughs + blazing pale-blue-gold diamonds
     float aCore = bodyCore * fadeCore * (0.08 * pwr + diamondHalo * 0.52 * pwr + diamonds * 1.75 * pwr);
-
-    vec3 outRgb = mix(envCol * aOuter, mix(abOuter, diamondCol, clamp(diamonds * 1.25 + 0.22, 0.0, 1.0)) * aCore, uCore);
+    vec3 outRgb = mix(envCol * aOuter, mix(abOuter, diamondCol, clamp(diamonds * 1.05 + 0.16, 0.0, 1.0)) * aCore, uCore);
+    if (uSkinMode > 4.5) {
+      // Myth x Machine (Pass 27): intense icy-cyan supersonic plasma sheath + razor biconical Mach shock diamonds (><)
+      float swirlA = noise(vec2(ang * 4.2 + uTime * 6.8, t * 9.5 - uTime * 38.0));
+      float swirlB = noise(vec2(ang * 10.6 - uTime * 11.4, t * 23.0 - uTime * 68.0));
+      float swirlC = noise(vec2(ang * 6.0 - t * 14.0 + swirlA * 4.2, t * 16.0 - uTime * 48.0));
+      float ragged = clamp(swirlA * 0.46 + swirlB * 0.34 + swirlC * 0.20, 0.0, 1.0);
+      float shearErode = clamp(facing - pow(1.0 - ragged, 1.35) * (0.20 + 0.34 * smoothstep(0.05, 0.55, t)), 0.0, 1.0);
+      float edgeErode = smoothstep(0.10, 0.78, shearErode);
+      float ribbon = pow(smoothstep(0.24, 0.88, swirlC), 1.45);
+      float flowTurb = smoothstep(0.14, 0.88, ragged) * (0.45 + 0.55 * ribbon);
+      float throatEntry = smoothstep(0.0, 0.04, t);
+      float tailFadeOuter = (1.0 - smoothstep(0.26, 0.98, t + (ragged - 0.5) * 0.24)) * lipFade;
+      float tailFadeCore = (1.0 - smoothstep(0.58, 0.94, t)) * throatEntry;
+      // Continuous volumetric inner core flow + subtle compression modulation (SHOCK_DISC_FRAG draws solid radial diamond nodes inside!)
+      float dShock = 0.0;
+      for (int k = 0; k < 4; k++) {
+        float kx = 0.14 + float(k) * 0.175;
+        float dc = (t - kx) / 0.068;
+        float w = pow(1.0 - float(k) / 4.4, 0.55);
+        dShock += exp(-dc * dc) * w;
+      }
+      dShock *= airMask * tailFadeCore;
+      float bodyOuterIon = pow(edgeErode, 1.35) * (0.48 + 0.52 * flowTurb);
+      float pwrIon = mix(0.06 + 0.22 * uThrottle, 0.96 + 1.02 * uBoost, smoothstep(0.04, 0.32, uBoost));
+      float aIon = bodyOuterIon * tailFadeOuter * pwrIon * 0.88;
+      float coreAxis = pow(facing, 2.85);
+      float axialJet = 0.34 + dShock * 0.95;
+      float aCore = coreAxis * tailFadeCore * axialJet * pwrIon;
+      vec3 sapphireSheath = mix(vec3(0.06, 0.48, 1.00), vec3(0.32, 0.88, 1.00), smoothstep(0.0, 0.45, ribbon) * 0.65 + (1.0 - t) * 0.35);
+      sapphireSheath = mix(sapphireSheath, vec3(0.42, 0.24, 1.00), smoothstep(0.55, 0.95, t) * 0.42);
+      vec3 diamondCore = mix(vec3(0.28, 0.84, 1.00), vec3(1.00, 0.62, 0.26), smoothstep(0.18, 0.72, dShock));
+      diamondCore = mix(diamondCore, vec3(1.00, 0.98, 0.90), smoothstep(0.62, 1.00, dShock));
+      outRgb = mix(sapphireSheath * aIon, diamondCore * aCore, uCore);
+    }
     outRgb *= mix(1.0, 0.45, uVacuum);
     gl_FragColor = vec4(outRgb, 1.0);
   }
@@ -423,15 +453,27 @@ const SHOCK_DISC_FRAG = /* glsl */ `
   uniform float uVacuum;
   uniform float uTime;
   uniform float uWeight;
+  uniform float uSkinMode;
   varying vec2 vUv;
   void main() {
     float r = length(vUv * 2.0 - 1.0);
-    float core = exp(-r * r * 6.5);
-    float halo = exp(-r * r * 2.2);
+    float core = exp(-r * r * 14.0);
+    float halo = exp(-r * r * 3.6);
     float pulse = 0.90 + 0.10 * sin(uTime * 54.0 + uWeight * 12.0);
     float vis = (1.0 - uVacuum) * smoothstep(0.08, 0.55, uBoost) * uWeight * pulse;
-    vec3 col = mix(vec3(1.0, 0.52, 0.12), vec3(0.95, 0.96, 1.0), core);
-    float intensity = (halo * 0.45 + core * 1.45) * vis * (0.75 + 0.85 * uBoost);
+    vec3 col = mix(vec3(0.98, 0.32, 0.04), vec3(1.0, 0.80, 0.30), core);
+    if (uSkinMode > 4.5) {
+      // Myth x Machine: solid volumetric supersonic shock diamond node filling core with icy-cyan envelope & amber-white tip
+      if (uWeight < 0.38) discard;
+      float mCore = exp(-r * r * 48.0);
+      float mHalo = exp(-r * r * 12.0);
+      vec3 mythShockCol = mix(vec3(0.24, 0.84, 1.00), vec3(1.00, 0.68, 0.34), smoothstep(0.20, 0.72, mCore));
+      mythShockCol = mix(mythShockCol, vec3(1.00, 0.98, 0.94), pow(mCore, 2.2));
+      float mythInt = (mHalo * 0.32 + mCore * 0.88) * vis * (0.50 + 0.55 * uBoost);
+      gl_FragColor = vec4(mythShockCol * mythInt, 1.0);
+      return;
+    }
+    float intensity = (halo * 0.14 + core * 0.68) * vis * (0.50 + 0.45 * uBoost);
     gl_FragColor = vec4(col * intensity, 1.0);
   }
 `;
@@ -501,7 +543,7 @@ export interface AirframeAnchors {
  */
 export const SU30_URL = 'models/su30mkk.glb';
 export const SU30_ANCHORS: AirframeAnchors = {
-  name: 'SU-30MKK',
+  name: 'SU-30MKI',
   credit: { title: 'Su-30MKK with Kh-59M', author: 'Jeyhun1985', url: 'https://sketchfab.com/3d-models/su-30mkk-with-kh-59m-da768c092b0f49b6b8bcb9e917e1e6a0' },
   noseAlongPositiveZ: true,
   lengthM: 22.6,
@@ -533,6 +575,8 @@ export const SU30_ANCHORS: AirframeAnchors = {
     'ffeddf5a-6eb4-4326-a840-bd26797b18c6': { color: 0x383d44, roughness: 0.86, metalness: 0.15, envMapIntensity: 0.3 },
     '3324ca19-059f-4f68-9c3d-7a7f86712c55': { color: 0x161a1f, roughness: 0.82, metalness: 0.18, envMapIntensity: 0.28 },
     'ff5a8533-2b31-4c3e-a6d1-db2b4d924566': { color: 0x7c848e, roughness: 0.86, metalness: 0.14, envMapIntensity: 0.34 },
+    // Underwing pylons & Kh-59M ordnance: muted warm titanium-grey satin so missiles integrate cleanly
+    'fada9c87-19b5-4acf-bc35-040720505049': { color: 0x9b978f, roughness: 0.58, metalness: 0.24, envMapIntensity: 0.40 },
   },
   strakeVortex: [new THREE.Vector3(-2.05, 0.22, -2.55), new THREE.Vector3(2.05, 0.22, -2.55)],
   wheelAnchors: {
@@ -599,8 +643,8 @@ export const GRIPEN_ANCHORS: AirframeAnchors = {
     // Multi-function displays: deep matte anti-glare OLED backing (replaced at runtime by MfdDisplays)
     dynamic_mfd: { color: 0x050a08, roughness: 0.14, emissive: 0x071a11, envMapIntensity: 0.12 },
     // Military Nextel matte charcoal cockpit coaming & HUD housing: eliminates sunlit white washout
-    saab_jas39a_cockpit: { color: 0x9298a0, roughness: 0.89, metalness: 0.08, envMapIntensity: 0.30 },
-    sw_sight_saab_39c: { color: 0x4b5058, roughness: 0.92, metalness: 0.12, envMapIntensity: 0.24 },
+    saab_jas39a_cockpit: { color: 0x2c3138, roughness: 0.90, metalness: 0.08, envMapIntensity: 0.24 },
+    sw_sight_saab_39c: { color: 0x1a1e24, roughness: 0.93, metalness: 0.10, envMapIntensity: 0.18 },
     sw_gauge_mfd_jas39a: { color: 0x5c626b, roughness: 0.86, metalness: 0.14, envMapIntensity: 0.28 },
     saab_jas39a_lables: { color: 0xb0b7bf, roughness: 0.85, metalness: 0.05, envMapIntensity: 0.32 },
     seat_saab_jas39: { color: 0x989ea5, roughness: 0.87, metalness: 0.08, envMapIntensity: 0.34 },
@@ -911,7 +955,12 @@ interface ArticulatedRig {
   tvcPivots: THREE.Group[];
   irisPetals: THREE.Group[][];
   turbineRotors: THREE.Group[];
+  mythVoidMeshes: THREE.Mesh[];
+  linerMats: THREE.MeshStandardMaterial[];
   flameholderMats: THREE.MeshStandardMaterial[];
+  flameholderGroups: THREE.Group[];
+  mythIgniterMats: THREE.ShaderMaterial[];
+  mythIgniterMeshes: THREE.Mesh[];
   turbineAngleRad: number;
   airbrakes: AirbrakeUnit[];
   gear: GearLegRig[];
@@ -951,6 +1000,8 @@ export class JetModel {
   private hullSkinMats: THREE.MeshPhysicalMaterial[] = [];
   private canopyMats: THREE.MeshPhysicalMaterial[] = [];
   private markingsTex: THREE.CanvasTexture | null = null;
+  private mythReliefTex: THREE.Texture | null = null;
+  private mythFxTex: THREE.Texture | null = null;
   private airframeDisposables: Array<{ dispose(): void }> = [];
   private loadToken = 0;
   private readonly skinTmpV = new THREE.Vector3();
@@ -973,6 +1024,8 @@ export class JetModel {
     uCanopyMode: { value: 0 },
     uSkinInside: { value: 0 },
     uMarkingsTex: { value: null as THREE.Texture | null },
+    uMythReliefTex: { value: null as THREE.Texture | null },
+    uMythFxTex: { value: null as THREE.Texture | null },
   };
   private holoAuraGroup: THREE.Group | null = null;
   private holoAuraQuads: THREE.Mesh[] = [];
@@ -987,6 +1040,15 @@ export class JetModel {
     seed: Float32Array;
     size: Float32Array;
     rng: number;
+  } | null = null;
+  private mythArcsMesh: THREE.Mesh | null = null;
+  private mythArcsMat: THREE.ShaderMaterial | null = null;
+  private mythArcState: {
+    timer: number;
+    rng: number;
+    pts: Float32Array;
+    segSeeds: Float32Array;
+    segTs: Float32Array;
   } | null = null;
 
   /** Set the active 3D livery (`'flame_phantom'`, `'plasma_ion'`, `'nebula_prism'`, `'aurora_jade'`, or `'stock'`) without shader recompilation. */
@@ -1061,27 +1123,83 @@ export class JetModel {
   private getMarkingsTexture(): THREE.CanvasTexture {
     if (this.markingsTex) return this.markingsTex;
     const c = document.createElement('canvas');
-    c.width = 1024;
-    c.height = 256;
+    c.width = 2048;
+    c.height = 512;
     const ctx = c.getContext('2d') as CanvasRenderingContext2D;
     ctx.clearRect(0, 0, c.width, c.height);
-    // Crisp high-contrast stencil 'SB-143' matching SU-30MKI Flame Phantom nose lettering
+    // High-DPI stencil 'SB-143' matching SU-30MKI forward cheek nomenclature
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = '800 172px "Bahnschrift", "DIN Condensed", "Arial Narrow", "Inter", sans-serif';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 8;
-    ctx.strokeStyle = 'rgba(245, 247, 250, 0.35)';
-    ctx.strokeText('SB-143', 512, 132);
-    ctx.fillStyle = '#181c22';
-    ctx.fillText('SB-143', 512, 132);
+    ctx.font = '800 328px "Bahnschrift", "DIN Condensed", "Arial Narrow", "Inter", sans-serif';
+    ctx.fillStyle = '#090b10';
+    ctx.fillText('SB-143', 1024, 264);
     const t = new THREE.CanvasTexture(c);
     t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 8;
+    t.anisotropy = 16;
     this.markingsTex = t;
     this.skinU.uMarkingsTex.value = t;
     this.disposables.push(t);
     return t;
+  }
+
+  /** Lazy-init neutral ivory fallback + async browser load of full-color 2K Myth x Machine livery atlas (sRGB). */
+  private getMythReliefTexture(): THREE.Texture {
+    if (this.mythReliefTex) return this.mythReliefTex;
+    const fallback = new THREE.DataTexture(new Uint8Array([220, 215, 206, 255]), 1, 1, THREE.RGBAFormat);
+    fallback.colorSpace = THREE.SRGBColorSpace;
+    fallback.needsUpdate = true;
+    this.mythReliefTex = fallback;
+    this.skinU.uMythReliefTex.value = fallback;
+    this.disposables.push(fallback);
+
+    if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.anisotropy = 16;
+        tex.needsUpdate = true;
+        this.mythReliefTex = tex;
+        this.skinU.uMythReliefTex.value = tex;
+        this.disposables.push(tex);
+      };
+      img.src = `${import.meta.env.BASE_URL}textures/myth_relief_atlas.webp`;
+    }
+    return fallback;
+  }
+
+  /** Lazy-init linear 1:1 aligned 2K Myth x Machine Depth/POM Height (R), Purple Emissive (G), and Cavity AO (B) atlas. */
+  private getMythFxTexture(): THREE.Texture {
+    if (this.mythFxTex) return this.mythFxTex;
+    const fallback = new THREE.DataTexture(new Uint8Array([165, 0, 40, 255]), 1, 1, THREE.RGBAFormat);
+    fallback.colorSpace = THREE.NoColorSpace;
+    fallback.needsUpdate = true;
+    this.mythFxTex = fallback;
+    this.skinU.uMythFxTex.value = fallback;
+    this.disposables.push(fallback);
+
+    if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.anisotropy = 16;
+        tex.needsUpdate = true;
+        this.mythFxTex = tex;
+        this.skinU.uMythFxTex.value = tex;
+        this.disposables.push(tex);
+      };
+      img.src = `${import.meta.env.BASE_URL}textures/myth_fx_atlas.webp`;
+    }
+    return fallback;
   }
 
   private applySkinMaterialProps(): void {
@@ -1105,21 +1223,50 @@ export class JetModel {
           }
         | undefined;
       if (isCustom) {
+        if (!mat.userData.stockMaps) {
+          mat.userData.stockMaps = {
+            aoMap: mat.aoMap,
+            roughnessMap: mat.roughnessMap,
+            metalnessMap: mat.metalnessMap,
+            normalMap: mat.normalMap,
+            bumpMap: mat.bumpMap,
+          };
+        }
         const isRivet = !!mat.userData.isRivetLayer;
         mat.color.setHex(0xffffff);
         mat.roughness = 1.0;
         mat.metalness = 1.0;
         mat.emissive.setHex(0xffffff);
         mat.emissiveIntensity = 1.0;
-        mat.clearcoat = isRivet ? 0.20 : 0.82;
-        mat.clearcoatRoughness = isRivet ? 0.32 : 0.085;
-        mat.envMapIntensity = 0.92;
-        mat.aoMapIntensity = 0.05;
-        mat.iridescence = isRivet ? 0.15 : mode === 4 ? 0.85 : mode >= 2 ? 0.55 : 0.35;
-        mat.iridescenceIOR = mode === 2 ? 1.62 : mode === 3 ? 1.82 : mode === 4 ? 1.72 : 1.48;
-        mat.iridescenceThicknessRange = mode === 4 ? [220, 560] : mode === 3 ? [260, 620] : [180, 480];
-        mat.normalScale?.set(0.45, 0.45);
+        mat.clearcoat = isRivet ? 0.10 : mode === 5 ? 0.46 : 0.48;
+        mat.clearcoatRoughness = isRivet ? 0.28 : mode === 5 ? 0.14 : 0.18;
+        mat.envMapIntensity = mode === 5 ? 0.36 : 0.40;
+        mat.aoMapIntensity = 0.0;
+        // Strip muddy low-res Sketchfab camo AO/dirt/bump maps on bespoke finishes; procedural micro-seams supply clean panel crispness
+        const hadMaps = !!(mat.aoMap || mat.roughnessMap || mat.metalnessMap || mat.normalMap || mat.bumpMap);
+        mat.aoMap = null;
+        mat.roughnessMap = null;
+        mat.metalnessMap = null;
+        mat.normalMap = null;
+        mat.bumpMap = null;
+        mat.iridescence = isRivet ? 0.04 : mode === 5 ? 0.02 : mode === 4 ? 0.14 : mode === 3 ? 0.20 : mode === 2 ? 0.16 : 0.06;
+        mat.iridescenceIOR = mode === 5 ? 1.60 : mode === 2 ? 1.50 : mode === 3 ? 1.62 : mode === 4 ? 1.56 : 1.42;
+        mat.iridescenceThicknessRange = mode === 5 ? [240, 520] : mode === 4 ? [240, 480] : mode === 3 ? [260, 520] : [180, 400];
+        mat.normalScale?.set(0.04, 0.04);
+        if (hadMaps) mat.needsUpdate = true;
       } else if (stock) {
+        const smaps = mat.userData.stockMaps as
+          | { aoMap: THREE.Texture | null; roughnessMap: THREE.Texture | null; metalnessMap: THREE.Texture | null; normalMap: THREE.Texture | null; bumpMap?: THREE.Texture | null }
+          | undefined;
+        if (smaps) {
+          const needRestore = mat.aoMap !== smaps.aoMap || mat.normalMap !== smaps.normalMap || mat.bumpMap !== (smaps.bumpMap ?? null);
+          mat.aoMap = smaps.aoMap;
+          mat.roughnessMap = smaps.roughnessMap;
+          mat.metalnessMap = smaps.metalnessMap;
+          mat.normalMap = smaps.normalMap;
+          mat.bumpMap = smaps.bumpMap ?? null;
+          if (needRestore) mat.needsUpdate = true;
+        }
         mat.color.copy(stock.color);
         mat.roughness = stock.roughness;
         mat.metalness = stock.metalness;
@@ -1140,17 +1287,25 @@ export class JetModel {
     const inside = this.insideOn;
     const tint = this.canopyTint;
     for (const mat of this.canopyMats) {
-      const stock = mat.userData.stockProps as
-        | {
-            color: THREE.Color;
-            roughness: number;
-            metalness: number;
-            opacity: number;
-            envMapIntensity: number;
-            iridescence: number;
-            iridescenceIOR: number;
-          }
-        | undefined;
+      if (!mat.userData.stockCanopyMaps) {
+        mat.userData.stockCanopyMaps = {
+          map: mat.map,
+          aoMap: mat.aoMap,
+          roughnessMap: mat.roughnessMap,
+          metalnessMap: mat.metalnessMap,
+          normalMap: mat.normalMap,
+        };
+      }
+      const hadCanopyMaps = !!(mat.map || mat.aoMap || mat.roughnessMap || mat.metalnessMap || mat.normalMap);
+      if (hadCanopyMaps) {
+        // Strip Sketchfab canopy dust/scratch roughness maps so exterior acrylic reads optical Swiss watch glass
+        mat.map = null;
+        mat.aoMap = null;
+        mat.roughnessMap = null;
+        mat.metalnessMap = null;
+        mat.normalMap = null;
+        mat.needsUpdate = true;
+      }
       if (inside) {
         mat.color.setHex(0xb8c4cc);
         mat.roughness = 0.025;
@@ -1159,36 +1314,39 @@ export class JetModel {
         mat.envMapIntensity = 0.35;
         mat.iridescence = 0.05;
       } else if (tint === 'gold') {
-        mat.color.setHex(0xc88b22);
-        mat.roughness = 0.04;
-        mat.metalness = 0.38;
-        mat.opacity = 0.68;
-        mat.envMapIntensity = 1.75;
-        mat.iridescence = 1.0;
-        mat.iridescenceIOR = 1.85;
-        mat.iridescenceThicknessRange = [280, 560];
+        mat.color.setHex(0xd4962a);
+        mat.roughness = 0.022;
+        mat.metalness = 0.24;
+        mat.opacity = 0.36;
+        mat.envMapIntensity = 1.25;
+        mat.iridescence = 0.92;
+        mat.iridescenceIOR = 1.82;
+        mat.iridescenceThicknessRange = [290, 540];
         mat.clearcoat = 1.0;
-        mat.clearcoatRoughness = 0.04;
+        mat.clearcoatRoughness = 0.025;
       } else if (tint === 'smoked') {
         mat.color.setHex(0x0c0e13);
-        mat.roughness = 0.03;
-        mat.metalness = 0.12;
-        mat.opacity = 0.62;
-        mat.envMapIntensity = 1.35;
-        mat.iridescence = 0.12;
+        mat.roughness = 0.025;
+        mat.metalness = 0.10;
+        mat.opacity = 0.54;
+        mat.envMapIntensity = 1.05;
+        mat.iridescence = 0.08;
         mat.iridescenceIOR = 1.45;
         mat.clearcoat = 1.0;
-        mat.clearcoatRoughness = 0.04;
-      } else if (stock) {
-        mat.color.copy(stock.color);
-        mat.roughness = stock.roughness;
-        mat.metalness = stock.metalness;
-        mat.opacity = stock.opacity;
-        mat.envMapIntensity = stock.envMapIntensity;
-        mat.iridescence = stock.iridescence;
-        mat.iridescenceIOR = stock.iridescenceIOR;
-        mat.clearcoat = 0.35;
-        mat.clearcoatRoughness = 0.06;
+        mat.clearcoatRoughness = 0.03;
+      } else {
+        // Ultra-clear optical sapphire acrylic revealing cockpit seats sharply
+        mat.color.setHex(0xe8f1fa);
+        mat.roughness = 0.016;
+        mat.metalness = 0.01;
+        mat.transparent = true;
+        mat.depthWrite = false;
+        mat.opacity = 0.14;
+        mat.envMapIntensity = 0.72;
+        mat.iridescence = 0.04;
+        mat.iridescenceIOR = 1.38;
+        mat.clearcoat = 1.0;
+        mat.clearcoatRoughness = 0.022;
       }
     }
   }
@@ -1237,6 +1395,7 @@ export class JetModel {
   }
   private glassEnv: { value: THREE.Texture | null } = { value: null };
   private glassEnvK = { value: 0 };
+  private glassInsideBlend = { value: 1 };
 
   /** The canopy bubble (hidden while the cockpit is captured for its own reflection). */
   public get canopyBubble(): THREE.Mesh | null {
@@ -1410,6 +1569,7 @@ export class JetModel {
       shader.uniforms.uGlassSunK = this.glassSunK;
       shader.uniforms.uGlassEnv = this.glassEnv;
       shader.uniforms.uGlassEnvK = this.glassEnvK;
+      shader.uniforms.uGlassInsideBlend = this.glassInsideBlend;
       shader.uniforms.uGlassEye = this.glassEye;
       shader.uniforms.uGlassToWorld = this.glassToWorld;
       // Dust and wiped smears fixed to the glass itself (they shift with the head, as on a real canopy)
@@ -1433,6 +1593,7 @@ uniform vec3 uGlassSun;
 uniform float uGlassSunK;
 uniform samplerCube uGlassEnv;
 uniform float uGlassEnvK;
+uniform float uGlassInsideBlend;
 varying vec3 vGlassLocal;
 varying vec2 vGlassUv;
 varying vec3 vGlassNrm;
@@ -1455,7 +1616,7 @@ float gSpecks(vec3 p, float scale) {
   vec3 c = floor(q);
   vec3 f = fract(q) - 0.5;
   float r = 0.06 + 0.16 * gH(c + 3.1);
-  return step(0.84, gH(c)) * smoothstep(r, r * 0.3, length(f));
+  return step(0.84, gH(c)) * (1.0 - smoothstep(r * 0.3, r, length(f)));
 }
 // Fine acrylic canopy micro-scratches / cleaning hairline arcs (visible only under direct sunlight)
 float gMicroScratch(vec2 uv) {
@@ -1468,7 +1629,7 @@ float gMicroScratch(vec2 uv) {
   float cs = cos(ang), sn = sin(ang);
   vec2 r = vec2(f.x * cs - f.y * sn, f.x * sn + f.y * cs);
   float len = 0.26 + 0.18 * fract(h * 19.7);
-  float line = smoothstep(0.014, 0.002, abs(r.y)) * smoothstep(len, len * 0.4, abs(r.x));
+  float line = (1.0 - smoothstep(0.002, 0.014, abs(r.y))) * (1.0 - smoothstep(len * 0.4, len, abs(r.x)));
   return line;
 }`)
         .replace(
@@ -1477,17 +1638,16 @@ float gMicroScratch(vec2 uv) {
   vec3 V = normalize(vViewPosition);
   float nv = abs(dot(normalize(normal), V));
   float fres = pow(1.0 - nv, 3.8);
-  // Coated fighter acrylic canopy: crisp ~5% head-on reflection (crystal-clear forward sightline),
-  // smoothly building to ~38% grazing sky/cockpit reflection so the bubble reads without milky haze
+  // Coated fighter acrylic canopy: keep center forward sightline crystal-clear (~1% reflection)
+  // so no dark cockpit/wing silhouette clouds the sky; build grazing reflection on side dome curves
   vec3 reflDir = inverseTransformDirection(reflect(-V, normalize(normal)), viewMatrix);
-  float reflK = mix(0.05, 0.38, pow(1.0 - nv, 4.2));
+  float sideDoming = smoothstep(0.14, 0.78, abs(vGlassUv.x - 0.5) * 2.0 + 0.35 * (1.0 - nv));
+  float reflK = mix(0.010, 0.26, pow(1.0 - nv, 4.6)) * sideDoming;
   vec3 mirrored = textureCube(uGlassEnv, reflDir).rgb;
   // Softly compress HDR reflection spikes so direct bright clouds never wash the canopy milky white
-  mirrored = mirrored / (vec3(1.0) + mirrored * 0.38);
-  // The pilot in the glass: the cube is captured from the eye, inside the helmet, so it can never
-  // see the pilot; the helmet and the shoulders are traced here instead, as the glass mirrors
-  // them back (looking sideways you see your own helmet faintly in the canopy, as in real footage)
-  {
+  mirrored = mirrored / (vec3(1.0) + mirrored * 0.42);
+  // The pilot in the glass: only faintly visible on steep side shoulders (never floating in center sky)
+  if (sideDoming > 0.25) {
     vec3 Vl = normalize(vGlassLocal - uGlassEye);
     vec3 Rl = reflect(Vl, normalize(vGlassNrm));
     vec3 headC = uGlassEye + vec3(0.0, 0.025, 0.075);
@@ -1513,13 +1673,14 @@ float gMicroScratch(vec2 uv) {
         float strap = step(abs(abs(hn.x) - 0.45), 0.08);
         obj = mix(vec3(0.21, 0.22, 0.16), vec3(0.06, 0.06, 0.055), strap) * amb;
       }
-      mirrored = obj;
+      mirrored = mix(mirrored, obj, smoothstep(0.25, 0.72, sideDoming) * 0.75);
     }
   }
   outgoingLight = mirrored * reflK * uGlassEnvK;
-  float a = 0.022 + 0.19 * fres;
-  // Subtle laminated fighter canopy cool-emerald coating tint
-  outgoingLight += vec3(0.004, 0.009, 0.011);
+  float a = 0.005 + 0.17 * fres;
+  // Subtle laminated fighter canopy cool-emerald coating tint (scaled by scene light so night sky stays crisp)
+  float envL = min(1.0, dot(mirrored, vec3(0.33)));
+  outgoingLight += vec3(0.002, 0.006, 0.008) * (uGlassSunK * 0.70 + envL * 0.85);
   // Near the frame the acrylic is thick and seen edge-on: green-teal laminated edge rim deepening
   // into the rubber seal so the bubble outline stays crisp from inside
   float toSill = min(vGlassUv.x, 1.0 - vGlassUv.x);
@@ -1533,13 +1694,15 @@ float gMicroScratch(vec2 uv) {
   float glint = pow(sAlign, 1100.0) * 5.2 + pow(sAlign, 72.0) * 0.10;
   outgoingLight += vec3(1.0, 0.94, 0.82) * glint * uGlassSunK;
   a += min(0.45, glint * 0.18) * uGlassSunK;
-  // Micro-dust and fine acrylic hairline scratches: invisible in shade, catching warm fire toward the Sun
-  float dust = gSpecks(vGlassLocal, 145.0) + 0.65 * gSpecks(vGlassLocal + 3.7, 320.0);
-  float scratch = gMicroScratch(vGlassUv) + 0.6 * gMicroScratch(vGlassUv * 1.63 + vec2(0.31, 0.19));
-  float toward = pow(max(dot(-V, uGlassSun), 0.0), 5.5) * uGlassSunK;
-  outgoingLight += vec3(1.0, 0.94, 0.80) * (dust * (0.025 + 1.9 * toward) + scratch * (0.008 + 0.42 * toward));
-  a += dust * (0.035 + 0.32 * toward) + scratch * (0.01 + 0.12 * toward);
-  diffuseColor.a = clamp(a, 0.0, 0.88);
+  // Micro-dust and fine acrylic hairline scratches: localized toward arched side glazing & direct sun cone
+  float centerClear = smoothstep(0.18, 0.68, abs(vGlassUv.x - 0.5) * 2.0);
+  float dust = (gSpecks(vGlassLocal, 145.0) + 0.65 * gSpecks(vGlassLocal + 3.7, 320.0)) * centerClear;
+  float scratch = (gMicroScratch(vGlassUv) + 0.5 * gMicroScratch(vGlassUv * 1.63 + vec2(0.31, 0.19))) * centerClear;
+  float toward = pow(max(dot(-V, uGlassSun), 0.0), 6.0) * uGlassSunK;
+  outgoingLight += vec3(1.0, 0.94, 0.80) * (dust * (0.004 + 1.35 * toward) + scratch * (0.002 + 0.28 * toward));
+  a += dust * (0.008 + 0.22 * toward) + scratch * (0.003 + 0.08 * toward);
+  outgoingLight *= uGlassInsideBlend;
+  diffuseColor.a = clamp(a * uGlassInsideBlend, 0.0, 0.88);
 }
 #include <opaque_fragment>`,
       );
@@ -1550,9 +1713,10 @@ float gMicroScratch(vec2 uv) {
     return m;
   }
 
-  /** Cockpit or GoPro view: hide the canopy frame (see AirframeAnchors.insideHideMeshes). */
-  public setInsideView(on: boolean): void {
+  /** Cockpit or GoPro view: hide the exterior canopy frame and smoothly fade interior acrylic glazing. */
+  public setInsideView(on: boolean, blendWeight = on ? 1 : 0): void {
     if (on) this.clipU.uRootInv.value.copy(this.root.matrixWorld).invert();
+    this.glassInsideBlend.value = THREE.MathUtils.clamp(blendWeight, 0, 1);
     if (on === this.insideOn) return;
     this.insideOn = on;
     this.skinU.uSkinInside.value = on ? 1 : 0;
@@ -1564,6 +1728,7 @@ float gMicroScratch(vec2 uv) {
     const fxVisible = this.skinId !== 'stock' && !on;
     if (this.holoAuraGroup) this.holoAuraGroup.visible = fxVisible && this.holoAuraEnabled;
     if (this.emberPoints) this.emberPoints.visible = fxVisible;
+    if (this.mythArcsMesh) this.mythArcsMesh.visible = this.skinId === 'myth_sovereign' && this.holoAuraEnabled && !on;
   }
 
   private addInsideClip(
@@ -1707,6 +1872,8 @@ if (uClipOn > 0.5) {
     mat.userData.solarisSkinPatched = true;
     mat.userData.isRivetLayer = isRivetLayer;
     this.getMarkingsTexture();
+    this.getMythReliefTexture();
+    this.getMythFxTexture();
     const prev = mat.onBeforeCompile;
     const prevKey = mat.customProgramCacheKey;
     const isRivetU = { value: isRivetLayer ? 1 : 0 };
@@ -1750,6 +1917,8 @@ uniform vec3 uSkinCamLocal;
 uniform vec3 uWorldTint;
 uniform float uIsRivetOverlay;
 uniform sampler2D uMarkingsTex;
+uniform sampler2D uMythReliefTex;
+uniform sampler2D uMythFxTex;
 varying vec3 vRestPos;
 varying vec3 vRestNormal;
 
@@ -1760,7 +1929,65 @@ struct FpSkinEval {
   float clearcoatMul;
   vec3 emissive;
   float skinWeight;
+  float reliefH;
 };
+
+float fpMirror01(float x) {
+  return 1.0 - abs(1.0 - mod(x, 2.0));
+}
+vec2 fpMirror2(vec2 p) {
+  return vec2(fpMirror01(p.x), fpMirror01(p.y));
+}
+vec3 fpBumpNormal(vec3 surfPos, vec3 n, float h, float scale) {
+  vec3 dPosX = dFdx(surfPos);
+  vec3 dPosY = dFdy(surfPos);
+  float pxArea = length(cross(dPosX, dPosY));
+  float pxLen = max(sqrt(pxArea), 0.0028);
+  vec3 r1 = cross(dPosY, n);
+  vec3 r2 = cross(n, dPosX);
+  float det = dot(dPosX, r1);
+  if (abs(det) < 1e-8) return n;
+  float dhX = clamp(dFdx(h), -0.055, 0.055);
+  float dhY = clamp(dFdy(h), -0.055, 0.055);
+  vec3 worldGrad = sign(det) * (dhX * r1 + dhY * r2) / abs(det);
+  float mythGain = uSkinMode > 4.5 ? 0.92 : 1.0;
+  float effScale = scale * mythGain;
+  float maxWorldGrad = 0.44 / max(effScale, 0.001);
+  float gradLen = length(worldGrad);
+  if (gradLen > maxWorldGrad) worldGrad *= maxWorldGrad / gradLen;
+  float distFade = 1.0 / (1.0 + pxLen * (uSkinMode > 4.5 ? 7.5 : 18.0));
+  return normalize(n - worldGrad * effScale * distFade);
+}
+
+// Rest-space analytical 10-step Steep Parallax Occlusion Mapping for Myth x Machine 2K Real Relief
+vec2 fpMythPom(vec2 baseUv, vec2 uvMin, vec2 uvMax, vec3 rp, vec3 rn, vec3 T_raw, vec3 B_raw, vec2 depthScale, float strength) {
+  vec2 clamped = clamp(baseUv, uvMin, uvMax);
+  if (strength < 0.02) return clamped;
+  vec3 T = normalize(T_raw - rn * dot(T_raw, rn));
+  vec3 B = normalize(B_raw - rn * dot(B_raw, rn));
+  vec3 V = normalize(uSkinCamLocal - rp);
+  float ndv = dot(rn, V);
+  float pomFade = smoothstep(0.16, 0.48, ndv) * strength;
+  if (pomFade < 0.01) return clamped;
+  vec2 P = vec2(dot(V, T), dot(V, B)) / max(ndv, 0.28) * depthScale * pomFade;
+  const float STEPS = 10.0;
+  float stepD = 1.0 / STEPS;
+  float layerD = 0.0;
+  vec2 dUv = P / STEPS;
+  vec2 cur = clamped;
+  float h = texture2D(uMythFxTex, cur).r;
+  for (int i = 0; i < 10; i++) {
+    if (layerD >= (1.0 - h)) break;
+    cur = clamp(cur - dUv, uvMin, uvMax);
+    h = texture2D(uMythFxTex, cur).r;
+    layerD += stepD;
+  }
+  vec2 prev = clamp(cur + dUv, uvMin, uvMax);
+  float afterD = (1.0 - h) - layerD;
+  float beforeD = (1.0 - texture2D(uMythFxTex, prev).r) - (layerD - stepD);
+  float w = clamp(afterD / (afterD - beforeD + 0.0001), 0.0, 1.0);
+  return clamp(mix(cur, prev, w), uvMin, uvMax);
+}
 
 float fpHash2(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -1793,32 +2020,39 @@ float fpVeinRidge(vec2 p) {
 vec3 fpThinFilm(float ndv, float phase) {
   return 0.5 + 0.5 * cos(6.28318 * (ndv * 1.38 + phase + vec3(0.0, 0.33, 0.67)));
 }
-// Individual sculpted asymmetrical S-curved flame tongue
-float fpTongue(float s, float center, float width, float zOff, float lean) {
-  float d = (s - center - lean * zOff) / width;
+// True Interlocking Bespoke S-Curve Flame Lick: swells at base and tapers cleanly to a needle whip point
+float fpTongue(float span, float center, float halfW, float off, float sCurveAmp, float swayPhase, float t, float flowSpd) {
+  float along = clamp(-off, 0.0, 3.6);
+  // Sweeping aerodynamic S-curvature pulling smoothly outboard/aft along the tongue
+  float sBend = sCurveAmp * (sin(along * 1.55 + swayPhase * 0.45) + 0.35 * along) * smoothstep(0.0, 0.35, along);
+  float breathe = 0.016 * sin(t * 1.25 * flowSpd - along * 1.45 + swayPhase * 2.1) * smoothstep(0.22, 1.4, along);
+  // Broad sculpted belly tapering sharply down toward needle flame tip (not a blunt U-hump!)
+  float w = halfW * pow(max(0.08, 1.0 - smoothstep(0.0, 2.25, along) * 0.82), 1.35);
+  float d = abs(span - center - sBend - breathe) / max(w, 0.014);
   float env = max(0.0, 1.0 - d * d);
   return pow(env, 1.65);
 }
-// Sharp (-Z) pointed flame cusps with broad (+Z) rounded obsidian bays
+// Sleek tapered shoulder/cowl cusps with broad smooth obsidian bays
 float fpFlameCusps(float u, float skew, float freq2, float phase2) {
   float s1 = abs(sin((u + skew) * 0.5));
-  float tip1 = 1.0 - pow(clamp(s1, 0.0, 1.0), 0.50);
+  float tip1 = 1.0 - pow(clamp(s1, 0.0, 1.0), 0.52);
   float s2 = abs(sin(u * freq2 + phase2));
-  float tip2 = 1.0 - pow(clamp(s2, 0.0, 1.0), 0.58);
-  return tip1 * 0.74 + tip2 * 0.26;
+  float tip2 = 1.0 - pow(clamp(s2, 0.0, 1.0), 0.62);
+  return tip1 * 0.78 + tip2 * 0.22;
 }
-// Crisp rest-pose aerospace panel lines, hatches & rivet rows (zero stock camo/decal bleed)
+// Fine aerospace panel seams, inspection hatches, rudder hinges & micro-flush rivets (museum-grade craft)
 float fpPanelGrooves(vec3 mp) {
   float ax = abs(mp.x);
-  float seamZ = smoothstep(0.015, 0.003, abs(fract(mp.z * 0.62) - 0.5));
-  float seamX = smoothstep(0.015, 0.003, abs(fract(ax * 0.74) - 0.5));
-  float swept = smoothstep(0.014, 0.003, abs(fract((mp.z - ax * 0.56) * 0.72) - 0.5)) * step(1.6, ax);
-  vec2 cell = floor(vec2(ax * 0.74, mp.z * 0.62));
-  float cellTone = (fpHash2(cell) - 0.5) * 0.06;
-  float rivetZ = smoothstep(0.010, 0.003, abs(fract(mp.z * 0.62 + 0.03) - 0.5))
-               * smoothstep(0.18, 0.05, abs(fract(ax * 6.5) - 0.5));
-  float lines = max(max(seamZ, seamX), swept);
-  return clamp(lines * 0.65 + rivetZ * 0.28 + max(cellTone, 0.0), 0.0, 0.85);
+  float seamZ = smoothstep(0.018, 0.0035, abs(fract(mp.z * 0.56) - 0.5));
+  float seamX = smoothstep(0.018, 0.0035, abs(fract(ax * 0.68) - 0.5));
+  float swept = smoothstep(0.016, 0.0035, abs(fract((mp.z - ax * 0.56) * 0.66) - 0.5)) * step(1.4, ax);
+  float rudderHinge = smoothstep(0.022, 0.005, abs(mp.z - 5.20)) * step(1.75, ax) * step(0.70, mp.y);
+  vec2 cell = floor(vec2(ax * 0.68, mp.z * 0.56));
+  float cellTone = (fpHash2(cell) - 0.5) * 0.036;
+  float rivetZ = smoothstep(0.010, 0.003, abs(fract(mp.z * 0.56 + 0.028) - 0.5))
+               * smoothstep(0.18, 0.04, abs(fract(ax * 7.2) - 0.5));
+  float lines = max(max(seamZ, seamX), max(swept, rudderHinge));
+  return clamp(lines * 0.65 + rivetZ * 0.22 + max(cellTone, 0.0), 0.0, 0.78);
 }
 // Animated parallax starfield & prismatic metal flakes
 float fpParallaxStars(vec2 uv, float t, float scale) {
@@ -1831,13 +2065,23 @@ float fpParallaxStars(vec2 uv, float t, float scale) {
   float twinkle = 0.45 + 0.55 * sin(t * (2.2 + fract(h * 11.1) * 4.5) + h * 42.0);
   return step(0.84, h) * smoothstep(0.13, 0.02, d) * twinkle;
 }
-// Indian Air Force tricolor roundel (saffron outer, white middle, green center + crisp edge)
+// High-voltage forked lightning arc along 2D/3D airframe conduits (crawling animated bolts for Myth x Machine)
+float fpMythBolt(vec2 uv, float t, float seed, float speed, float gateFreq) {
+  float gate = smoothstep(0.05, 0.85, sin(t * gateFreq + seed * 6.283) + 0.35 * sin(t * (gateFreq * 2.17) + seed * 13.7));
+  vec2 q = uv + vec2(fpFbm2(uv * 2.2 + vec2(t * speed, seed * 7.1)) - 0.5, fpFbm2(uv * 2.4 - vec2(t * speed * 1.15, seed * 4.3)) - 0.5) * 0.52;
+  float r = abs(fpFbm2(q * 3.1 + vec2(seed * 9.3, -t * speed * 0.8)) - 0.5) * 2.0;
+  float branch = pow(1.0 - clamp(r, 0.0, 1.0), 11.5);
+  float wave = 0.35 + 0.65 * smoothstep(-0.2, 0.8, sin(uv.y * 1.6 - t * speed * 2.4 + seed * 11.0));
+  return branch * gate * wave;
+}
+// Indian Air Force tricolor roundel (calibrated satin military pigments on Myth, crisp paint on Flame Phantom)
 vec4 fpIafRoundel(vec2 delta, float r, float aa) {
   float d = length(delta) / r;
   float alpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, d);
-  vec3 saffron = vec3(1.0, 0.36, 0.03);
-  vec3 white = vec3(0.94, 0.95, 0.97);
-  vec3 green = vec3(0.015, 0.42, 0.022);
+  float isMyth = step(4.5, uSkinMode);
+  vec3 saffron = mix(vec3(1.0, 0.36, 0.03), vec3(0.90, 0.33, 0.045), isMyth);
+  vec3 white = mix(vec3(0.94, 0.95, 0.97), vec3(0.93, 0.92, 0.89), isMyth);
+  vec3 green = mix(vec3(0.015, 0.42, 0.022), vec3(0.022, 0.39, 0.065), isMyth);
   vec3 rim = vec3(0.04, 0.045, 0.055);
   vec3 col = mix(white, saffron, smoothstep(0.66 - aa, 0.66 + aa, d));
   col = mix(green, col, smoothstep(0.34 - aa, 0.34 + aa, d));
@@ -1867,6 +2111,7 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
   res.clearcoatMul = 1.0;
   res.emissive = vec3(0.0);
   res.skinWeight = 0.0;
+  res.reliefH = 0.0;
 
   vec3 rn = normalize(rnRaw);
   float isGripen = step(0.5, uAirframeType) * (1.0 - step(1.5, uAirframeType));
@@ -1880,47 +2125,56 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
   float ndv = clamp(abs(dot(rn, viewDir)), 0.0, 1.0);
   float fresnel = pow(1.0 - ndv, 2.75);
 
-  vec2 wCenter = isSu30 > 0.5 ? vec2(5.15, 2.38) : (isGripen > 0.5 ? vec2(2.75, 1.72) : vec2(3.65, 3.65));
-  float wRad = isSu30 > 0.5 ? 0.50 : (isGripen > 0.5 ? 0.38 : 0.42);
-  float aaWingRnd = max(fwidth(length(vec2(ax - wCenter.x, rp.z - wCenter.y)) / wRad), 0.015);
+  vec2 wCenter = isSu30 > 0.5 ? vec2(4.25, 1.82) : (isGripen > 0.5 ? vec2(2.74, 1.38) : vec2(3.65, 3.65));
+  float wRad = isSu30 > 0.5 ? 0.50 : (isGripen > 0.5 ? 0.32 : 0.42);
+  float aaWingRnd = clamp(fwidth(length(vec2(ax - wCenter.x, rp.z - wCenter.y)) / wRad), 0.0015, 0.012);
   vec2 rCheekPos = isSu30 > 0.5 ? vec2(-10.44, 0.02) : (isGripen > 0.5 ? vec2(-6.12, -0.05) : vec2(-6.35, 0.02));
   float rCheekRad = isSu30 > 0.5 ? 0.165 : 0.125;
-  float aaCheekRnd = max(fwidth(length(rp.zy - rCheekPos) / rCheekRad), 0.015);
-  float z0Fin = isSu30 > 0.5 ? 4.18 : (isGripen > 0.5 ? 3.40 : 5.30);
-  float z1Fin = isSu30 > 0.5 ? 4.94 : (isGripen > 0.5 ? 4.08 : 6.10);
-  float y0Fin = isSu30 > 0.5 ? 2.20 : (isGripen > 0.5 ? 1.48 : 1.40);
-  float y1Fin = isSu30 > 0.5 ? 2.66 : (isGripen > 0.5 ? 1.84 : 1.80);
+  float aaCheekRnd = clamp(fwidth(length(rp.zy - rCheekPos) / rCheekRad), 0.0015, 0.012);
+  // IAF Fin Flash centered cleanly inside flat obsidian vertical fin panel FORWARD of rudder hinge crease
+  float z0Fin = isSu30 > 0.5 ? 4.26 : (isGripen > 0.5 ? 3.48 : 5.30);
+  float z1Fin = isSu30 > 0.5 ? 5.04 : (isGripen > 0.5 ? 4.08 : 6.10);
+  float y0Fin = isSu30 > 0.5 ? 1.54 : (isGripen > 0.5 ? 1.46 : 1.40);
+  float y1Fin = isSu30 > 0.5 ? 2.02 : (isGripen > 0.5 ? 1.84 : 1.80);
+  // Nose-to-tail: Saffron forward (-Z), White center, Green aft (+Z)
   vec2 fUv = vec2((rp.z - z0Fin) / (z1Fin - z0Fin), (rp.y - y0Fin) / (y1Fin - y0Fin));
-  float aaFin = max(fwidth(fUv.x) + fwidth(fUv.y), 0.015);
-  float zFront = isSu30 > 0.5 ? -10.14 : (isGripen > 0.5 ? -5.88 : -6.10);
-  float zBack  = isSu30 > 0.5 ? -8.72  : (isGripen > 0.5 ? -4.92 : -5.05);
-  float yBot   = isSu30 > 0.5 ? -0.15  : (isGripen > 0.5 ? -0.18 : -0.12);
-  float yTop   = isSu30 > 0.5 ?  0.21  : (isGripen > 0.5 ?  0.08 :  0.14);
+  float aaFin = clamp(max(fwidth(fUv.x), fwidth(fUv.y)), 0.0012, 0.010);
+  float zFront = isSu30 > 0.5 ? -10.14 : (isGripen > 0.5 ? -5.72 : -6.10);
+  float zBack  = isSu30 > 0.5 ? -8.72  : (isGripen > 0.5 ? -4.58 : -5.05);
+  float yBot   = isSu30 > 0.5 ? -0.15  : (isGripen > 0.5 ? -0.22 : -0.12);
+  float yTop   = isSu30 > 0.5 ?  0.21  : (isGripen > 0.5 ?  0.12 :  0.14);
   float uSB = rp.x < 0.0 ? (rp.z - zFront) / (zBack - zFront) : (zBack - rp.z) / (zBack - zFront);
   float vSB = (rp.y - yBot) / (yTop - yBot);
   vec4 sbSample = texture2D(uMarkingsTex, clamp(vec2(uSB, vSB), 0.0, 1.0));
 
   if (uSkinMode < 0.5) return res;
 
-  // 1. Engine nozzles untouched (heat-tinted titanium & bronze petals)
+  // 1. Engine nozzles: keep skinWeight = 1.0 so Watchmaker Metallurgy shader replaces blurry GLB brown texture!
   float nozzleMask = 0.0;
   float shroudCollar = 0.0;
+  float nozAng = 0.0;
+  float nozRadN = 0.0;
   if (isSu30 > 0.5) {
-    float rNoz = length(vec2(ax - 1.22, rp.y + 0.51));
-    nozzleMask = smoothstep(5.58, 5.74, rp.z) * (1.0 - smoothstep(0.61, 0.72, rNoz));
-    shroudCollar = smoothstep(5.16, 5.34, rp.z) * (1.0 - smoothstep(5.58, 5.74, rp.z)) * (1.0 - smoothstep(0.58, 0.68, rNoz));
+    vec2 nRel = vec2(ax - 1.22, rp.y + 0.51);
+    float rNoz = length(nRel);
+    nozAng = atan(nRel.y, nRel.x);
+    nozRadN = clamp(rNoz / 0.62, 0.0, 1.5);
+    nozzleMask = smoothstep(5.52, 5.70, rp.z) * (1.0 - smoothstep(0.61, 0.72, rNoz));
+    shroudCollar = smoothstep(5.26, 5.40, rp.z) * (1.0 - smoothstep(5.54, 5.70, rp.z)) * (1.0 - smoothstep(0.58, 0.68, rNoz));
   } else if (isGripen > 0.5) {
     float rNoz = length(rp.xy);
-    nozzleMask = smoothstep(4.78, 4.92, rp.z) * (1.0 - smoothstep(0.41, 0.50, rNoz));
-    shroudCollar = smoothstep(4.52, 4.66, rp.z) * (1.0 - smoothstep(4.78, 4.92, rp.z)) * (1.0 - smoothstep(0.41, 0.50, rNoz));
+    nozAng = atan(rp.y, rp.x);
+    nozRadN = clamp(rNoz / 0.42, 0.0, 1.5);
+    nozzleMask = smoothstep(4.74, 4.90, rp.z) * (1.0 - smoothstep(0.41, 0.50, rNoz));
+    shroudCollar = smoothstep(4.48, 4.64, rp.z) * (1.0 - smoothstep(4.76, 4.90, rp.z)) * (1.0 - smoothstep(0.41, 0.50, rNoz));
   } else {
-    float rNoz = length(vec2(ax - 0.56, rp.y));
-    nozzleMask = smoothstep(7.05, 7.25, rp.z) * (1.0 - smoothstep(0.46, 0.56, rNoz));
+    vec2 nRel = vec2(ax - 0.56, rp.y);
+    float rNoz = length(nRel);
+    nozAng = atan(nRel.y, nRel.x);
+    nozRadN = clamp(rNoz / 0.48, 0.0, 1.5);
+    nozzleMask = smoothstep(7.02, 7.22, rp.z) * (1.0 - smoothstep(0.46, 0.56, rNoz));
   }
-  res.skinWeight = clamp(1.0 - nozzleMask, 0.0, 1.0);
-  if (uIsRivetOverlay > 0.5) {
-    res.skinWeight *= 0.85;
-  }
+  res.skinWeight = 1.0;
 
   // Map Gripen & Kestrel cleanly into Su-30 metric silhouette space for consistent proportions
   vec3 mp = rp;
@@ -1941,324 +2195,734 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
     radomeMask = 1.0 - smoothstep(-6.75, -6.70, rp.z);
   }
   float radomeSeam = isSu30 > 0.5
-    ? exp(-pow((rp.z - radomeZ) / 0.022, 2.0))
-    : (isGripen > 0.5 ? exp(-pow((rp.z + 6.48 + rp.y * 0.12) / 0.02, 2.0)) : exp(-pow((rp.z + 6.72) / 0.02, 2.0)));
+    ? exp(-pow((rp.z - radomeZ) / 0.012, 2.0))
+    : (isGripen > 0.5 ? exp(-pow((rp.z + 6.48 + rp.y * 0.12) / 0.012, 2.0)) : exp(-pow((rp.z + 6.72) / 0.02, 2.0)));
 
-  // 3. Clean aerospace panel seams & micro-rivets + forged carbon geometric micro-weave
+  // 3. Clean aerospace panel seams & micro-rivets + whisper-fine metallic clearcoat grain
   float groove = fpPanelGrooves(mp);
-  float weave = sin((mp.x + mp.z) * 44.0) * sin((mp.x - mp.z) * 44.0) * 0.5 + 0.5;
+  float weave = sin((mp.x + mp.z) * 52.0) * sin((mp.x - mp.z) * 52.0) * 0.5 + 0.5;
 
-  // 4. Swept Flame Boundary with genuine billowing airflow curls & plasma ripples!
+  // 4. Sculpted Coachbuilt Flame Calligraphy — razor-crisp silhouettes, laminar internal heat breath!
   float gNorm = clamp((uSkinGLoad - 1.0) / 8.0, 0.0, 1.0);
-  float flowRate = 2.4 + uSkinAirspeed * 5.4 + uSkinAB * 6.2 + gNorm * 3.0 + uSkinJerk * 2.2;
+  float flowRate = 1.45 + uSkinAirspeed * 2.8 + uSkinAB * 3.6 + gNorm * 1.8;
   float advZ = mp.z - uSkinTime * flowRate;
-  vec2 warp = vec2(
-    fpNoise2(vec2(maxX * 1.4 - uSkinTime * 0.9, advZ * 0.45)) - 0.5,
-    fpNoise2(vec2(maxX * 1.1 + mp.y * 0.9, advZ * 0.52 + 7.3)) - 0.5
-  );
-  float nMacro = fpFbm2(vec2(maxX * 0.92 + mp.y * 0.65, advZ * 0.58) + warp * 0.65) - 0.5;
-  float nFine = fpNoise2(vec2(maxX * 3.2 - mp.y * 1.9, advZ * 2.3)) - 0.5;
-  float rollWave = sin(advZ * 1.35 + maxX * 1.85) * 0.095;
-  float liveWiggle = nMacro * (0.28 + 0.22 * uSkinAB + 0.16 * gNorm) + nFine * (0.09 + 0.10 * uSkinAB) + rollWave * (0.75 + 0.85 * uSkinAB);
+  // Whisper-subtle laminar airbrushed tip breathing ONLY (never jagged muddy distortion!)
+  float tipFloat = 0.024 * sin(advZ * 1.15 + maxX * 1.25) * (1.0 + 0.8 * uSkinAB);
 
-  // Zone weights
+  // Zone weights (wide fluid blend across nacelle-to-wing fillet & tail base eliminates root slivers!)
   float finZone = isSu30 > 0.5
-    ? smoothstep(1.80, 2.02, ax) * smoothstep(0.68, 0.92, rp.y)
-    : (isGripen > 0.5 ? (1.0 - smoothstep(0.20, 0.42, ax)) * smoothstep(0.55, 0.82, rp.y) * smoothstep(0.8, 1.15, rp.z)
+    ? smoothstep(1.80, 2.04, ax) * smoothstep(0.50, 0.78, rp.y)
+    : (isGripen > 0.5 ? (1.0 - smoothstep(0.20, 0.44, ax)) * smoothstep(0.55, 0.84, rp.y) * smoothstep(0.8, 1.15, rp.z)
                        : smoothstep(0.65, 1.0, ax) * smoothstep(0.40, 0.72, rp.y) * smoothstep(2.8, 3.2, rp.z));
   float stabZone = isSu30 > 0.5
-    ? smoothstep(1.90, 2.12, ax) * smoothstep(3.98, 4.22, rp.z) * (1.0 - smoothstep(0.18, 0.45, rp.y))
+    ? smoothstep(1.90, 2.24, ax) * smoothstep(3.86, 4.24, rp.z) * (1.0 - smoothstep(0.18, 0.45, rp.y))
     : 0.0;
-  float wingZone = smoothstep(1.62, 1.95, maxX) * (1.0 - finZone) * (1.0 - stabZone);
+  float wingZone = smoothstep(1.42, 2.34, maxX) * (1.0 - finZone) * (1.0 - stabZone);
 
-  // A) Twin / Center Vertical Fin Flame Contour
+  // A) Twin / Single Vertical Fins: lower-forward ~32% pearl wedge tapering cleanly out at nacelle root fillet!
   float zFinLE = isSu30 > 0.5 ? (1.65 + max(0.0, rp.y - 0.80) * 0.98)
-               : (isGripen > 0.5 ? (0.85 + max(0.0, rp.y - 0.60) * 1.18) : (3.1 + max(0.0, rp.y - 0.4) * 1.15));
+               : (isGripen > 0.5 ? (1.92 + max(0.0, rp.y - 0.60) * 1.12) : (3.1 + max(0.0, rp.y - 0.4) * 1.15));
   float fyFin = isSu30 > 0.5 ? clamp((rp.y - 0.85) / 2.75, 0.0, 1.0) : clamp((rp.y - 0.62) / 1.85, 0.0, 1.0);
-  float finZBase = zFinLE + (isSu30 > 0.5 ? mix(0.68, 0.46, fyFin) : mix(0.42, 0.26, fyFin));
+  // Smoothly merge tail root fillet into pure obsidian fuselage shoulder while feeding 3 diagonal S-tongues
+  float finRootFade = smoothstep(0.0, 0.22, fyFin);
+  float finTipCapPull = smoothstep(0.58, 0.80, fyFin) * (isSu30 > 0.5 ? 1.65 : 1.02);
+  float finZBase = zFinLE + mix(0.18, (isSu30 > 0.5 ? mix(1.42, 0.36, fyFin) : mix(1.05, 0.28, fyFin)), finRootFade) - finTipCapPull;
   float finOff = rp.z - finZBase;
-  float finT1 = fpTongue(fyFin, 0.22, 0.14, finOff, 0.08 + 0.04 * sin(uSkinTime * 2.1));
-  float finT2 = fpTongue(fyFin, 0.56, 0.13, finOff, 0.09 + 0.04 * cos(uSkinTime * 2.6 + 1.1));
-  float finT3 = fpTongue(fyFin, 0.86, 0.11, finOff, 0.07 + 0.03 * sin(uSkinTime * 3.1 + 2.3));
-  float finTongues = (isSu30 > 0.5 ? 0.54 : 0.38) * max(finT1, max(finT2, finT3));
-  float dFin = finOff + finTongues + liveWiggle * 0.52;
+  float finT1 = fpTongue(fyFin, 0.16, 0.118, finOff, 0.085, 0.3, uSkinTime, flowRate);
+  float finT2 = fpTongue(fyFin, 0.38, 0.108, finOff, 0.095, 1.5, uSkinTime, flowRate);
+  float finT3 = fpTongue(fyFin, 0.58, 0.094, finOff, 0.075, 2.7, uSkinTime, flowRate);
+  float finPeak = max(finT1, max(finT2, finT3)) * finRootFade;
+  float finTongues = (isSu30 > 0.5 ? 1.10 : 0.95) * finPeak * (1.0 - smoothstep(0.60, 0.80, fyFin));
+  float dFin = finOff + finTongues + tipFloat * 0.32;
+  float finInnerLag = (isSu30 > 0.5 ? 0.54 : 0.46) * finPeak * (1.0 - smoothstep(0.60, 0.80, fyFin));
 
-  // B) Horizontal Stabilator Flame Contour
+  // B) Horizontal Stabilators: ~35% inboard-forward pearl triangle feeding 2 sweeping S-flames into black aft stab!
   float sStab = clamp((ax - 2.0) / 2.85, 0.0, 1.0);
   float zStabLE = 4.05 + max(0.0, ax - 2.0) * 0.76;
-  float stabBase = zStabLE + 0.42;
+  float stabBase = zStabLE + 0.56 - smoothstep(0.54, 0.84, sStab) * 0.62;
   float stabOff = rp.z - stabBase;
-  float st1 = fpTongue(sStab, 0.20, 0.19, stabOff, 0.10 + 0.04 * sin(uSkinTime * 2.2));
-  float st2 = fpTongue(sStab, 0.58, 0.18, stabOff, 0.11 + 0.04 * cos(uSkinTime * 2.7 + 0.9));
-  float st3 = fpTongue(sStab, 0.88, 0.14, stabOff, 0.08 + 0.04 * sin(uSkinTime * 3.0 + 1.8));
-  float stabTongues = 0.44 * max(st1, max(st2, st3));
-  float dStab = stabOff + stabTongues + liveWiggle * 0.45;
+  float st1 = fpTongue(sStab, 0.22, 0.145, stabOff, 0.10, 0.6, uSkinTime, flowRate);
+  float st2 = fpTongue(sStab, 0.52, 0.130, stabOff, 0.11, 1.9, uSkinTime, flowRate);
+  float stabPeak = max(st1, st2);
+  float stabTongues = 0.68 * stabPeak * (1.0 - smoothstep(0.58, 0.82, sStab));
+  float dStab = stabOff + stabTongues + tipFloat * 0.22;
+  float stabInnerLag = 0.38 * stabPeak * (1.0 - smoothstep(0.58, 0.82, sStab));
 
-  // C) Main Wing TOP & BOTTOM Flame Contours (4 asymmetrical animated S-curved tongues)
+  // C) Main Wing TOP & BOTTOM — Sweeping Mid-Chord Diagonal S-Flames (Ref 2) + Clean Unbroken Black Outer Wing Roundel!
   float isTop = smoothstep(-0.20, 0.15, rn.y);
-  float sWing = clamp((maxX - 1.85) / 5.55, 0.0, 1.0);
-  float zWingTopBase = -0.58 + (maxX - 2.0) * 0.58;
+  float sWing = clamp((maxX - 1.80) / 5.60, 0.0, 1.0);
+  float tipBlackPull = smoothstep(0.78, 0.92, sWing) * 1.25;
+  // Mid-wing sweep diagonal (root -> mid-chord) so flames cascade across the full wing rather than only at tips
+  float wingBayWave = 0.28 * sin(sWing * 13.8 - 0.5) * (1.0 - smoothstep(0.76, 0.90, sWing));
+  float zWingTopBase = -0.32 + (maxX - 1.85) * 0.68 + wingBayWave - tipBlackPull;
   float wTopOff = mp.z - zWingTopBase;
-  float wt1 = 1.44 * fpTongue(sWing, 0.06, 0.13, wTopOff, -0.05 + 0.05 * sin(uSkinTime * 2.1));
-  float wt2 = 1.18 * fpTongue(sWing, 0.30, 0.12, wTopOff,  0.07 + 0.06 * cos(uSkinTime * 2.5 + 1.2));
-  float wt3 = 1.00 * fpTongue(sWing, 0.56, 0.115, wTopOff, 0.08 + 0.06 * sin(uSkinTime * 2.9 + 2.4));
-  float wt4 = 0.84 * fpTongue(sWing, 0.85, 0.11, wTopOff,  0.07 + 0.05 * cos(uSkinTime * 3.3 + 0.7));
-  float dWingTop = wTopOff + max(max(wt1, wt2), max(wt3, wt4)) + liveWiggle;
+  float wt1 = 2.15 * fpTongue(sWing, 0.14, 0.095, wTopOff,  0.095, 0.2, uSkinTime, flowRate);
+  float wt2 = 1.95 * fpTongue(sWing, 0.34, 0.092, wTopOff,  0.110, 1.3, uSkinTime, flowRate);
+  float wt3 = 1.72 * fpTongue(sWing, 0.54, 0.088, wTopOff,  0.105, 2.5, uSkinTime, flowRate);
+  float wt4 = 1.32 * fpTongue(sWing, 0.73, 0.080, wTopOff,  0.095, 3.7, uSkinTime, flowRate);
+  float wTopPeak = max(max(wt1, wt2), max(wt3, wt4)) * (1.0 - smoothstep(0.78, 0.92, sWing));
+  float dWingTop = wTopOff + wTopPeak + tipFloat * 0.8;
+  float wTopInnerLag = 0.58 * wTopPeak;
   if (isGripen > 0.5) {
-    float gS = clamp((ax - 0.82) / 3.20, 0.0, 1.0);
-    float gLE = -2.15 + max(0.0, ax - 0.82) * 1.36;
-    float gBase = gLE + 0.82 - max(0.0, ax - 0.82) * 0.14;
+    float gS = clamp((ax - 0.75) / 3.25, 0.0, 1.0);
+    float gLE = -2.35 + max(0.0, ax - 0.75) * 1.32;
+    float gBase = gLE + 1.10 + 0.16 * sin(gS * 11.2) - smoothstep(0.78, 0.92, gS) * 0.75;
     float gOff = rp.z - gBase;
-    float gt1 = 0.74 * fpTongue(gS, 0.14, 0.18, gOff, 0.07 + 0.05 * sin(uSkinTime * 2.3));
-    float gt2 = 0.64 * fpTongue(gS, 0.48, 0.16, gOff, 0.09 + 0.05 * cos(uSkinTime * 2.8 + 1.0));
-    float gt3 = 0.54 * fpTongue(gS, 0.82, 0.15, gOff, 0.08 + 0.05 * sin(uSkinTime * 3.1));
-    dWingTop = (gOff + max(gt1, max(gt2, gt3))) * 1.35 + liveWiggle;
+    float gt1 = 1.24 * fpTongue(gS, 0.16, 0.138, gOff, 0.095, 0.4, uSkinTime, flowRate);
+    float gt2 = 1.08 * fpTongue(gS, 0.42, 0.130, gOff, 0.105, 1.5, uSkinTime, flowRate);
+    float gt3 = 0.90 * fpTongue(gS, 0.68, 0.118, gOff, 0.098, 2.6, uSkinTime, flowRate);
+    float gPeak = max(gt1, max(gt2, gt3)) * (1.0 - smoothstep(0.78, 0.92, gS));
+    // Keep forward Gripen canards silky alabaster white (smooth blend ahead of main delta root)
+    float canardKeep = smoothstep(-2.4, -3.2, rp.z);
+    dWingTop = mix(gOff + gPeak + tipFloat * 0.6, -1.2, canardKeep);
+    wTopInnerLag = 0.56 * gPeak * (1.0 - canardKeep);
   }
 
-  float zWingBotBase = 1.18 + (maxX - 5.0) * 0.48 + max(0.0, 3.55 - maxX) * 2.15;
+  float zWingBotBase = 1.25 + (maxX - 5.0) * 0.48 + max(0.0, 3.55 - maxX) * 2.15 - tipBlackPull * 0.8;
   float wBotOff = mp.z - zWingBotBase;
-  float wb1 = 0.85 * fpTongue(sWing, 0.34, 0.13, wBotOff, 0.06 + 0.05 * sin(uSkinTime * 2.4));
-  float wb2 = 0.80 * fpTongue(sWing, 0.62, 0.12, wBotOff, 0.08 + 0.05 * cos(uSkinTime * 2.9));
-  float wb3 = 0.72 * fpTongue(sWing, 0.88, 0.11, wBotOff, 0.07 + 0.05 * sin(uSkinTime * 3.3));
-  float dWingBot = wBotOff + max(wb1, max(wb2, wb3)) + liveWiggle * 0.9;
+  float wb1 = 1.28 * fpTongue(sWing, 0.34, 0.132, wBotOff, 0.085, 0.5, uSkinTime, flowRate);
+  float wb2 = 1.15 * fpTongue(sWing, 0.59, 0.124, wBotOff, 0.095, 1.8, uSkinTime, flowRate);
+  float wb3 = 0.98 * fpTongue(sWing, 0.80, 0.112, wBotOff, 0.085, 3.0, uSkinTime, flowRate);
+  float wBotPeak = max(wb1, max(wb2, wb3)) * (1.0 - smoothstep(0.84, 0.95, sWing));
+  float dWingBot = wBotOff + wBotPeak + tipFloat * 0.7;
+  float wBotInnerLag = 0.56 * wBotPeak;
   if (isGripen > 0.5) {
-    float gS = clamp((ax - 0.82) / 3.20, 0.0, 1.0);
-    float gLEb = -1.75 + max(0.0, ax - 0.82) * 1.30 + max(0.0, 1.85 - ax) * 1.90;
-    float gOffB = rp.z - (gLEb + 0.75);
-    float gb1 = 0.58 * fpTongue(gS, 0.35, 0.16, gOffB, 0.07 + 0.05 * sin(uSkinTime * 2.3));
-    float gb2 = 0.52 * fpTongue(gS, 0.75, 0.15, gOffB, 0.08 + 0.05 * cos(uSkinTime * 2.9));
-    dWingBot = (gOffB + max(gb1, gb2)) * 1.35 + liveWiggle;
+    float gS = clamp((ax - 0.75) / 3.25, 0.0, 1.0);
+    float gLEb = -1.75 + max(0.0, ax - 0.75) * 1.30 + max(0.0, 1.85 - ax) * 1.90;
+    float gOffB = rp.z - (gLEb + 0.72);
+    float gb1 = 0.82 * fpTongue(gS, 0.34, 0.140, gOffB, 0.085, 0.6, uSkinTime, flowRate);
+    float gb2 = 0.70 * fpTongue(gS, 0.70, 0.130, gOffB, 0.095, 2.0, uSkinTime, flowRate);
+    float gBotPeak = max(gb1, gb2) * (1.0 - smoothstep(0.82, 0.94, gS));
+    dWingBot = gOffB + gBotPeak + tipFloat * 0.6;
+    wBotInnerLag = 0.54 * gBotPeak;
   }
   float dWing = mix(dWingBot, dWingTop, isTop);
+  float wingInnerLag = mix(wBotInnerLag, wTopInnerLag, isTop);
 
-  // D) Unified Dorsal Spine, Side LERX Shoulder Tongues, Engine Cowls & True Ventral Belly
+  // D) Bold Swept Dorsal Spine & Smooth Cheek-Strake Calligraphy (ZERO boxy nacelle corner!)
   float isVentral = isGripen > 0.5
     ? smoothstep(-0.35, -0.68, rn.y) * (1.0 - smoothstep(-0.42, -0.15, rp.y)) * (1.0 - smoothstep(3.2, 3.8, rp.z))
     : smoothstep(-0.35, -0.68, rn.y) * (1.0 - smoothstep(-0.74, -0.50, rp.y)) * (1.0 - smoothstep(3.9, 4.5, rp.z));
 
-  float spineTongue = 3.05 * exp(-pow(maxX / 0.78, 2.0));
-  float sideShoulderMask = smoothstep(0.45, 0.75, abs(rn.x)) * smoothstep(0.60, 1.05, maxX);
-  float sideTongue = sideShoulderMask * (2.65 * exp(-pow((mp.y - 0.10) / 0.38, 2.0)) + 1.35 * exp(-pow((mp.y + 0.45) / 0.32, 2.0)));
-  float cowlCusps = 0.62 * fpFlameCusps(maxX * 2.55, 0.18 * mp.y, 1.75, 0.8);
-  float dFuseTop = mp.z - (0.15 - max(spineTongue, sideTongue) - cowlCusps + liveWiggle * 0.92);
+  float spineWave = sin((mp.z + 2.4) * 0.52) * 0.16;
+  float spineSpear = 2.65 * fpTongue(abs(mp.x - spineWave), 0.0, 0.62, mp.z - 0.25, 0.14, 0.8, uSkinTime, flowRate);
+  float flankLick = 1.55 * fpTongue(maxX, 1.38, 0.38, mp.z - 0.25, 0.14, 2.1, uSkinTime, flowRate);
+  // Confined strictly to forward LERX intake cheek behind cockpit (never creates 90-deg corner on rear engine nacelle!)
+  float lerxCheekZone = smoothstep(-5.8, -3.5, rp.z) * (1.0 - smoothstep(-1.4, -0.1, rp.z)) * smoothstep(0.38, 0.74, abs(rn.x)) * smoothstep(0.55, 1.15, maxX);
+  float sideTongue = lerxCheekZone * (1.85 * exp(-pow((mp.y - 0.06) / 0.28, 2.0)) + 1.25 * exp(-pow((mp.y + 0.36) / 0.24, 2.0)));
+  float shoulderSweep = 0.28 * (1.0 - cos(clamp((maxX - 0.35) / 1.55, 0.0, 1.0) * 3.14159));
+  float fusePeak = max(max(spineSpear, flankLick), sideTongue);
+  float dFuseTop = mp.z - (0.08 - fusePeak - shoulderSweep + tipFloat * 0.75);
+  float fuseInnerLag = max(0.55 * fusePeak, sideTongue * 0.28);
   if (isGripen > 0.5) {
-    float gSpine = 2.60 * exp(-pow(ax / 0.52, 2.0));
-    float gSide = smoothstep(0.45, 0.75, abs(rn.x)) * 1.85 * exp(-pow((rp.y + 0.05) / 0.28, 2.0));
-    dFuseTop = (rp.z - (-0.75 - max(gSpine, gSide))) * 1.35 + liveWiggle * 0.92;
+    // Smooth wide Gripen spine spear free of ridge aliasing spikes
+    float gSpineX = abs(rp.x - 0.06 * sin((rp.z + 1.2) * 0.65));
+    float gSpine = 2.45 * fpTongue(gSpineX, 0.0, 0.46, rp.z + 0.45, 0.11, 0.9, uSkinTime, flowRate);
+    float gCheek = smoothstep(-3.6, -1.5, rp.z) * (1.0 - smoothstep(0.2, 1.2, rp.z)) * smoothstep(0.45, 0.78, abs(rn.x)) * 1.45 * exp(-pow((rp.y + 0.02) / 0.24, 2.0));
+    float gfPeak = max(gSpine, gCheek);
+    dFuseTop = rp.z - (-0.45 - gfPeak) + tipFloat * 0.65;
+    fuseInnerLag = 0.54 * gfPeak;
   }
   float dFuseBot = isGripen > 0.5
-    ? (rp.z - (2.35 + 0.22 * cos(ax * 2.4))) * 1.35 + liveWiggle * 0.55
-    : mp.z - (3.55 + 0.32 * cos(maxX * 2.5) + liveWiggle * 0.6);
+    ? (rp.z - (2.35 + 0.22 * cos(ax * 2.4))) * 1.35 + tipFloat * 0.45
+    : mp.z - (3.55 + 0.30 * cos(maxX * 2.4) + tipFloat * 0.50);
   float dFuse = mix(dFuseTop, dFuseBot, isVentral);
+  float fuseBayLag = mix(fuseInnerLag, 0.0, isVentral);
 
   float dFlame = dFuse;
   dFlame = mix(dFlame, dWing, wingZone);
   dFlame = mix(dFlame, dStab, stabZone);
   dFlame = mix(dFlame, dFin, finZone);
 
+  // Separate inner fire->black offset: deep inside tongue tips (rich molten gold-orange body), ultra-thin crisp hairline in black valleys!
+  float tongueFillDepth = fuseBayLag;
+  tongueFillDepth = mix(tongueFillDepth, wingInnerLag, wingZone);
+  tongueFillDepth = mix(tongueFillDepth, stabInnerLag, stabZone);
+  tongueFillDepth = mix(tongueFillDepth, finInnerLag, finZone);
+
   float canopyFrameMask = isSu30 > 0.5
-    ? smoothstep(-9.72, -9.45, rp.z) * (1.0 - smoothstep(-4.72, -4.45, rp.z)) * smoothstep(0.74, 0.92, rp.y) * (1.0 - smoothstep(0.58, 0.74, ax))
-    : (isGripen > 0.5 ? smoothstep(-5.98, -5.75, rp.z) * (1.0 - smoothstep(-3.45, -3.22, rp.z)) * smoothstep(0.24, 0.36, rp.y) * (1.0 - smoothstep(0.38, 0.52, ax)) : 0.0);
+    ? smoothstep(-9.58, -9.36, rp.z) * (1.0 - smoothstep(-5.18, -4.86, rp.z)) * smoothstep(0.81 - pow(clamp((rp.z + 7.2) / 2.4, -1.0, 1.0), 2.0) * 0.10, 0.90 - pow(clamp((rp.z + 7.2) / 2.4, -1.0, 1.0), 2.0) * 0.10, rp.y) * (1.0 - smoothstep(0.52, 0.61, ax))
+    : (isGripen > 0.5 ? smoothstep(-5.90, -5.74, rp.z) * (1.0 - smoothstep(-3.44, -3.24, rp.z)) * smoothstep(0.25, 0.36, rp.y) * (1.0 - smoothstep(0.36, 0.46, ax)) : 0.0);
 
-  float aaD = clamp(fwidth(dFlame), 0.004, 0.045);
+  float fw = clamp(fwidth(dFlame), 0.0025, 0.16);
+  float shockR = uSkinPulseAge * 24.0;
+  float dPulse = length(rp - uSkinPulseOrigin) - shockR;
+  float shockRing = exp(-dPulse * dPulse * 5.2) * exp(-uSkinPulseAge * 1.35) * step(uSkinPulseAge, 2.8);
 
-  // 5. Select Living Skin Colorways (1 = Flame Phantom Solar Flare, 2 = Cherenkov Ion Surge, 3 = Nebula Sovereign Prism, 4 = Solaris Aurora)
-  vec3 palPearl = vec3(0.90, 0.915, 0.935);
-  vec3 palObsidian = vec3(0.007, 0.009, 0.014);
-  vec3 palFireLow = vec3(0.58, 0.020, 0.002);
-  vec3 palFireMid = vec3(1.0, 0.13, 0.004);
-  vec3 palFireAmber = vec3(1.0, 0.38, 0.018);
-  vec3 palFireHot = vec3(1.0, 0.90, 0.54);
-  vec3 palNebA = vec3(0.85, 0.22, 0.03);
-  vec3 palNebB = vec3(0.24, 0.38, 0.85);
-  float filmPhase = 0.08;
+  vec3 basePaint = vec3(0.0);
+  float fireBand = 0.0;
+  float blackMask = 0.0;
+  vec3 emissive = vec3(0.0);
+  float paintRough = 0.36;
+  float paintMetal = 0.02;
+
+  if (uSkinMode > 4.5) {
+    // MODE 5: MYTH x MACHINE · LEGEND — Multi-Layer 3D Steep POM + Sobel Relief + Velvet Obsidian Negatives + Forked FBM Lightning
+    // Gate vertical fin across full inboard-to-outboard pylon wall so lower trailing rudder heel never exposes raw colStab!
+    float su30WallFin = smoothstep(1.52, 1.72, ax) * smoothstep(0.24, 0.50, abs(rn.x)) * smoothstep(1.25, 1.95, rp.z) * smoothstep(-0.22, 0.14, rp.y);
+    float mythFinZone = isSu30 > 0.5
+      ? clamp(max(smoothstep(1.62, 1.84, ax) * smoothstep(0.32, 0.58, rp.y), su30WallFin), 0.0, 1.0)
+      : finZone;
+    float mythStabZone = isSu30 > 0.5
+      ? smoothstep(1.66, 1.88, ax) * smoothstep(3.84, 4.18, rp.z) * (1.0 - smoothstep(0.08, 0.32, rp.y))
+      : stabZone;
+    float mythUseWing = smoothstep(1.52, 2.30, maxX) * (1.0 - mythFinZone) * (1.0 - mythStabZone);
+    float sideProjW = smoothstep(0.32, 0.72, abs(rn.x)) * (1.0 - mythFinZone);
+
+    float fyMythFin = isSu30 > 0.5 ? (rp.y - 0.14) / 3.20 : (rp.y - 0.62) / 1.85;
+    float finLE_myth = isSu30 > 0.5 ? (1.78 + max(0.0, rp.y - 0.14) * 0.86) : (1.94 + max(0.0, rp.y - 0.62) * 1.12);
+    float finChord_myth = isSu30 > 0.5 ? mix(3.28, 1.54, clamp(fyMythFin, 0.0, 1.0)) : mix(2.90, 1.38, clamp(fyMythFin, 0.0, 1.0));
+    float fxMythFin = isSu30 > 0.5
+      ? clamp((rp.z - finLE_myth) / finChord_myth, 0.04, 0.96)
+      : clamp((rp.z - finLE_myth) / finChord_myth, 0.04, 0.86);
+
+    // Protect nose SB-143 stencil box, crimson danger triangle, front sill collar & wing roundels cleanly across BOTH jets
+    float wRndDist = length(vec2(ax - wCenter.x, rp.z - wCenter.y)) / wRad;
+    float wRndClear = 1.0 - smoothstep(0.85, 1.48, wRndDist);
+    float sbBoxClear = isSu30 > 0.5
+      ? smoothstep(0.28, 0.52, abs(rn.x)) * smoothstep(-10.35, -9.95, rp.z) * (1.0 - smoothstep(-6.90, -6.20, rp.z)) * smoothstep(-0.18, -0.04, rp.y) * (1.0 - smoothstep(0.45, 0.58, rp.y))
+      : smoothstep(0.22, 0.48, abs(rn.x)) * smoothstep(-6.20, -5.85, rp.z) * (1.0 - smoothstep(-4.35, -4.05, rp.z)) * smoothstep(-0.26, -0.12, rp.y) * (1.0 - smoothstep(0.18, 0.32, rp.y));
+    float decalClear = clamp(max(sbBoxClear, wRndClear), 0.0, 1.0);
+    float pomGate = (1.0 - max(radomeMask, nozzleMask)) * (1.0 - decalClear * 0.96);
+
+    // 1) Top Dorsal / Full Planform UV [TL: u 0.008..0.492, v 0.508..0.992]
+    float mzMin = isSu30 > 0.5 ? -12.60 : -10.80;
+    float mzMax = isSu30 > 0.5 ? 8.40 : 7.20;
+    float mxHalf = isSu30 > 0.5 ? 7.36 : 5.85;
+    vec2 uvTopRaw = vec2(
+      mix(0.012, 0.488, clamp((mp.z - mzMin) / (mzMax - mzMin), 0.0, 1.0)),
+      mix(0.988, 0.512, clamp((mp.x + mxHalf) / (2.0 * mxHalf), 0.0, 1.0))
+    );
+    vec2 uvTopPom = fpMythPom(uvTopRaw, vec2(0.009, 0.509), vec2(0.491, 0.991), rp, rn, vec3(0.0, 0.0, 1.0), vec3(-1.0, 0.0, 0.0), vec2(0.0022, 0.0022), pomGate);
+
+    // 2) Side Fuselage Profile UV [BL-Top: u 0.008..0.492, v 0.258..0.492] (clean cheek relief protecting vertical shoulder walls)
+    float sideYNorm = isSu30 > 0.5 ? clamp((mp.y + 0.92) / 2.30, 0.0, 1.0) : clamp((rp.y + 0.48) / 1.40, 0.0, 1.0);
+    vec2 uvSideRaw = vec2(
+      mix(0.012, 0.488, clamp((mp.z + 13.80) / 18.20, 0.0, 1.0)),
+      mix(0.262, 0.488, sideYNorm)
+    );
+    // Gate sideFuseMask strictly to steep lateral fuselage cheek walls (rn.y < 0.44) so colSide NEVER mirrors onto the dorsal spine!
+    float sideSlope = smoothstep(0.56, 0.80, abs(rn.x)) * (1.0 - smoothstep(0.18, 0.44, rn.y)) * (1.0 - mythFinZone);
+    float sideFuseMask = isSu30 > 0.5
+      ? sideSlope * smoothstep(-6.6, -4.9, mp.z) * (1.0 - smoothstep(1.65, 2.35, maxX)) * (1.0 - smoothstep(3.0, 4.2, mp.z))
+      : sideSlope * smoothstep(-3.8, -2.1, rp.z) * (1.0 - smoothstep(0.65, 1.40, ax)) * (1.0 - smoothstep(1.6, 2.7, rp.z));
+    vec2 uvSidePom = fpMythPom(uvSideRaw, vec2(0.009, 0.259), vec2(0.491, 0.491), rp, rn, vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), vec2(0.0018, 0.0014), pomGate * step(0.05, sideFuseMask));
+
+    // 3) Full-Bleed Scanline-Rectified Vertical Tail Fin UV [TR: u 0.508..0.992, v 0.508..0.992]
+    vec2 uvFinRaw = vec2(
+      mix(0.514, 0.915, fxMythFin),
+      mix(0.518, 0.975, clamp(fyMythFin, 0.04, 0.96))
+    );
+    vec2 uvFinPom = fpMythPom(uvFinRaw, vec2(0.509, 0.509), vec2(0.925, 0.985), rp, rn, vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), vec2(0.0026, 0.0026), pomGate * mythFinZone);
+
+    // 4) True Geometric Underside Delta Wing & Belly Plasma [BL-Bottom: u 0.008..0.492, v 0.008..0.242]
+    float wingUnderDatum = isSu30 > 0.5 ? -0.22 : -0.14;
+    float isTrueUnderside = 1.0 - smoothstep(wingUnderDatum - 0.12, wingUnderDatum, rp.y);
+    float uwSpan = clamp((maxX - 1.75) / 5.65, 0.0, 1.0);
+    float uwLE = -2.15 + maxX * 0.58;
+    float uwChLen = mix(5.50, 1.45, uwSpan);
+    float uwChord = clamp((mp.z - uwLE) / uwChLen, 0.0, 1.0);
+    float uwSpanBlend = mix(clamp(maxX / 3.2, 0.0, 1.0), uwSpan, mythUseWing);
+    float uwChordBlend = mix(clamp((mp.z + 5.8) / 11.2, 0.0, 1.0), uwChord, mythUseWing);
+    vec2 uvUnderRaw = vec2(mix(0.012, 0.488, uwSpanBlend), mix(0.238, 0.012, uwChordBlend));
+    vec3 uwT = vec3(rp.x < 0.0 ? -1.0 : 1.0, 0.0, 0.0);
+    vec2 uvUnderPom = fpMythPom(uvUnderRaw, vec2(0.009, 0.009), vec2(0.491, 0.241), rp, rn, uwT, vec3(0.0, 0.0, -1.0), vec2(0.009, 0.005), pomGate * step(0.05, isTrueUnderside));
+
+    // 5) Horizontal Stabilizer [BR-Top-Left: u 0.508..0.742, v 0.258..0.492] & Clean Ivory Intakes [BR-Top-Right: u 0.758..0.992, v 0.258..0.492]
+    float stabSpan = clamp((ax - (isSu30 > 0.5 ? 1.72 : 1.0)) / 3.15, 0.0, 1.0);
+    float stabChord = clamp((rp.z - zStabLE) / mix(2.85, 0.98, stabSpan), 0.0, 1.0);
+    vec2 uvStab = vec2(mix(0.516, 0.732, stabSpan), mix(0.484, 0.266, stabChord));
+    float intakeWallClean = isSu30 > 0.5
+      ? smoothstep(-5.8, -4.5, rp.z) * (1.0 - smoothstep(-1.4, -0.5, rp.z)) * smoothstep(0.76, 0.94, ax) * (1.0 - smoothstep(1.52, 1.72, ax)) * (1.0 - smoothstep(-0.14, 0.04, rp.y))
+      : 0.0;
+    vec2 uvIntake = vec2(mix(0.762, 0.988, clamp((rp.z + 5.8) / 4.8, 0.0, 1.0)), mix(0.262, 0.488, clamp((rp.y + 0.8) / 1.2, 0.0, 1.0)));
+
+    // Fetch aligned Color (uMythReliefTex) and Depth/Emissive/AO (uMythFxTex) per active region
+    vec3 colTop = texture2D(uMythReliefTex, uvTopPom).rgb;
+    vec3 fxTop = texture2D(uMythFxTex, uvTopPom).rgb;
+    vec3 colSide = texture2D(uMythReliefTex, uvSidePom).rgb;
+    vec3 fxSide = texture2D(uMythFxTex, uvSidePom).rgb;
+    vec3 colFin = texture2D(uMythReliefTex, uvFinPom).rgb;
+    vec3 fxFin = texture2D(uMythFxTex, uvFinPom).rgb;
+    vec3 colUnder = texture2D(uMythReliefTex, uvUnderPom).rgb;
+    vec3 fxUnder = texture2D(uMythFxTex, uvUnderPom).rgb;
+    vec3 colStab = texture2D(uMythReliefTex, uvStab).rgb;
+    vec3 fxStab = texture2D(uMythFxTex, uvStab).rgb;
+    vec3 colIntake = texture2D(uMythReliefTex, uvIntake).rgb;
+    vec3 fxIntake = texture2D(uMythFxTex, uvIntake).rgb;
+
+    // Keep colTop pure asymmetric S1_master across entire dorsal spine & nacelle troughs (NEVER mix symmetric colStab onto fuselage!)
+    float topUpGate = smoothstep(0.16, 0.42, abs(rn.y));
+    vec3 topSafeCol = mix(mix(colTop, vec3(0.505, 0.488, 0.456), 0.20), colTop, topUpGate);
+    vec3 topSafeFx = mix(vec3(fxTop.r, 0.0, fxTop.b), fxTop, topUpGate);
+    vec3 realCol = mix(topSafeCol, colSide, sideFuseMask);
+    vec3 fxData = mix(topSafeFx, fxSide, sideFuseMask);
+
+    float underMix = clamp(isTrueUnderside * (mythUseWing * 0.96 + (1.0 - mythUseWing) * (1.0 - smoothstep(-0.35, -0.15, rp.y)) * 0.85), 0.0, 1.0);
+    realCol = mix(realCol, colUnder, underMix);
+    fxData = mix(fxData, fxUnder, underMix);
+
+    realCol = mix(realCol, colStab, mythStabZone * 0.96);
+    fxData = mix(fxData, fxStab, mythStabZone * 0.96);
+
+    realCol = mix(realCol, colIntake, intakeWallClean * 0.88);
+    fxData = mix(fxData, fxIntake, intakeWallClean * 0.88);
+
+    float finApply = mythFinZone;
+    // Gripen fin: diagonal wedge + top obsidian; Su-30 fin: organic root + upper tip + aft trailing rudder carbon frame (ZERO grey strip!)
+    float gripenTopCap = isGripen > 0.5 ? finApply * smoothstep(0.76, 0.92, fyMythFin) : 0.0;
+    float gripenFinAftObs = isGripen > 0.5
+      ? finApply * clamp(max(gripenTopCap, smoothstep(0.66, 0.80, (rp.z - finLE_myth) / finChord_myth + fyMythFin * 0.16)), 0.0, 1.0)
+      : 0.0;
+    float finJagged = (fpFbm2(vec2(fxMythFin * 7.5 + rp.z * 0.8, fyMythFin * 4.0)) - 0.5) * 0.055;
+    float su30RootCurve = 0.075 + fxMythFin * 0.165 + finJagged;
+    float su30LETrim = (1.0 - smoothstep(0.04, 0.095 + finJagged * 0.4, fxMythFin)) * (1.0 - smoothstep(0.55, 0.85, fyMythFin));
+    float su30RootObs = isSu30 > 0.5
+      ? finApply * clamp(max(1.0 - smoothstep(su30RootCurve - 0.018, su30RootCurve + 0.022, fyMythFin), su30LETrim * 0.85), 0.0, 1.0)
+      : 0.0;
+    float su30RudderFrameObs = isSu30 > 0.5
+      ? finApply * smoothstep(0.76 - 0.14 * fyMythFin + finJagged, 0.84 - 0.14 * fyMythFin + finJagged, fxMythFin)
+      : 0.0;
+    float su30TopCap = isSu30 > 0.5
+      ? finApply * smoothstep(0.84 - finJagged * 0.7, 0.88 - finJagged * 0.7, fyMythFin + fxMythFin * 0.24 - 0.04)
+      : 0.0;
+    float finBlackFade = clamp(max(max(su30TopCap, su30RootObs), su30RudderFrameObs), 0.0, 1.0);
+    realCol = mix(realCol, colFin, finApply);
+    fxData = mix(fxData, fxFin, finApply);
+
+    // Balanced cavity AO + etched parchment crispness (avoid quadruple soot darkening!)
+    float pomH = fxData.r;
+    float cavityAO = fxData.b;
+    float creviceDark = 0.84 + 0.16 * pomH;
+    realCol *= mix(1.0, creviceDark, 0.48) * 0.90;
+    realCol = realCol / (vec3(1.0) + max(realCol - vec3(0.48), vec3(0.0)) * 0.48);
+
+    // Restraint micro-ink detail (signed mp.x preserves crisp brushstrokes without muddy artifacts)
+    float baseLum = dot(realCol, vec3(0.299, 0.587, 0.114));
+    float inkZone = smoothstep(0.66, 0.20, baseLum) * (1.0 - finBlackFade) * (1.0 - radomeMask) * (1.0 - decalClear);
+    float microStroke = fpFbm2(vec2(mp.z * 16.0 + mp.x * 12.0, (mp.z - mp.x) * 20.0));
+    float hairCrack = smoothstep(0.32, 0.70, microStroke);
+    realCol *= mix(vec3(1.0), mix(vec3(0.90, 0.88, 0.86), vec3(1.08, 1.07, 1.05), hairCrack), inkZone * 0.18);
+    float midDarkPull = smoothstep(0.42, 0.14, baseLum) * inkZone;
+    realCol *= (1.0 - 0.10 * midDarkPull);
+
+    vec3 calmIvory = vec3(0.505, 0.488, 0.456);
+    if (isSu30 > 0.5) {
+      // Keep outboard wing leading edges, roundel borders & forebody nose dorsal up to cockpit clean warm ivory
+      float outerWingClean = mythUseWing * smoothstep(0.24, 0.48, uwSpan) * (1.0 - smoothstep(0.34, 0.54, uwChord));
+      float rndHaloClean = wRndClear;
+      float noseForeIvory = smoothstep(-11.05, -10.85, rp.z) * (1.0 - smoothstep(-6.95, -6.55, rp.z)) * (1.0 - smoothstep(0.42, 0.76, ax)) * step(-0.08, rp.y);
+      realCol = mix(realCol, mix(colStab * 0.78, calmIvory, 0.66), clamp(max(max(outerWingClean * 0.90, rndHaloClean * 0.78), noseForeIvory * 0.96), 0.0, 0.95));
+      // Clean warm alabaster collar right along forward-to-aft canopy glass sill (zero blurry grey sill smear in 05!)
+      float canopySillCollar = smoothstep(0.24, 0.54, abs(rn.x)) * (1.0 - mythFinZone) * smoothstep(-10.1, -9.3, rp.z) * (1.0 - smoothstep(-4.4, -3.4, rp.z)) * smoothstep(0.14, 0.32, rp.y) * (1.0 - smoothstep(0.78, 0.96, rp.y));
+      realCol = mix(realCol, mix(colStab * 0.76, calmIvory, 0.72), canopySillCollar * 0.92);
+    }
+    if (isGripen > 0.5) {
+      // Gripen: brighter bone-ivory forebody, canards, forward delta wings & intake walls (keeping aft elevons & tips midnight obsidian!)
+      vec3 gCalmIvory = calmIvory * 1.12;
+      float gCanard = smoothstep(-2.15, -2.55, rp.z) * smoothstep(0.65, 1.05, ax);
+      float gOuterDelta = smoothstep(0.26, 0.55, clamp((ax - 1.15) / 2.95, 0.0, 1.0)) * (1.0 - smoothstep(0.38, 0.46, uwChord)) * (1.0 - smoothstep(2.95, 3.15, ax)) * (1.0 - mythFinZone);
+      float gIntakeFlank = smoothstep(0.36, 0.72, abs(rn.x)) * (1.0 - mythFinZone) * smoothstep(-0.30, 0.14, rp.y) * smoothstep(-5.8, -4.6, rp.z) * (1.0 - smoothstep(-1.4, -0.1, rp.z));
+      realCol = mix(realCol, mix(colStab * 0.84, gCalmIvory, 0.68), clamp(max(max(gCanard, gOuterDelta), gIntakeFlank), 0.0, 0.94));
+      realCol *= mix(1.0, 1.08, (1.0 - mythFinZone) * smoothstep(0.25, 0.65, pomH));
+    }
+
+    // TRUE VELVET MIDNIGHT OBSIDIAN POCKETS (#05050a -> ~0.004 linear across Su-30 & Gripen!)
+    float wingTrailingPocket = isSu30 > 0.5
+      ? mythUseWing * smoothstep(0.50, 0.54, uwChord) * smoothstep(0.06, 0.10, uwSpan) * (1.0 - smoothstep(0.28, 0.34, uwSpan)) * (1.0 - mythStabZone) * (1.0 - wRndClear)
+      : mythUseWing * smoothstep(0.40, 0.46, uwChord) * smoothstep(0.75, 0.98, ax) * (1.0 - smoothstep(2.95, 3.25, ax)) * (1.0 - mythFinZone) * (1.0 - wRndClear);
+    float wingTipSlashObs = isSu30 > 0.5
+      ? mythUseWing * smoothstep(0.84, 0.88, uwSpan) * (1.0 - smoothstep(0.26, 0.32, uwChord - (uwSpan - 0.84) * 1.1))
+      : mythUseWing * smoothstep(3.05, 3.25, ax) * smoothstep(0.24, 0.34, uwChord) * (1.0 - mythFinZone);
+    // Full midnight-obsidian horizontal stabilizers (top AND bottom, root to tip — matching S1_master & S5_em_ht!)
+    float su30StabObs = isSu30 > 0.5 ? mythStabZone : 0.0;
+    // Sleek full aft engine nacelle carbon cuffs + ventral nacelles (zero blotchy grey-metallic noise in 04 & 06!)
+    float su30NacelleTopCuff = isSu30 > 0.5
+      ? smoothstep(2.90, 3.35, rp.z) * smoothstep(0.62, 0.82, ax) * (1.0 - smoothstep(1.52, 1.66, ax)) * (1.0 - mythFinZone)
+      : 0.0;
+    float su30VentralNacelle = isSu30 > 0.5
+      ? smoothstep(-0.35, 0.35, rp.z) * smoothstep(0.62, 0.82, ax) * (1.0 - smoothstep(1.56, 1.72, ax)) * (1.0 - smoothstep(-0.28, -0.04, rp.y)) * (1.0 - mythFinZone) * (1.0 - mythStabZone)
+      : 0.0;
+    float su30NacelleShroudObs = isSu30 > 0.5
+      ? clamp(max(su30NacelleTopCuff, max(su30VentralNacelle, smoothstep(2.4, 3.2, rp.z) * smoothstep(0.62, 0.82, ax) * (1.0 - smoothstep(1.52, 1.66, ax)) * (1.0 - smoothstep(0.42, 0.72, rn.y)) * (1.0 - mythFinZone))), 0.0, 1.0)
+      : 0.0;
+    float stingerObsidian = (1.0 - smoothstep(0.45, 0.92, ax)) * smoothstep(5.45, 6.25, mp.z);
+    float chinUnderPocket = isSu30 > 0.5
+      ? (1.0 - smoothstep(-0.24, -0.06, rp.y)) * smoothstep(-10.5, -8.5, mp.z) * (1.0 - smoothstep(1.2, 2.5, mp.z)) * (1.0 - mythUseWing) * (1.0 - mythFinZone)
+      : (1.0 - smoothstep(-0.42, -0.26, rp.y)) * smoothstep(-4.2, -3.1, rp.z) * (1.0 - smoothstep(1.2, 2.4, rp.z)) * (1.0 - mythUseWing) * (1.0 - mythFinZone);
+    float obsPocketMask = clamp(
+      max(
+        max(max(wingTrailingPocket, wingTipSlashObs), max(stingerObsidian, su30StabObs)),
+        max(max(chinUnderPocket * 0.92, gripenFinAftObs), max(finBlackFade, su30NacelleShroudObs))
+      ) + underMix * 0.78,
+      0.0, 1.0
+    ) * (1.0 - decalClear);
+    // Deep velvet obsidian albedo (#05050a -> ~0.004 linear mixed 99.5% so wedges NEVER wash out to primer grey!)
+    realCol = mix(realCol, vec3(0.004, 0.004, 0.007), obsPocketMask * 0.995);
+
+    // Preserve crisp technical panel grooves on midnight obsidian stabilators
+    realCol = mix(realCol, vec3(0.022, 0.024, 0.036), groove * su30StabObs * 0.52);
+
+    // Clean warm ivory plate behind SB-143, red danger triangle & outer-wing roundel margins
+    realCol = mix(realCol, calmIvory, clamp(sbBoxClear * 0.92 + wRndClear * 0.68, 0.0, 0.94));
+    float irstMask = isSu30 > 0.5
+      ? (1.0 - smoothstep(0.18, 0.32, ax)) * smoothstep(-7.35, -7.15, rp.z) * (1.0 - smoothstep(-6.60, -6.40, rp.z)) * smoothstep(0.24, 0.36, rp.y) * (1.0 - smoothstep(0.62, 0.74, rp.y))
+      : 0.0;
+    // Crisp dark windscreen obsidian collar around IRST sensor ball (zero soft smudge ahead of IRST in 05!)
+    float windscreenCollar = isSu30 > 0.5
+      ? (1.0 - smoothstep(0.24, 0.42, ax)) * smoothstep(-7.58, -7.42, rp.z) * (1.0 - smoothstep(-6.35, -6.20, rp.z)) * smoothstep(0.18, 0.30, rp.y) * (1.0 - smoothstep(0.72, 0.84, rp.y))
+      : 0.0;
+    realCol = mix(realCol, vec3(0.006, 0.006, 0.010), windscreenCollar * 0.95);
+    realCol = mix(realCol, vec3(0.085, 0.095, 0.115), irstMask * 0.94);
+    realCol = mix(realCol, vec3(0.008, 0.008, 0.013), canopyFrameMask);
+
+    // Layer 3 (Pass 27): Organic asymmetrical jagged FBM lightning veins (NO parallel wireframe rings or blurry X globs!)
+    float tMyth = uSkinTime * (1.45 + uSkinAB * 2.0 + gNorm * 1.2);
+    float stingKink = (fpFbm2(vec2(mp.z * 2.6, 1.7)) - 0.5) * 0.28 + (fpFbm2(vec2(mp.z * 7.2, 4.3)) - 0.5) * 0.11;
+    float stingPerp = rp.x * 1.55 - 0.16 * sin(mp.z * 1.25 + uSkinTime * 0.15) - stingKink * 0.72;
+    float stingFork1 = (rp.x - (0.04 + (mp.z - 6.1) * 0.24)) * 1.85 - stingKink * 0.65;
+    float stingFork2 = (rp.x + (0.06 + (mp.z - 6.6) * 0.22)) * 1.95 + stingKink * 0.55;
+    float stingerBolt = clamp(
+      exp(-stingPerp * stingPerp * 2000.0) + exp(-stingPerp * stingPerp * 320.0) * 0.52
+      + (exp(-stingFork1 * stingFork1 * 2400.0) + exp(-stingFork1 * stingFork1 * 380.0) * 0.44) * smoothstep(6.0, 6.2, mp.z) * (1.0 - smoothstep(6.9, 7.2, mp.z))
+      + (exp(-stingFork2 * stingFork2 * 2500.0) + exp(-stingFork2 * stingFork2 * 400.0) * 0.42) * smoothstep(6.5, 6.7, mp.z) * (1.0 - smoothstep(7.4, 7.7, mp.z)),
+      0.0, 1.0
+    ) * stingerObsidian;
+
+    float chinRefY = isSu30 > 0.5 ? -0.36 : -0.44;
+    float chinKink = (fpFbm2(vec2(mp.z * 2.1, 3.2)) - 0.5) * 0.24 + (fpFbm2(vec2(mp.z * 5.5, 9.1)) - 0.5) * 0.08;
+    float chinPerp = (rp.y - chinRefY) * 2.4 - chinKink * 0.55;
+    float chinFork = (rp.y - (chinRefY + 0.14 + (mp.z + 5.8) * 0.06)) * 2.8 - chinKink * 0.45;
+    float chinBolt = clamp(exp(-chinPerp * chinPerp * 1650.0) + exp(-chinFork * chinFork * 2200.0) * 0.75 * smoothstep(-6.2, -5.2, mp.z) * (1.0 - smoothstep(-2.2, -1.2, mp.z)), 0.0, 1.0) * chinUnderPocket;
+
+    // Visible LERX upper-cheek branching lightning feeding into the guardian lion's mane (matches frame_1.5s.png & 01/03/05!)
+    float lerxKink = (fpFbm2(vec2(mp.z * 1.8, 2.7)) - 0.5) * 0.26 + (fpFbm2(vec2(mp.z * 5.2, 8.1)) - 0.5) * 0.095;
+    float lerxChine = (maxX - (1.42 + (mp.z + 6.5) * 0.12 + lerxKink)) * 2.4;
+    float lerxCheekBranch = (rp.y - (0.08 + (mp.z + 6.4) * 0.10 - lerxKink * 0.35)) * 2.9;
+    float lerxBolt = isSu30 > 0.5 ? clamp(
+      (exp(-lerxChine * lerxChine * 2100.0) + exp(-lerxChine * lerxChine * 340.0) * 0.54) * smoothstep(-6.4, -5.6, mp.z) * (1.0 - smoothstep(-1.4, -0.5, mp.z)) * smoothstep(-0.08, 0.18, rp.y)
+      + (exp(-lerxCheekBranch * lerxCheekBranch * 2400.0) + exp(-lerxCheekBranch * lerxCheekBranch * 380.0) * 0.46) * smoothstep(-6.2, -5.5, mp.z) * (1.0 - smoothstep(-2.6, -1.8, mp.z)) * smoothstep(0.45, 0.80, abs(rn.x)) * (1.0 - smoothstep(1.6, 2.2, maxX)),
+      0.0, 1.0
+    ) * (1.0 - mythFinZone) : 0.0;
+    // Gripen crisp elevon-pocket & outer wingtip rail hairline bolts
+    float gElevKink = (fpFbm2(vec2(ax * 4.2, 6.2)) - 0.5) * 0.16;
+    float gElevPerp = (uwChord - 0.62 - gElevKink) * 3.6;
+    float gElevFork = (uwChord - (0.48 + (ax - 1.5) * 0.22 - gElevKink * 0.7)) * 4.0;
+    float gElevBolt = isGripen > 0.5 ? clamp(
+      exp(-gElevPerp * gElevPerp * 2100.0) + exp(-gElevPerp * gElevPerp * 340.0) * 0.52
+      + (exp(-gElevFork * gElevFork * 2400.0) + exp(-gElevFork * gElevFork * 380.0) * 0.45) * step(1.4, ax) * step(ax, 2.9),
+      0.0, 1.0
+    ) * wingTrailingPocket : 0.0;
+    float gTipPerp = (ax - 3.24 - (fpFbm2(vec2(rp.z * 5.0, 1.9)) - 0.5) * 0.14) * 3.8;
+    float gTipBolt = isGripen > 0.5 ? clamp(exp(-gTipPerp * gTipPerp * 2200.0) + exp(-gTipPerp * gTipPerp * 360.0) * 0.50, 0.0, 1.0) * wingTipSlashObs : 0.0;
+
+    // Wing trailing pocket: single clean jagged filament + acute forward spur (ZERO thick blurry X!)
+    float wingKink = (fpFbm2(vec2(uwChord * 5.2, 4.8)) - 0.5) * 0.20 + (fpFbm2(vec2(uwChord * 12.0, 2.2)) - 0.5) * 0.07;
+    float wingPerp = (uwSpan - 0.18 - wingKink * 0.65) * 3.8;
+    float wingSpurPerp = (uwSpan - (0.20 - (uwChord - 0.62) * 0.28 + wingKink * 0.5)) * 4.2;
+    float wingBolt = clamp(
+      exp(-wingPerp * wingPerp * 2200.0) + exp(-wingPerp * wingPerp * 420.0) * 0.45
+      + (exp(-wingSpurPerp * wingSpurPerp * 2500.0) + exp(-wingSpurPerp * wingSpurPerp * 460.0) * 0.40) * step(0.56, uwChord) * step(uwChord, 0.78),
+      0.0, 1.0
+    ) * (isSu30 > 0.5 ? wingTrailingPocket : 0.0);
+    float wingTipPerp = (uwSpan - 0.90) * 4.5 - 0.14 * sin(uwChord * 7.0 + fpFbm2(vec2(uwChord * 4.5, 1.2)) * 2.1);
+    float wingTipBolt = clamp(exp(-wingTipPerp * wingTipPerp * 2100.0) + exp(-wingTipPerp * wingTipPerp * 360.0) * 0.48, 0.0, 1.0) * wingTipSlashObs;
+
+    // Horizontal stabilizer twin forked lightning bolts with vibrant overhead UV corona + razor core (pops in 02 & 09!)
+    float stabKink = (fpFbm2(vec2(stabSpan * 6.5, 2.3)) - 0.5) * 0.14 + (fpFbm2(vec2(stabSpan * 15.0, 7.1)) - 0.5) * 0.045;
+    float stabD1 = (stabChord - (0.20 + stabSpan * 0.56 + stabKink)) * 3.1;
+    float stabD2 = (stabChord - (0.62 + (stabSpan - 0.18) * 0.38 + stabKink * 0.8)) * 3.4;
+    float stabFork = (stabChord - (0.36 + (stabSpan - 0.42) * 0.92 - stabKink * 0.6)) * 3.8;
+    float stabBolt = clamp(
+      exp(-stabD1 * stabD1 * 1850.0) + exp(-stabD1 * stabD1 * 240.0) * 0.62
+      + (exp(-stabD2 * stabD2 * 2100.0) + exp(-stabD2 * stabD2 * 280.0) * 0.56) * step(0.18, stabSpan) * step(stabSpan, 0.86)
+      + (exp(-stabFork * stabFork * 2400.0) + exp(-stabFork * stabFork * 320.0) * 0.48) * step(0.42, stabSpan) * step(stabSpan, 0.92),
+      0.0, 1.0
+    ) * su30StabObs * 1.22;
+
+    // Ventral nacelle razor-crisp aft plasma arc (zero blurry smudge in 09!)
+    float nacKink = (fpFbm2(vec2(rp.z * 2.8, 5.4)) - 0.5) * 0.16;
+    float nacPerp = (ax - 1.22 - nacKink * 0.65) * 3.2;
+    float ventralNacBolt = clamp(exp(-nacPerp * nacPerp * 1900.0) + exp(-nacPerp * nacPerp * 280.0) * 0.48, 0.0, 1.0) * su30VentralNacelle * smoothstep(1.2, 2.0, rp.z) * (1.0 - smoothstep(4.8, 5.4, rp.z));
+
+    // Vertical tail crooked forked lightning climbing out of roaring jaws & branching into upper fin tip (NO straight bar!)
+    float finKink = (fpFbm2(vec2(fxMythFin * 9.5, 4.3)) - 0.5) * 0.12 + (fpFbm2(vec2(fxMythFin * 21.0, 9.7)) - 0.5) * 0.045;
+    float finJawPerp = (fyMythFin - (0.04 + fxMythFin * 0.46 + finKink)) * 3.2;
+    float finForkPerp = (fyMythFin - (0.28 + (fxMythFin - 0.45) * 0.82 - finKink * 0.72)) * 3.7;
+    float finTipFork = (fyMythFin - (0.64 + (fxMythFin - 0.18) * 0.42 + finKink * 0.95)) * 3.5;
+    float finEyeSpark = exp(-dot(vec2((fxMythFin - 0.50) * 1.2, fyMythFin - 0.56), vec2((fxMythFin - 0.50) * 1.2, fyMythFin - 0.56)) * 460.0) * 0.88;
+    float finDiagBolt = clamp(
+      (exp(-finJawPerp * finJawPerp * 2100.0) + exp(-finJawPerp * finJawPerp * 280.0) * 0.56) * step(0.08, fxMythFin) * step(fxMythFin, 0.94)
+      + (exp(-finForkPerp * finForkPerp * 2400.0) + exp(-finForkPerp * finForkPerp * 340.0) * 0.48) * step(0.45, fxMythFin) * step(fxMythFin, 0.90)
+      + (exp(-finTipFork * finTipFork * 1950.0) + exp(-finTipFork * finTipFork * 260.0) * 0.58) * step(0.18, fxMythFin) * step(fxMythFin, 0.78)
+      + finEyeSpark,
+      0.0, 1.0
+    ) * (isSu30 > 0.5 ? finApply : 0.0);
+
+    // Gripen fin: crisp diagonal jagged hairline filaments (boosted sharpness over velvet obsidian)
+    float fxG = (rp.z - finLE_myth) / finChord_myth;
+    float gKink = (fpFbm2(vec2(fyMythFin * 8.0, 2.1)) - 0.5) * 0.11;
+    float gFinD1 = (fxG * 0.82 - fyMythFin * 0.62 - 0.34 - gKink) * 3.2;
+    float gFinD2 = (fxG * 0.55 + fyMythFin * 0.45 - 0.88 - gKink * 0.7) * 3.5;
+    float gFinBolt = clamp(exp(-gFinD1 * gFinD1 * 1850.0) + exp(-gFinD1 * gFinD1 * 260.0) * 0.52 + exp(-gFinD2 * gFinD2 * 2100.0) * 0.85 * step(0.45, fyMythFin), 0.0, 1.0) * gripenFinAftObs * 1.25;
+
+    float sparseBolt = clamp(
+      max(
+        max(max(stingerBolt, max(gFinBolt, max(gElevBolt, gTipBolt))), max(chinBolt, lerxBolt)),
+        max(max(wingBolt, wingTipBolt), max(max(stabBolt, finDiagBolt), ventralNacBolt))
+      ),
+      0.0, 1.0
+    );
+    // Completely suppress blurry baked purple smudge aft of wing roundels, on wingtips, on horizontal stabs & Gripen spine/rudder
+    float wingBlurTrim = isSu30 > 0.5 ? (1.0 - mythUseWing * smoothstep(0.18, 0.34, uwSpan)) : (1.0 - smoothstep(0.15, 0.55, clamp((ax - 0.5) / 2.5, 0.0, 1.0)));
+    float fxEmRaw = pow(fxData.g, 3.85) * wingBlurTrim * (1.0 - finBlackFade * 0.94) * (isGripen > 0.5 ? (1.0 - gripenFinAftObs * 0.98) * 0.72 : 1.0) * (1.0 - mythStabZone) * (1.0 - su30NacelleShroudObs);
+    float emMask = clamp(max(fxEmRaw, sparseBolt), 0.0, 1.0) * (1.0 - decalClear * 0.96);
+
+    // Warm Mediterranean travertine preservation (stops Earth sky blue ambient from turning ivory cold slate-blue)
+    float ivoryWarmth = clamp((1.0 - emMask) * (1.0 - obsPocketMask) * smoothstep(0.24, 0.65, pomH), 0.0, 1.0);
+    realCol *= mix(vec3(1.0), vec3(1.045, 1.008, 0.935), ivoryWarmth);
+
+    float plasmaWave = 0.5 + 0.5 * sin(mp.z * 1.65 - tMyth * 3.8 + sin(mp.x * 2.1 + tMyth * 2.0) * 2.1);
+    float plasmaCrackle = 0.72 + 0.28 * sin((uvTopPom.x + uvFinPom.x) * 165.0 + (uvTopPom.y + uvUnderPom.y) * 125.0 + tMyth * 11.0);
+    float boostGain = clamp(0.76 + uSkinAB * 0.88 + gNorm * 0.52 + uSkinDarkness * 0.28 + shockRing * 1.40, 0.62, 1.56);
+
+    float haloScale = mix(0.45, 0.85, clamp(uSkinAB + gNorm * 0.35, 0.0, 1.0));
+    vec3 auraViolet = vec3(0.54, 0.08, 1.00) * smoothstep(0.02, 0.48, emMask) * (haloScale + 0.48 * plasmaWave * plasmaCrackle);
+    vec3 hotCore = vec3(0.98, 0.94, 1.00) * pow(emMask, 6.8) * (0.82 + 0.75 * plasmaWave);
+
+    // Layer 4: Tight grazing indigo-violet rim catchlight ONLY at extreme edge angles (separates black tails in 04 while keeping sunlit 09 deep pitch black!)
+    float fresRim = pow(1.0 - ndv, 4.8);
+    vec3 rimCol = mix(vec3(0.28, 0.14, 0.65), vec3(0.62, 0.74, 1.00), fresRim) * fresRim * mix(0.020 + emMask * 0.10, 0.055 + emMask * 0.08, obsPocketMask);
+    basePaint = clamp(realCol + rimCol, 0.0, 1.0);
+
+    // Clean Sobel height-channel bump normal (restrained on obsidian & center spine so sunlit ridge never bands)
+    res.reliefH = ((pomH - 0.50) + (microStroke - 0.50) * inkZone * 0.08) * (1.0 - decalClear) * (1.0 - radomeMask) * (1.0 - nozzleMask) * (1.0 - clamp(max(finBlackFade, su30StabObs), 0.0, 1.0)) * 0.32;
+    fireBand = clamp(emMask * (0.65 + 0.35 * plasmaWave), 0.0, 1.0) * (1.0 - canopyFrameMask);
+    blackMask = max(max(canopyFrameMask, windscreenCollar), max(obsPocketMask * 0.96, irstMask * 0.85));
+
+    // Clean aerospace panel seams ONLY on light wing plates / stabs (NEVER over SB-143 or heavy center spine brushwork!)
+    float spineGrooveTrim = mix(smoothstep(0.28, 0.58, baseLum), 1.0, su30StabObs);
+    basePaint = mix(basePaint, basePaint * 0.92, groove * 0.16 * spineGrooveTrim * (1.0 - sbBoxClear) * (1.0 - fireBand * 0.65));
+
+    // Subtle recessed intake duct interior glow (ZERO diffuse purple floor bounce beneath intake in 01/03!)
+    float intakeAperture = isSu30 > 0.5
+      ? smoothstep(-0.45, -0.82, rn.z) * (1.0 - smoothstep(0.32, 0.65, abs(ax - 1.24))) * smoothstep(-5.8, -5.1, rp.z) * (1.0 - smoothstep(-3.6, -2.5, rp.z)) * smoothstep(-0.78, -0.58, rp.y) * (1.0 - smoothstep(-0.28, -0.06, rp.y)) * (1.0 - isTop * 0.65)
+      : smoothstep(-0.62, -0.88, rn.z) * (1.0 - smoothstep(0.20, 0.44, abs(ax - 0.62))) * smoothstep(-3.75, -3.20, rp.z) * (1.0 - smoothstep(-2.40, -1.80, rp.z)) * (1.0 - isTop * 0.72);
+
+    emissive = (auraViolet + hotCore) * boostGain * (1.0 - radomeMask) * (1.0 - shroudCollar) * (1.0 - nozzleMask) * (1.0 - canopyFrameMask);
+    emissive += vec3(0.42, 0.16, 1.0) * (shockRing * 1.10 + intakeAperture * (0.16 + 0.36 * uSkinAB)) * (1.0 - radomeMask) * (1.0 - nozzleMask);
+
+    // True satin-matte museum ivory (~0.46..0.56) while obsidian uses stealth velvet matte carbon (~0.82) so sunlit tails stay pitch black!
+    paintRough = clamp(0.46 + cavityAO * 0.32 + (1.0 - pomH) * 0.14 + groove * 0.04, 0.44, 0.90);
+    paintRough = mix(paintRough, 0.82, obsPocketMask * 0.94);
+    paintRough = mix(paintRough, 0.16, clamp(fireBand, 0.0, 1.0));
+    paintRough = mix(paintRough, 0.22, irstMask);
+    paintMetal = mix(0.03, 0.86, irstMask);
+  } else {
+
+  // 5. Calibrated Museum-Atelier Palettes (#ECEAE4 alabaster + Warm Sepia/Charcoal Halo, ZERO gray smear!)
+  vec3 palPearl = vec3(0.76, 0.75, 0.725);     // Warm titanium alabaster pearl
+  vec3 palObsidian = vec3(0.010, 0.012, 0.016); // Rich midnight satin carbon-obsidian (reads surface shape in Orbit!)
+  vec3 palFireLow = vec3(0.32, 0.008, 0.001);  // Deep blood crimson fade into black
+  vec3 palFireMid = vec3(0.98, 0.14, 0.004);   // Saturated molten vermilion-tangerine body
+  vec3 palFireAmber = vec3(1.0, 0.40, 0.014);  // Luminous saffron-orange transition
+  vec3 palFireHot = vec3(1.0, 0.78, 0.26);     // Focused 24k liquid gold core filament
+  vec3 palNebA = vec3(0.75, 0.28, 0.04);
+  vec3 palNebB = vec3(0.85, 0.62, 0.24);
+  vec3 palFeather = vec3(0.50, 0.34, 0.26);    // Subtle warm sepia airbrush shadow kiss (zero dull grey mud!)
+  float filmPhase = 0.06;
 
   if (uSkinMode > 3.5) {
-    // Mode 4: Solaris Aurora Borealis (frost titanium -> jade / teal -> imperial gold curtains on pitch obsidian glass)
-    palPearl = vec3(0.86, 0.92, 0.90);
-    palObsidian = vec3(0.006, 0.014, 0.016);
-    palFireLow = vec3(0.02, 0.48, 0.34);
-    palFireMid = vec3(0.06, 0.92, 0.60);
-    palFireAmber = vec3(0.98, 0.78, 0.16);
-    palFireHot = vec3(0.86, 1.0, 0.86);
-    palNebA = vec3(0.06, 0.92, 0.62);
-    palNebB = vec3(0.95, 0.72, 0.22);
+    // Mode 4: Solaris Aurora Borealis (champagne ivory -> spruce teal -> emerald-jade -> liquid champagne gold)
+    palPearl = vec3(0.755, 0.748, 0.728);
+    palObsidian = vec3(0.009, 0.014, 0.016);
+    palFireLow = vec3(0.01, 0.20, 0.22);
+    palFireMid = vec3(0.03, 0.66, 0.42);
+    palFireAmber = vec3(0.92, 0.74, 0.20);
+    palFireHot = vec3(1.0, 0.90, 0.50);
+    palNebA = vec3(0.04, 0.66, 0.42);
+    palNebB = vec3(0.94, 0.76, 0.28);
+    palFeather = vec3(0.24, 0.40, 0.36);
     filmPhase = 0.42;
   } else if (uSkinMode > 2.5) {
-    // Mode 3: Nebula Sovereign Prism (moonstone pearl -> crimson-violet-rose-gold parallax cosmos in deep black void)
-    palPearl = vec3(0.90, 0.88, 0.94);
-    palObsidian = vec3(0.008, 0.005, 0.018);
-    palFireLow = vec3(0.46, 0.04, 0.42);
-    palFireMid = vec3(0.96, 0.16, 0.68);
-    palFireAmber = vec3(1.0, 0.62, 0.36);
-    palFireHot = vec3(1.0, 0.92, 1.0);
-    palNebA = vec3(0.88, 0.18, 0.72);
-    palNebB = vec3(0.24, 0.72, 1.0);
+    // Mode 3: Nebula Sovereign Prism (moonstone pearl -> royal plum-amethyst -> champagne rose-gold)
+    palPearl = vec3(0.755, 0.742, 0.760);
+    palObsidian = vec3(0.011, 0.009, 0.018);
+    palFireLow = vec3(0.22, 0.018, 0.34);
+    palFireMid = vec3(0.64, 0.08, 0.44);
+    palFireAmber = vec3(0.98, 0.48, 0.36);
+    palFireHot = vec3(1.0, 0.84, 0.72);
+    palNebA = vec3(0.56, 0.12, 0.48);
+    palNebB = vec3(0.96, 0.68, 0.44);
+    palFeather = vec3(0.36, 0.26, 0.44);
     filmPhase = 0.74;
   } else if (uSkinMode > 1.5) {
-    // Mode 2: Cherenkov Ion Surge (cryo silver-white -> cobalt -> cyan-white electric arc plasma on dark carbon)
-    palPearl = vec3(0.88, 0.92, 0.96);
-    palObsidian = vec3(0.005, 0.010, 0.022);
-    palFireLow = vec3(0.05, 0.14, 0.72);
-    palFireMid = vec3(0.10, 0.56, 1.0);
-    palFireAmber = vec3(0.46, 0.95, 1.0);
-    palFireHot = vec3(0.92, 0.99, 1.0);
-    palNebA = vec3(0.14, 0.70, 1.0);
-    palNebB = vec3(0.58, 0.32, 1.0);
+    // Mode 2: Cherenkov Ion Surge (cryo alabaster -> bold electric sapphire -> cyan plasma on midnight carbon)
+    palPearl = vec3(0.745, 0.755, 0.770);
+    palObsidian = vec3(0.009, 0.012, 0.020);
+    palFireLow = vec3(0.02, 0.08, 0.48);
+    palFireMid = vec3(0.06, 0.42, 1.0);
+    palFireAmber = vec3(0.20, 0.78, 1.0);
+    palFireHot = vec3(0.72, 0.94, 1.0);
+    palNebA = vec3(0.12, 0.64, 0.98);
+    palNebB = vec3(0.46, 0.32, 0.96);
+    palFeather = vec3(0.24, 0.34, 0.50);
     filmPhase = 0.56;
   }
 
-  // Blend subtle world-atmosphere chroma strictly into grazing thin-film clearcoat & recessed parallax highlights
-  palNebB = mix(palNebB, uWorldTint, 0.42);
+  vec3 sheenTint = mix(palNebB, uWorldTint, 0.28);
 
-  // 6. Asymmetric 3-Layer View-Parallax Obsidian Glass Interior (zero Rorschach spine symmetry!)
-  vec2 pOff = viewDir.xz / max(0.34, ndv + 0.26);
+  // 6. Pure Dielectric Piano-Obsidian Lacquer
+  float isAurora = step(3.5, uSkinMode);
   vec2 uvSurface = vec2(mp.x, mp.z);
-  vec2 uvDepth1 = uvSurface - pOff * 0.22; // mid depth: plasma/magma/lightning veins
-  vec2 uvDepth2 = uvSurface - pOff * 0.52; // deep cosmos: nebula wisps & twinkling stars
-
-  float swirlSpeed = 0.28 + 0.52 * uSkinAB + 0.30 * gNorm;
-  vec2 nebFlow = uvDepth2 * 0.36 + vec2(sin(uSkinTime * 0.24 + mp.z * 0.18) * 0.32, -uSkinTime * swirlSpeed);
-  float nebGasA = fpFbm2(nebFlow);
-  float nebGasB = fpFbm2(nebFlow * 1.55 - vec2(uSkinTime * 0.16, 4.1));
-  float auroraCurtain = uSkinMode > 3.5
-    ? pow(0.5 + 0.5 * sin(uvDepth1.x * 2.1 + fpFbm2(vec2(uvDepth1.x * 0.7, uvDepth1.y * 0.35 - uSkinTime * 0.85)) * 4.2), 3.4)
+  float auroraCurtain = isAurora > 0.5
+    ? pow(0.5 + 0.5 * sin(uvSurface.x * 1.4 + fpFbm2(vec2(uvSurface.x * 0.45, uvSurface.y * 0.22 - uSkinTime * 0.45)) * 2.8), 4.0)
     : 0.0;
 
-  float starsLayer1 = fpParallaxStars(uvDepth1 * 1.15, uSkinTime, 2.8);
-  float starsLayer2 = fpParallaxStars(uvDepth2 * 1.45 + vec2(3.1, 7.7), uSkinTime * 1.2 + 1.4, 4.2);
-  float flakeAngle = max(0.0, dot(normalize(vec3(sin(fpHash2(floor(rp.xz * 28.0)) * 20.0), 1.4, cos(fpHash2(floor(rp.zx * 28.0)) * 20.0))), viewDir));
-  float metallicFlake = pow(flakeAngle, 16.0) * 0.45;
+  vec3 parallaxVoid = palObsidian * mix(0.96, 1.04, weave);
 
-  // Razor-thin asymmetric magma / plasma veins branching aft from the flame tongues into deep obsidian glass
-  float veinDistDecay = smoothstep(0.05, 0.45, dFlame) * (1.0 - smoothstep(2.0, 5.8, dFlame));
-  vec2 veinCoord = vec2(mp.x * 0.95 + warp.x * 0.55 + mp.y * 0.25, advZ * 0.65 + warp.y * 0.42);
-  float veinsPrimary = pow(fpVeinRidge(veinCoord * 1.05), 1.65);
-  float veinsVolt = uSkinMode > 1.5 && uSkinMode < 2.5
-    ? pow(fpVeinRidge(veinCoord * 1.9 + vec2(uSkinTime * 2.1, -uSkinTime * 2.8)), 1.5) * (0.45 + 0.75 * gNorm + 0.55 * uSkinAB)
-    : 0.0;
-  float aftVeins = clamp((veinsPrimary * (0.55 + 0.60 * uSkinAB + 0.45 * gNorm) + veinsVolt * 0.85) * (0.28 + 0.72 * veinDistDecay), 0.0, 1.0);
+  // Silky Titanium-Alabaster Forebody
+  float fresnelRim = pow(1.0 - ndv, 4.8);
+  vec3 filmCol = fpThinFilm(ndv, filmPhase + uSkinLightSweep * 0.14 + mp.z * 0.02);
+  vec3 forebodyPaint = palPearl + mix(sheenTint, filmCol, 0.50) * fresnelRim * 0.020;
 
-  // Detached glowing ember wisps peeling cleanly off asymmetrical flame tips
-  float wispField = fpFbm2(vec2(mp.x * 2.1 + mp.y * 1.2 + sin(uSkinTime * 0.8), advZ * 1.8));
-  float detachedLicks = smoothstep(0.64, 0.84, wispField) * smoothstep(0.32, 0.68, dFlame) * (1.0 - smoothstep(0.95, 1.95, dFlame));
+  // Warm Airbrushed Shadow Mist strictly outside the flame rim (no dull grey crossover band!)
+  float featherShadow = smoothstep(-0.24 - fw, -0.004, dFlame) * (1.0 - smoothstep(-0.004, 0.006 + fw * 0.25, dFlame));
+  float featherStrength = exp(clamp(dFlame, -0.24, 0.0) * 12.0) * featherShadow;
+  forebodyPaint = mix(forebodyPaint, forebodyPaint * palFeather, featherStrength * 0.42);
 
-  // Deep pitch-black obsidian albedo (never muddy grey!) with subtle recessed cosmos & glint
-  vec3 parallaxVoid = palObsidian * mix(0.88, 1.15, weave);
-  float nebDepthWeight = uSkinMode > 2.5 ? 0.09 : (uSkinMode > 3.5 ? 0.07 : 0.035);
-  parallaxVoid += mix(palNebA, palNebB, nebGasB) * smoothstep(0.48, 0.88, nebGasA) * nebDepthWeight;
-  parallaxVoid += palNebA * auroraCurtain * 0.06;
-  parallaxVoid += mix(vec3(0.88, 0.92, 1.0), palFireAmber, 0.28) * (starsLayer1 * 0.32 + starsLayer2 * 0.55);
-  parallaxVoid += mix(uWorldTint, palFireAmber, 0.25) * metallicFlake * 0.08;
+  // Clean White -> Solid Fire -> Obsidian separation (fire begins immediately at dFlame = 0 so orange never dilutes to grey!)
+  float bayMinWidth = 0.15 + 0.04 * uSkinAB + 0.03 * gNorm;
+  float flameSpan = bayMinWidth + tongueFillDepth * (0.98 + 0.12 * uSkinAB);
+  blackMask = smoothstep(flameSpan * 0.85 - fw, flameSpan + 0.08 + fw, dFlame);
+  vec3 basePaintMix = mix(forebodyPaint, parallaxVoid, smoothstep(-fw * 0.5, fw * 0.5 + 0.004, dFlame));
+  basePaint = basePaintMix;
 
-  // Crisp pure white pearl forebody (fresnel^4.2 keeps straight-on diamond white!)
-  float fresnelRim = pow(1.0 - ndv, 4.2);
-  vec3 filmCol = fpThinFilm(ndv, filmPhase + uSkinLightSweep * 0.32 + mp.z * 0.025);
-  vec3 worldBounceTint = mix(uWorldTint, filmCol, 0.62);
-  vec3 forebodyPaint = palPearl + worldBounceTint * fresnelRim * (uSkinMode > 2.5 ? 0.14 : 0.08);
-  forebodyPaint += vec3(0.92, 0.96, 1.0) * metallicFlake * 0.03;
+  // Crisp hairline dark espresso-crimson accent sitting just on white side (-0.006)
+  float rimOuter = exp(-pow((dFlame + 0.006) / max(fw * 0.75, 0.008), 2.0));
+  basePaint = mix(basePaint, vec3(0.06, 0.022, 0.014), rimOuter * 0.72);
 
-  float flameSpan = 0.56 + 0.16 * uSkinAB + 0.10 * gNorm;
-  float blackMask = smoothstep(flameSpan * 0.78 - aaD, flameSpan + 0.14 + aaD, dFlame);
-  vec3 basePaint = mix(forebodyPaint, parallaxVoid, smoothstep(-0.02 - aaD, 0.06 + aaD, dFlame));
-
-  // Wide sharp dark charcoal/obsidian outer graphic border separating pearl white from fire
-  float rimOuter = smoothstep(-0.095 - aaD, -0.040, dFlame) * (1.0 - smoothstep(0.025, 0.075 + aaD, dFlame));
-  basePaint = mix(basePaint, vec3(0.008, 0.008, 0.011), rimOuter * 0.98);
-
-  // Multi-stop living fire + flowing aurora/plasma tongue cores
-  float fireTurbulence = fpFbm2(vec2(mp.x * 2.2 + mp.y * 1.8, advZ * 2.1)) * 0.64 + fpNoise2(vec2(mp.x * 4.8, advZ * 4.2)) * 0.36;
-  float fireBand = smoothstep(0.015 - aaD, 0.065, dFlame) * (1.0 - smoothstep(flameSpan * 0.80, flameSpan * 1.22 + aaD, dFlame));
-  fireBand = clamp(max(fireBand, detachedLicks * 0.68), 0.0, 1.0);
+  // Multi-Pass Saturated Liquid Fire Ramp
+  fireBand = smoothstep(-fw * 0.35, fw * 0.35 + 0.006, dFlame) * (1.0 - smoothstep(flameSpan * 0.84 - fw, flameSpan * 1.08 + fw, dFlame));
   float tFire = clamp(dFlame / max(flameSpan, 0.05), 0.0, 1.0);
-  float coreMask = sin(clamp(tFire * 3.14159265, 0.0, 3.14159265));
-  float hotCore = clamp(max(coreMask * (0.38 + 0.72 * fireTurbulence + 0.42 * uSkinAB + 0.28 * gNorm), detachedLicks * 0.78), 0.0, 1.0);
-
-  vec3 fireAlbedo = mix(palFireLow, palFireMid, smoothstep(0.10, 0.46, hotCore));
-  fireAlbedo = mix(fireAlbedo, palFireAmber, smoothstep(0.42, 0.82, hotCore));
-  float surgeHot = clamp(max(uSkinAB, gNorm * 0.88) - 0.08, 0.0, 1.0);
-  fireAlbedo = mix(fireAlbedo, palFireHot, smoothstep(0.72, 0.96, hotCore) * surgeHot);
+  float streamA = 0.5 + 0.5 * sin(advZ * 1.55 - maxX * 0.85);
+  float streamB = 0.5 + 0.5 * sin(advZ * 3.15 + maxX * 1.35 + 1.2);
+  float liquidFlow = streamA * 0.65 + streamB * 0.35;
+  float tipRichness = smoothstep(0.14, 0.58, tongueFillDepth);
+  vec3 fireAlbedo = mix(palFireAmber, palFireMid, smoothstep(0.04, 0.44, tFire));
+  fireAlbedo = mix(fireAlbedo, palFireLow, smoothstep(0.58, 0.96, tFire));
+  float ribBand = exp(-pow((tFire - 0.24) / 0.12, 2.0)) * tipRichness;
+  float hotCore = clamp(ribBand * (0.48 + 0.34 * liquidFlow + 0.28 * uSkinAB + 0.18 * gNorm), 0.0, 1.0);
+  fireAlbedo = mix(fireAlbedo, palFireHot, smoothstep(0.45, 0.92, hotCore));
+  fireAlbedo = mix(fireAlbedo, mix(palFireMid, palFireAmber, liquidFlow), auroraCurtain * isAurora * 0.45);
 
   fireBand *= (1.0 - canopyFrameMask);
   hotCore *= (1.0 - canopyFrameMask);
-  float suppressedVeins = pow(aftVeins, 1.45) * blackMask * (1.0 - canopyFrameMask);
 
   basePaint = mix(basePaint, fireAlbedo, fireBand);
-  basePaint = mix(basePaint, mix(palFireMid, palFireAmber, aftVeins), suppressedVeins * 0.28);
   basePaint = mix(basePaint, palObsidian, canopyFrameMask);
   blackMask = max(blackMask, canopyFrameMask);
 
-  // Subtle world-tinted mirror edge sheen only at sharp grazing angles of dark wings
-  basePaint += worldBounceTint * pow(1.0 - ndv, 4.4) * blackMask * 0.05;
+  // Fine aerospace panel-line, rudder-hinge & delicate flush rivet etching across white AND obsidian panels
+  basePaint = mix(basePaint, basePaint * 0.85 + vec3(0.036, 0.040, 0.048) * blackMask, groove * (1.0 - fireBand * 0.72));
 
-  // Aerospace panel-line & rivet shading across white, flame, and black zones
-  basePaint *= mix(1.0, 0.74, groove);
+  // 7. Subtle Clearcoat Sheen Wave + Luminous Prandtl-Glauert Caustic Shockwave
+  float sweepZ = -12.0 + fract(uSkinTime * (0.14 + 0.18 * uSkinAB + 0.10 * gNorm)) * 20.5;
+  float silkCaustic = exp(-pow((mp.z - sweepZ) / 0.55, 2.0)) * (0.08 + 0.24 * uSkinAB + 0.15 * gNorm);
+  float totalWave = clamp(silkCaustic * (fireBand * 0.55 + groove * 0.28) + shockRing * 1.45, 0.0, 2.2);
 
-  // 7. Continuous Telemetry Heartbeat Sweep + Razor-Crisp Radial Shockwave Ring!
-  float sweepZ = -11.5 + fract(uSkinTime * (0.21 + 0.26 * uSkinAB + 0.14 * gNorm)) * 19.5;
-  float MachSweep = exp(-pow((mp.z - sweepZ) / 0.36, 2.0)) * (0.22 + 0.45 * uSkinAB + 0.35 * gNorm);
-  float shockR = uSkinPulseAge * 26.0;
-  float dPulse = length(rp - uSkinPulseOrigin) - shockR;
-  float shockRing = exp(-dPulse * dPulse * 18.0) * exp(-uSkinPulseAge * 1.45) * step(uSkinPulseAge, 3.0);
-  float totalWave = clamp(MachSweep * (groove * 0.65 + aftVeins * 1.15 + fireBand * 0.55) + shockRing * (0.85 + aftVeins * 1.1), 0.0, 1.85);
+  // 10. Hue-Locked Molten Fire Surge
+  float pulseBeat = 0.88 + 0.12 * sin(uSkinTime * (2.6 + uSkinAB * 4.8 + gNorm * 2.8) - mp.z * 1.1);
+  float travelingCore = smoothstep(0.25, 0.95, sin(advZ * 1.55 - maxX * 0.85)) * 0.55 + 0.45;
+  float surgeActive = clamp(max(uSkinAB, gNorm * 0.95), 0.0, 1.0);
+  float surgeBoost = clamp(0.08 + uSkinAB * 1.35 + gNorm * 0.90 + uSkinDarkness * 0.30 + clamp(uSkinJerk, 0.0, 1.0) * 0.30, 0.0, 2.35);
+  vec3 outerEmberCol = mix(palFireLow, palFireMid, 0.85);
+  vec3 innerCoreCol = mix(palFireAmber, palFireHot, smoothstep(0.60, 0.98, hotCore));
+
+  float filamentHdr = pow(clamp(hotCore, 0.0, 1.0), 2.0) * travelingCore;
+  emissive = (outerEmberCol * fireBand * (0.08 + 0.26 * surgeActive) + fireAlbedo * fireBand * 0.075 + innerCoreCol * filamentHdr * (0.58 + 1.05 * surgeActive)) * max(0.35, surgeBoost) * pulseBeat * (1.0 - radomeMask) * (1.0 - shroudCollar) * (1.0 - nozzleMask);
+  emissive += mix(palFireMid, palFireHot, 0.65) * totalWave * (0.55 + 1.85 * shockRing) * (1.0 - radomeMask) * (1.0 - nozzleMask);
+
+  // 11. Calibrated Bespoke Coachwork Roughness
+  paintRough = mix(0.38, 0.32, smoothstep(0.0, 0.18, dFlame));
+  paintRough = mix(paintRough, 0.30, fireBand);
+  paintRough = clamp(paintRough + groove * 0.10, 0.065, 0.90);
+  paintMetal = 0.02;
+  }
 
   // 8. Indian Air Force Markings: Forward Cheek Roundel + SB-143 + Wing Roundels + Fin Flashes
   float cheekZone = isSu30 > 0.5
     ? smoothstep(0.50, 0.70, abs(rn.x)) * smoothstep(0.28, 0.45, ax) * smoothstep(-10.85, -10.55, rp.z) * (1.0 - smoothstep(-8.65, -8.35, rp.z)) * smoothstep(-0.32, -0.18, rp.y) * (1.0 - smoothstep(0.24, 0.38, rp.y))
-    : smoothstep(0.48, 0.68, abs(rn.x)) * smoothstep(0.16, 0.32, ax) * smoothstep(-6.50, -6.25, rp.z) * (1.0 - smoothstep(-4.85, -4.60, rp.z));
+    : smoothstep(0.32, 0.56, abs(rn.x)) * smoothstep(0.14, 0.30, ax) * smoothstep(-6.50, -6.25, rp.z) * (1.0 - smoothstep(-4.40, -4.10, rp.z));
   vec4 fwdRnd = fpIafRoundel(rp.zy - rCheekPos, rCheekRad, aaCheekRnd);
   basePaint = mix(basePaint, fwdRnd.rgb, fwdRnd.a * cheekZone);
   float sbInside = step(0.0, uSB) * step(uSB, 1.0) * step(0.0, vSB) * step(vSB, 1.0);
-  basePaint = mix(basePaint, sbSample.rgb * 0.18, sbSample.a * cheekZone * sbInside);
+  float sbCrispA = smoothstep(0.32, 0.64, sbSample.a);
+  basePaint = mix(basePaint, sbSample.rgb * mix(0.16, 0.03, step(4.5, uSkinMode)), sbCrispA * cheekZone * sbInside);
 
-  // Wing IAF Tricolor Roundels (TOP & BOTTOM outer wings)
+  // Solid crimson ejection seat danger triangle & nose pitot sensor dot matching frame_1.5s.png on Myth livery
+  if (uSkinMode > 4.5 && isSu30 > 0.5) {
+    float triZone = smoothstep(0.45, 0.65, abs(rn.x)) * smoothstep(0.28, 0.45, ax)
+      * smoothstep(-10.2, -9.8, rp.z) * (1.0 - smoothstep(-8.8, -8.4, rp.z));
+    vec2 triP = vec2((rp.z + 9.26) / 0.105, (0.285 - rp.y) / 0.105);
+    float inTri = smoothstep(-0.015, 0.015, triP.y) * (1.0 - smoothstep(0.0, 0.022, abs(triP.x) - max(0.0, (1.0 - triP.y) * 0.62)));
+    basePaint = mix(basePaint, vec3(0.68, 0.09, 0.12), inTri * triZone);
+    float pitotDot = exp(-dot(vec2(rp.z + 11.14, rp.y + 0.04), vec2(rp.z + 11.14, rp.y + 0.04)) / 0.0046) * smoothstep(0.45, 0.78, abs(rn.x));
+    float pitotCollar = smoothstep(-11.62, -11.74, rp.z) * (1.0 - smoothstep(-11.86, -11.96, rp.z));
+    basePaint = mix(basePaint, vec3(0.96, 0.36, 0.045), pitotDot * radomeMask);
+    basePaint = mix(basePaint, vec3(0.68, 0.71, 0.76), pitotCollar * radomeMask * 0.88);
+  }
+
+  // Wing IAF Tricolor Roundels (TOP & BOTTOM outer wings, crisp opaque insignia on Myth)
   float wingRndMask = smoothstep(0.45, 0.72, abs(rn.y)) * (1.0 - finZone) * (1.0 - stabZone);
-  float yBand = isSu30 > 0.5 ? (1.0 - smoothstep(0.24, 0.36, abs(rp.y))) : 1.0;
+  float yBand = isSu30 > 0.5 ? smoothstep(-0.26, -0.10, rp.y) : 1.0;
   vec4 wRnd = fpIafRoundel(vec2(ax - wCenter.x, rp.z - wCenter.y), wRad, aaWingRnd);
   float wingRndPop = wRnd.a * wingRndMask * yBand;
-  basePaint = mix(basePaint, wRnd.rgb, wingRndPop);
+  vec3 wRndCol = wRnd.rgb * mix(1.0, 1.0 - groove * 0.16, step(4.5, uSkinMode));
+  basePaint = mix(basePaint, wRndCol, wingRndPop);
 
-  // IAF Tricolor Fin Flash on BOTH vertical fins
+  // IAF Tricolor Fin Flash centered cleanly inside vertical fins on flame/plasma/nebula/aurora liveries (Myth showcases unobstructed guardian crest)
   vec4 flash = fpIafFinFlash(fUv, aaFin);
-  float finFlashPop = flash.a * finZone * smoothstep(0.50, 0.62, abs(rn.x));
-  vec3 finFlashCol = flash.rgb;
+  float finFlashPop = flash.a * finZone * smoothstep(0.42, 0.56, abs(rn.x)) * (1.0 - step(4.5, uSkinMode));
   basePaint = mix(basePaint, flash.rgb, finFlashPop);
 
-  // 9. Matte Grey Radome & Titanium Nozzle Shroud Collar
-  vec3 radomeGrey = vec3(0.23, 0.26, 0.31) * mix(1.0, 0.80, groove * 0.4);
+  // 9. Satin Neutral Titanium Gull-Grey / Gunship Grey Radome & Watchmaker AL-31FP Exhaust Nozzle Metallurgy!
+  vec3 radBase = uSkinMode > 4.5 ? vec3(0.155, 0.165, 0.188) : vec3(0.425, 0.430, 0.440);
+  vec3 radomeGrey = radBase * mix(1.0, 0.88, groove * 0.30);
   basePaint = mix(basePaint, radomeGrey, radomeMask);
   basePaint = mix(basePaint, vec3(0.025, 0.028, 0.032), radomeSeam * 0.85);
-  basePaint = mix(basePaint, vec3(0.16, 0.17, 0.20), shroudCollar);
+  float heatBlueZone = smoothstep(5.32, 5.48, rp.z) * (1.0 - smoothstep(5.54, 5.66, rp.z));
+  vec3 collarMetal = mix(vec3(0.11, 0.12, 0.14), vec3(0.24, 0.20, 0.16), smoothstep(5.22, 5.52, rp.z));
+  collarMetal = mix(collarMetal, vec3(0.16, 0.21, 0.34), heatBlueZone * 0.65);
+  basePaint = mix(basePaint, collarMetal, shroudCollar);
+  float petalRib = 0.5 + 0.5 * cos(nozAng * 20.0);
+  float axialBrushed = 0.90 + 0.10 * sin(rp.z * 48.0 + fpHash2(vec2(floor(nozAng * 6.3), floor(rp.z * 12.0))) * 4.0);
+  float outerLip = smoothstep(6.25, 6.65, rp.z);
+  vec3 petalBronze = uSkinMode > 4.5 ? vec3(0.48, 0.39, 0.30) * axialBrushed : vec3(0.46, 0.34, 0.22) * axialBrushed;
+  vec3 petalSoot = uSkinMode > 4.5 ? vec3(0.19, 0.18, 0.21) * axialBrushed : vec3(0.15, 0.16, 0.18) * axialBrushed;
+  vec3 nozMetalCol = mix(petalSoot, petalBronze, smoothstep(0.35, 0.72, petalRib));
+  nozMetalCol = mix(nozMetalCol, uSkinMode > 4.5 ? vec3(0.24, 0.25, 0.29) : vec3(0.42, 0.22, 0.12), outerLip * 0.35 * petalRib);
+  if (uSkinMode > 4.5) {
+    float nozU = mix(0.512, 0.988, fpMirror01(nozAng / 3.14159265));
+    float nozV = mix(0.238, 0.012, clamp((mp.z - 5.45) / 1.42, 0.0, 1.0));
+    vec3 realNoz = texture2D(uMythReliefTex, vec2(nozU, nozV)).rgb * axialBrushed;
+    nozMetalCol = mix(nozMetalCol, realNoz, 0.86);
+  }
+  basePaint = mix(basePaint, nozMetalCol, nozzleMask);
 
-  // 10. Selective Razor-Crisp HDR Glow (keeps pearl-white sharp & black ink deep while sparks/veins/waves ignite!)
-  float pulseBeat = 0.80 + 0.20 * sin(uSkinTime * (4.6 + uSkinAB * 7.5 + gNorm * 4.5) - mp.z * 1.45);
-  float travelingCore = smoothstep(0.40, 0.95, sin(advZ * 2.1 + mp.x * 1.4)) * 0.65 + 0.35;
-  float surgeBoost = clamp(0.55 + uSkinAB * 2.65 + gNorm * 1.55 + uSkinDarkness * 0.60 + clamp(uSkinJerk, 0.0, 1.0) * 0.65, 0.0, 4.8);
-  vec3 glowColor = mix(palFireMid, palFireAmber, hotCore);
-  glowColor = mix(glowColor, palFireHot, smoothstep(0.65, 1.0, hotCore) * max(surgeHot, travelingCore * 0.38));
+  vec3 throatGlowCol = uSkinMode > 4.5 ? vec3(0.52, 0.34, 0.96) : vec3(0.95, 0.34, 0.08);
+  float mythThroatMask = uSkinMode > 4.5 ? smoothstep(0.60, 0.88, nozRadN) * (0.025 + 0.20 * uSkinAB) : (0.08 + 0.56 * uSkinAB);
+  emissive += throatGlowCol * nozzleMask * (1.0 - smoothstep(0.65, 0.92, nozRadN)) * mythThroatMask;
 
-  float filamentHdr = pow(clamp(hotCore, 0.0, 1.0), 1.95) * travelingCore;
-  vec3 emissive = glowColor * (fireBand * 0.28 + filamentHdr * 1.15) * surgeBoost * pulseBeat * (1.0 - radomeMask) * (1.0 - shroudCollar);
-  emissive += mix(palFireMid, palFireHot, 0.52) * suppressedVeins * (0.45 + 1.45 * uSkinAB + 0.95 * gNorm + 0.45 * uSkinDarkness);
-  emissive += mix(palNebA, palFireHot, 0.48) * auroraCurtain * blackMask * (0.38 + 0.85 * uSkinDarkness + 0.75 * uSkinAB);
-  emissive += mix(palFireMid, palFireHot, 0.72) * totalWave * (0.85 + 1.15 * shockRing) * (1.0 - radomeMask);
-  // Crisp national emblem illumination & deep parallax stars inside obsidian glass
-  emissive += finFlashCol * finFlashPop * 0.16 + basePaint * wingRndPop * 0.06;
-  emissive += mix(vec3(0.75, 0.86, 1.0), palFireAmber, 0.35) * (starsLayer1 * 0.45 + starsLayer2 * 0.92) * blackMask * (0.35 + 0.65 * uSkinDarkness + 0.45 * uSkinAB) * (1.0 - radomeMask);
+  paintRough = mix(paintRough, uSkinMode > 4.5 ? 0.58 : 0.50, radomeMask);
+  paintRough = mix(paintRough, 0.24, shroudCollar);
+  paintRough = mix(paintRough, mix(0.30, 0.18, petalRib), nozzleMask);
 
-  // 11. Per-Zone PBR Roughness, Metalness & Clearcoat Modulation
-  float paintRough = mix(0.24, 0.08, smoothstep(0.0, 0.2, dFlame));
-  paintRough = mix(paintRough, 0.30, fireBand);
-  paintRough = clamp(paintRough + groove * 0.14 - suppressedVeins * 0.06, 0.05, 0.92);
-  paintRough = mix(paintRough, 0.64, radomeMask);
-  paintRough = mix(paintRough, 0.32, shroudCollar);
+  paintMetal = mix(paintMetal, 0.04, radomeMask);
+  paintMetal = mix(paintMetal, 0.90, max(shroudCollar, nozzleMask));
 
-  float paintMetal = mix(0.14, 0.32, blackMask);
-  paintMetal = mix(paintMetal, 0.88, clamp((starsLayer1 + metallicFlake) * blackMask, 0.0, 1.0));
-  paintMetal = mix(paintMetal, 0.05, radomeMask);
-  paintMetal = mix(paintMetal, 0.86, shroudCollar);
-
-  float ccMul = mix(1.0, 0.04, radomeMask) * (1.0 - shroudCollar * 0.78);
+  float baseCc = uSkinMode > 4.5 ? mix(0.56, 0.16, blackMask) : mix(0.28, 0.94, blackMask);
+  float ccMul = baseCc * mix(1.0, 0.04, radomeMask) * (1.0 - max(shroudCollar, nozzleMask) * 0.82);
 
   res.color = basePaint;
   res.roughness = paintRough;
@@ -2274,6 +2938,13 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
 FpSkinEval fpSkin = fpEvalSkin(vRestPos, normalize(vRestNormal), diffuseColor.rgb);
 if (uSkinMode > 0.5) {
   diffuseColor.rgb = mix(diffuseColor.rgb, fpSkin.color, fpSkin.skinWeight);
+}`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+if (uSkinMode > 4.5) {
+  normal = fpBumpNormal(-vViewPosition, normal, fpSkin.reliefH, 0.016);
 }`,
         )
         .replace(
@@ -2307,7 +2978,7 @@ if (uSkinMode > 0.5) {
 #endif`,
         );
     };
-    mat.customProgramCacheKey = () => `${prevKey ? `${prevKey.call(mat)}|` : ''}solaris-jet-skin-v3-${isRivetLayer ? 1 : 0}`;
+    mat.customProgramCacheKey = () => `${prevKey ? `${prevKey.call(mat)}|` : ''}solaris-jet-skin-v38-${isRivetLayer ? 1 : 0}`;
     mat.needsUpdate = true;
     if (!this.hullSkinMats.includes(mat)) this.hullSkinMats.push(mat);
   }
@@ -2354,11 +3025,14 @@ float fpDomeMask = (uAirframeType < 0.5)
   : 1.0;
 float fpExtTint = fpDomeMask * (1.0 - uSkinInside);
 if (uCanopyMode > 1.5) {
-  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.76, 0.48, 0.08), fpExtTint);
-  diffuseColor.a = mix(diffuseColor.a, 0.72, fpExtTint);
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.66, 0.16), fpExtTint);
+  diffuseColor.a = mix(diffuseColor.a, 0.36, fpExtTint);
 } else if (uCanopyMode > 0.5) {
   diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.02, 0.025, 0.035), fpExtTint);
-  diffuseColor.a = mix(diffuseColor.a, 0.64, fpExtTint);
+  diffuseColor.a = mix(diffuseColor.a, 0.54, fpExtTint);
+} else {
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.90, 0.96), fpExtTint);
+  diffuseColor.a = mix(diffuseColor.a, 0.14, fpExtTint);
 }
 if (uSkinInside > 0.5) {
   diffuseColor.a = min(diffuseColor.a, 0.07);
@@ -2418,7 +3092,12 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       tvcPivots: [...this.tvcAnchors],
       irisPetals: [[], []],
       turbineRotors: [],
+      mythVoidMeshes: [],
+      linerMats: [],
       flameholderMats: [],
+      flameholderGroups: [],
+      mythIgniterMats: [],
+      mythIgniterMeshes: [],
       turbineAngleRad: 0,
       airbrakes: [],
       gear: [],
@@ -2595,6 +3274,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.disposables.push(this.nozzleGlowMat);
     const plumeUniforms = {
       uThrottle: { value: 0.5 }, uBoost: { value: 0 }, uVacuum: { value: 1 }, uTime: { value: 0 }, uLength: { value: 9 },
+      uSkinMode: this.skinU.uSkinMode,
     };
     const plumeMaterial = (core: number): THREE.ShaderMaterial =>
       new THREE.ShaderMaterial({
@@ -2618,6 +3298,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
           uBoost: plumeUniforms.uBoost,
           uVacuum: plumeUniforms.uVacuum,
           uTime: plumeUniforms.uTime,
+          uSkinMode: this.skinU.uSkinMode,
           uWeight: { value: Math.pow(1 - k / 6.6, 0.78) },
         },
         vertexShader: SHOCK_DISC_VERT,
@@ -2806,6 +3487,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.crewHead = null;
     this.insideMeshes = [];
     this.canopyMesh = null;
+    this.insideOn = false;
+    this.skinU.uSkinInside.value = 0;
+    this.clipU.uClipOn.value = 0;
     const loadedSet = new Set<THREE.Material>();
     for (const d of this.airframeDisposables) {
       if ((d as THREE.Material).isMaterial) loadedSet.add(d as THREE.Material);
@@ -2890,6 +3574,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         return up;
       });
       mesh.material = Array.isArray(mesh.material) ? nextMats : nextMats[0];
+      // Disable ortho self-shadow moire & noisy GTAO across sculpted GLB airframe / intake splitters while casting crisp floor shadows
+      mesh.receiveShadow = false;
+      mesh.userData.noAO = true;
 
       const mats = nextMats;
       if (hidden.some((h) => mats[0]?.name?.startsWith(h))) mesh.visible = false;
@@ -2947,7 +3634,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap'] as const) {
           const t = sm[key] as THREE.Texture | null | undefined;
           if (t) {
-            t.anisotropy = 8;
+            t.anisotropy = 16;
             this.airframeDisposables.push(t);
           }
         }
@@ -3057,7 +3744,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       }
       const t = new THREE.CanvasTexture(c);
       t.colorSpace = THREE.SRGBColorSpace;
-      t.anisotropy = 8;
+      t.anisotropy = 16;
       this.disposables.push(t);
       return t;
     })();
@@ -3199,14 +3886,31 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
   ): void {
     const linerMat = new THREE.MeshStandardMaterial({
       color: 0x171a20,
-      roughness: 0.72,
-      metalness: 0.78,
+      roughness: 0.62,
+      metalness: 0.82,
       side: THREE.BackSide,
     });
     const bladeMat = new THREE.MeshStandardMaterial({
       color: 0x626975,
       roughness: 0.34,
       metalness: 0.90,
+    });
+    // Recessed twilight turbine chamber shader (subtle dark titanium depth behind plasma ring, never flat dead void)
+    const voidMat = new THREE.ShaderMaterial({
+      uniforms: {},
+      vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `
+        varying vec2 vUv;
+        void main() {
+          vec2 p = vUv * 2.0 - 1.0;
+          float r = length(p);
+          float concentric = 0.84 + 0.16 * sin(r * 22.0);
+          float cone = exp(-r * r * 16.0);
+          float ring = exp(-pow((r - 0.56) / 0.14, 2.0));
+          vec3 col = vec3(0.014, 0.014, 0.024) * concentric + vec3(0.045, 0.032, 0.110) * (cone * 0.42 + ring * 0.34);
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
     });
     const flameMat = new THREE.MeshStandardMaterial({
       color: 0x3b3532,
@@ -3215,7 +3919,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       emissive: new THREE.Color(0xff7220),
       emissiveIntensity: 0.08,
     });
-    this.disposables.push(linerMat, bladeMat, flameMat);
+    this.disposables.push(linerMat, bladeMat, voidMat, flameMat);
+    rig.linerMats.push(linerMat);
     rig.flameholderMats.push(flameMat);
 
     const host = new THREE.Group();
@@ -3223,13 +3928,22 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     host.position.set(0, 0, coreZ);
     parent.add(host);
 
-    // Recessed cylindrical titanium liner for realistic deep tailpipe volume
+    // Recessed cylindrical titanium/bronze liner for realistic deep tailpipe volume
     const linerLen = Math.max(0.32, innerR * 1.15);
     const linerGeo = new THREE.CylinderGeometry(innerR * 0.94, innerR * 0.90, linerLen, 24, 1, true);
     linerGeo.rotateX(Math.PI / 2);
     linerGeo.translate(0, 0, linerLen * 0.35);
     this.disposables.push(linerGeo);
     host.add(new THREE.Mesh(linerGeo, linerMat));
+
+    // Pitch-black recessed exhaust throat void cup (visible on Myth x Machine so turbine plug never blocks hollow dark throat!)
+    const voidGeo = new THREE.CircleGeometry(innerR * 0.62, 24);
+    this.disposables.push(voidGeo);
+    const voidMesh = new THREE.Mesh(voidGeo, voidMat);
+    voidMesh.position.z = innerR * 0.16;
+    voidMesh.visible = this.skinId === 'myth_sovereign';
+    host.add(voidMesh);
+    rig.mythVoidMeshes.push(voidMesh);
 
     // Spinning 18-blade LP turbine wheel + bullet spinner cone
     const rotor = new THREE.Group();
@@ -3257,14 +3971,61 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       pivot.add(blade);
       rotor.add(pivot);
     }
+    rotor.visible = this.skinId !== 'myth_sovereign';
     host.add(rotor);
     rig.turbineRotors.push(rotor);
 
-    // Twin concentric afterburner flameholder V-gutter rings + 8 radial fuel spraybars
+    // Twin concentric afterburner flameholder V-gutter rings + 8 radial fuel spraybars (standard)
+    // and hollow-center 24-segment sapphire-violet to warm peach-white plasma igniter ring (Myth x Machine)
     const ringOuterGeo = new THREE.TorusGeometry(innerR * 0.68, Math.max(0.014, innerR * 0.042), 8, 28);
     const ringInnerGeo = new THREE.TorusGeometry(innerR * 0.39, Math.max(0.012, innerR * 0.036), 8, 22);
     const spokeGeo = new THREE.BoxGeometry(Math.max(0.014, innerR * 0.038), innerR * 0.72, 0.022);
-    this.disposables.push(ringOuterGeo, ringInnerGeo, spokeGeo);
+    const igniterGeo = new THREE.PlaneGeometry(innerR * 1.84, innerR * 1.84);
+    const igniterMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uBoost: { value: 0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        uniform float uTime;
+        uniform float uBoost;
+        void main() {
+          vec2 p = vUv * 2.0 - 1.0;
+          float r = length(p);
+          float theta = atan(p.y, p.x);
+          // Smooth recessed twilight plasma collar at idle (zero radial cogwheel spokes!); swirls open with AB boost
+          float abVis = smoothstep(0.05, 0.58, uBoost);
+          float idleHarmonic = 0.86 + 0.14 * sin(theta * 3.0 + r * 6.0 - uTime * 4.5);
+          float swirlA = 0.5 + 0.5 * sin(theta * 5.0 + r * 8.0 - uTime * 15.0);
+          float swirlB = 0.5 + 0.5 * cos(theta * 7.0 - r * 9.0 + uTime * 19.0);
+          float wisps = mix(idleHarmonic, pow(mix(swirlA, swirlB, 0.45), 1.35), abVis);
+          // Smooth volumetric turbine glow (idle) & center-filled cobalt-lavender ion core (AB) — ZERO bright flat washer ring!
+          float chamberGlow = exp(-r * r * mix(3.4, 2.2, abVis)) * mix(0.32, 0.72, abVis) * wisps;
+          float rimFade = smoothstep(0.95, 0.48, r);
+          float flicker = 0.92 + 0.08 * sin(uTime * 28.0 + theta * 2.0);
+          float mask = chamberGlow * rimFade * flicker;
+          if (mask < 0.012) discard;
+          vec3 azureRim = vec3(0.16, 0.42, 1.0);
+          vec3 violetCore = vec3(0.62, 0.48, 1.0);
+          vec3 col = mix(azureRim, violetCore, clamp((1.0 - r) * 0.65 + uBoost * 0.35, 0.0, 1.0));
+          float pwr = (0.34 + uBoost * 0.62) * mask;
+          gl_FragColor = vec4(col * pwr, clamp(mask, 0.0, 1.0));
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.disposables.push(ringOuterGeo, ringInnerGeo, spokeGeo, igniterGeo, igniterMat);
     const fhGroup = new THREE.Group();
     fhGroup.position.z = innerR * 0.34;
     fhGroup.add(new THREE.Mesh(ringOuterGeo, flameMat), new THREE.Mesh(ringInnerGeo, flameMat));
@@ -3273,7 +4034,18 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       sp.rotation.z = (s / 8) * Math.PI;
       fhGroup.add(sp);
     }
+    const isMyth = this.skinId === 'myth_sovereign';
+    fhGroup.visible = !isMyth;
     host.add(fhGroup);
+    rig.flameholderGroups.push(fhGroup);
+
+    const igniterMesh = new THREE.Mesh(igniterGeo, igniterMat);
+    igniterMesh.position.z = innerR * 0.35;
+    igniterMesh.visible = isMyth;
+    igniterMesh.userData.noAO = true;
+    host.add(igniterMesh);
+    rig.mythIgniterMats.push(igniterMat);
+    rig.mythIgniterMeshes.push(igniterMesh);
   }
 
   /** Build 20 overlapping forged-titanium iris petals (convergent-divergent AB nozzle). */
@@ -3405,7 +4177,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     const hubMat = new THREE.MeshStandardMaterial({ color: 0xd0d4da, roughness: 0.42, metalness: 0.65 });
     const bayMat = new THREE.MeshStandardMaterial({ color: 0x12151a, roughness: 0.85, metalness: 0.25 });
     const doorMat = new THREE.MeshStandardMaterial({ color: 0x626b75, roughness: 0.6, metalness: 0.35 });
-    this.disposables.push(legMat, chromeMat, tireMat, hubMat, bayMat, doorMat);
+    const noseDoorMat = new THREE.MeshStandardMaterial({ color: 0x5c1116, roughness: 0.44, metalness: 0.25 });
+    this.disposables.push(legMat, chromeMat, tireMat, hubMat, bayMat, doorMat, noseDoorMat);
 
     const legs = [
       { pos: cfg.nose, isNose: true, retractAxis: new THREE.Vector3(1, 0, 0), retractRad: 1.52 },
@@ -3413,6 +4186,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       { pos: cfg.mainR, isNose: false, retractAxis: new THREE.Vector3(0, 0, 1), retractRad: -1.48 },
     ];
 
+    const isSu30 = this.airframeId !== 'gripen';
     for (const lg of legs) {
       const lengthM = Math.max(0.55, cfg.bayY - lg.pos.y);
       const wheelR = lg.isNose ? 0.22 : 0.34;
@@ -3427,15 +4201,16 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       bay.position.y = 0.01;
       mount.add(bay);
 
-      const doorGeo = new THREE.BoxGeometry(lg.isNose ? 0.21 : 0.27, 0.025, lg.isNose ? 0.92 : 1.02);
+      const doorGeo = new THREE.BoxGeometry(lg.isNose ? 0.19 : 0.27, 0.016, lg.isNose ? 0.92 : 1.02);
       this.disposables.push(doorGeo);
       const doors: THREE.Group[] = [];
       const doorSigns = [-1, 1];
       for (const s of doorSigns) {
         const dp = new THREE.Group();
-        dp.position.set(s * (lg.isNose ? 0.21 : 0.27), -0.01, 0);
-        const dm = new THREE.Mesh(doorGeo, doorMat);
-        dm.position.x = -s * (lg.isNose ? 0.105 : 0.135);
+        dp.position.set(s * (lg.isNose ? 0.21 : 0.27), -0.01, lg.isNose && isSu30 ? 0.10 : 0);
+        const useCrimsonNose = lg.isNose && isSu30 && s < 0;
+        const dm = new THREE.Mesh(doorGeo, useCrimsonNose ? noseDoorMat : doorMat);
+        dm.position.x = -s * (lg.isNose ? 0.095 : 0.135);
         dp.add(dm);
         mount.add(dp);
         doors.push(dp);
@@ -4560,7 +5335,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     // Expose smoothed control deflections for telemetry/verification
     Object.assign(this.surfaceState, sm);
 
-    // Over-wing/LERX condensation sheet driven by |AoA|, dynamic pressure qPa, density and Mach
+    // Over-wing/LERX condensation sheet driven by AoA/q/Mach in flight or interactive SHOCKWAVE / 9G peak pulse
     if (rig.vaporMat) {
       const absAoa = Math.abs(visual?.aoaDeg ?? 0);
       const rho = visual?.airDensity ?? 1;
@@ -4569,7 +5344,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const aoaK = THREE.MathUtils.smoothstep(absAoa, 7.5, 21.0);
       const qK = THREE.MathUtils.clamp((qPa - 3200) / 14000, 0, 1);
       const transonic = 1 + 0.55 * Math.exp(-Math.pow((mach - 0.96) / 0.12, 2));
-      rig.vaporMat.uniforms.uIntensity.value = THREE.MathUtils.clamp(aoaK * qK * rho * transonic, 0, 1);
+      const pulseVapor = Math.max(0, 1 - this.skinU.uSkinPulseAge.value / 1.45) * 0.68;
+      rig.vaporMat.uniforms.uIntensity.value = THREE.MathUtils.clamp(Math.max(aoaK * qK * rho * transonic, pulseVapor), 0, 1);
       rig.vaporMat.uniforms.uTime.value = timeSec;
     }
   }
@@ -4631,7 +5407,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       else part.computeVertexNormals();
       if (outU.length) part.setAttribute('uv', new THREE.Float32BufferAttribute(outU, 2));
       const pm = new THREE.Mesh(part, mesh.material);
-      pm.castShadow = pm.receiveShadow = true;
+      pm.castShadow = mesh.castShadow;
+      pm.receiveShadow = mesh.receiveShadow;
+      if (mesh.userData.noAO) pm.userData.noAO = true;
       pm.frustumCulled = false;
       group.add(pm);
       this.disposables.push(part);
@@ -4781,19 +5559,13 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     const group = new THREE.Group();
     group.name = 'jet_holo_aura';
     group.userData.noAO = true;
-    for (let i = 0; i < 3; i++) {
-      const m = new THREE.Mesh(quadGeo, this.holoAuraMat);
-      m.renderOrder = 6;
-      m.frustumCulled = false;
-      m.userData.noAO = true;
-      group.add(m);
-      this.holoAuraQuads.push(m);
-    }
+    // Intentionally leave floating reticle discs unattached so the sleek painted silhouette stays museum-pure;
+    // delicate molten trailing embers (below) serve as the refined kinetic particle accent.
     this.holoAuraGroup = group;
     this.root.add(group);
 
-    // 160 GPU 4-Point HDR Diamond Starburst & Flowing Ember Particle System (active in Hangar + Flight!)
-    const SPARK_COUNT = 160;
+    // 48 Whisper-Fine Pinpoint HDR Trailing Embers from the Aft Flame Cores & Nozzles
+    const SPARK_COUNT = 48;
     const pos = new Float32Array(SPARK_COUNT * 3);
     const vel = new Float32Array(SPARK_COUNT * 3);
     const age = new Float32Array(SPARK_COUNT);
@@ -4826,7 +5598,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         float dist = max(0.35, -mv.z);
         float swell = 1.0 + uAB * 0.45 + clamp((uGLoad - 1.0) / 8.0, 0.0, 1.0) * 0.35;
         float lifeCurve = sin(clamp(aAgeNorm, 0.0, 1.0) * 3.14159265);
-        gl_PointSize = clamp((aSize * swell * lifeCurve * 155.0 * uPixelRatio) / dist, 1.0, 16.0);
+        gl_PointSize = clamp((aSize * swell * lifeCurve * 82.0 * uPixelRatio) / dist, 1.2, 4.4);
       }
     `;
     const EMBER_FRAG = /* glsl */ `
@@ -4844,15 +5616,15 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         // Ultra-crisp pinpoint HDR micro-spark + hairline 4-point glint
         float ax = abs(p.x);
         float ay = abs(p.y);
-        float starCross = exp(-ax * 14.0) * exp(-ay * 2.0) + exp(-ay * 14.0) * exp(-ax * 2.0);
-        float coreBokeh = exp(-r * r * 14.0);
+        float starCross = exp(-ax * 22.0) * exp(-ay * 4.5) + exp(-ay * 22.0) * exp(-ax * 4.5);
+        float coreBokeh = exp(-r * r * 42.0);
         float twinkle = 0.55 + 0.45 * sin(uTime * (5.0 + vSeed * 8.0) + vSeed * 43.0);
 
-        float mask = (coreBokeh * 0.85 + starCross * 0.52) * twinkle * sin(clamp(vAge, 0.0, 1.0) * 3.14159265);
+        float mask = (coreBokeh * 0.85 + starCross * 0.42) * twinkle * sin(clamp(vAge, 0.0, 1.0) * 3.14159265);
         if (mask < 0.015) discard;
 
         vec3 tint = mix(uAccent, uCore, clamp(coreBokeh * 0.85 + uAB * 0.25, 0.0, 1.0));
-        float hdr = 1.85 + uAB * 2.0;
+        float hdr = 1.65 + uAB * 1.15;
         gl_FragColor = vec4(tint * hdr * mask, clamp(mask, 0.0, 1.0));
       }
     `;
@@ -4885,7 +5657,234 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     for (let i = 0; i < SPARK_COUNT; i++) {
       this.respawnEmber(i, true);
     }
+    this.setupMythArcMesh();
     this.syncSkinFXPalette();
+  }
+
+  private setupMythArcMesh(): void {
+    const MAX_SEGS = 512;
+    const g = new THREE.BufferGeometry();
+    const pos = new Float32Array(MAX_SEGS * 4 * 3);
+    const tan = new Float32Array(MAX_SEGS * 4 * 3);
+    const side = new Float32Array(MAX_SEGS * 4);
+    const uv = new Float32Array(MAX_SEGS * 4 * 2);
+    const alpha = new Float32Array(MAX_SEGS * 4);
+    const seed = new Float32Array(MAX_SEGS * 4);
+    const indices: number[] = [];
+    for (let i = 0; i < MAX_SEGS; i++) {
+      const b = i * 4;
+      side[b] = -1;
+      side[b + 1] = 1;
+      side[b + 2] = -1;
+      side[b + 3] = 1;
+      uv[b * 2 + 1] = -1;
+      uv[(b + 1) * 2 + 1] = 1;
+      uv[(b + 2) * 2 + 1] = -1;
+      uv[(b + 3) * 2 + 1] = 1;
+      indices.push(b, b + 1, b + 2, b + 2, b + 1, b + 3);
+    }
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aTangent', new THREE.BufferAttribute(tan, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSide', new THREE.BufferAttribute(side, 1));
+    g.setAttribute('aUv', new THREE.BufferAttribute(uv, 2).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aAlpha', new THREE.BufferAttribute(alpha, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setIndex(indices);
+    g.setDrawRange(0, 0);
+    this.disposables.push(g);
+
+    const ARC_VERT = /* glsl */ `
+      attribute vec3 aTangent;
+      attribute float aSide;
+      attribute vec2 aUv;
+      attribute float aAlpha;
+      attribute float aSeed;
+      uniform float uHalfWidth;
+      varying vec2 vUv;
+      varying float vAlpha;
+      varying float vSeed;
+      void main() {
+        vUv = aUv;
+        vAlpha = aAlpha;
+        vSeed = aSeed;
+        vec4 wp0 = modelMatrix * vec4(position, 1.0);
+        vec3 wTan = normalize((modelMatrix * vec4(aTangent, 0.0)).xyz + vec3(1e-5, 0.0, 0.0));
+        vec3 vDir = normalize(cameraPosition - wp0.xyz);
+        vec3 perp = normalize(cross(wTan, vDir) + vec3(0.0, 1e-5, 0.0));
+        float taper = sin(clamp(aUv.x, 0.0, 1.0) * 3.14159265);
+        float w = uHalfWidth * (0.28 + 0.72 * taper) * clamp(aAlpha, 0.35, 1.0);
+        gl_Position = projectionMatrix * viewMatrix * (wp0 + vec4(perp * aSide * w, 0.0));
+      }
+    `;
+    const ARC_FRAG = /* glsl */ `
+      uniform float uTime;
+      uniform float uBoostGlow;
+      varying vec2 vUv;
+      varying float vAlpha;
+      varying float vSeed;
+      void main() {
+        float taper = mix(0.55, 1.15, sin(vUv.x * 3.14159));
+        float d = abs(vUv.y) / max(taper, 0.3);
+        float halo = exp(-d * 3.2);
+        float core = exp(-d * d * 55.0);
+        float tip = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x));
+        float flicker = 0.80 + 0.20 * sin(uTime * 42.0 + vSeed * 53.0);
+        float lum = (halo * 0.44 + core * 2.25) * tip * flicker * vAlpha * uBoostGlow;
+        if (lum < 0.01) discard;
+        vec3 col = mix(vec3(0.44, 0.14, 1.0), vec3(1.0, 0.99, 1.0), clamp(core * 1.4, 0.0, 1.0));
+        gl_FragColor = vec4(col * lum, clamp((halo * 0.62 + core) * tip * vAlpha, 0.0, 1.0));
+      }
+    `;
+    this.mythArcsMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uHalfWidth: { value: 0.125 },
+        uBoostGlow: { value: 1.0 },
+      },
+      vertexShader: ARC_VERT,
+      fragmentShader: ARC_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.disposables.push(this.mythArcsMat);
+    const mesh = new THREE.Mesh(g, this.mythArcsMat);
+    mesh.name = 'jet_myth_lightning';
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 8;
+    mesh.userData.noAO = true;
+    mesh.visible = false;
+    this.mythArcsMesh = mesh;
+    this.root.add(mesh);
+    this.mythArcState = {
+      timer: 0,
+      rng: 91837,
+      pts: new Float32Array(512 * 3),
+      segSeeds: new Float32Array(MAX_SEGS),
+      segTs: new Float32Array(MAX_SEGS * 2),
+    };
+    this.rebuildMythArcs();
+  }
+
+  private nextMythRand(): number {
+    if (!this.mythArcState) return 0.5;
+    this.mythArcState.rng = (this.mythArcState.rng * 48271) % 2147483647;
+    return this.mythArcState.rng / 2147483647;
+  }
+
+  private rebuildMythArcs(): void {
+    const mesh = this.mythArcsMesh;
+    const st = this.mythArcState;
+    if (!mesh || !st) return;
+    const g = mesh.geometry;
+    const posAttr = g.attributes.position as THREE.BufferAttribute;
+    const tanAttr = g.attributes.aTangent as THREE.BufferAttribute;
+    const uvAttr = g.attributes.aUv as THREE.BufferAttribute;
+    const aAttr = g.attributes.aAlpha as THREE.BufferAttribute;
+    const sAttr = g.attributes.aSeed as THREE.BufferAttribute;
+    const pos = posAttr.array as Float32Array;
+    const tan = tanAttr.array as Float32Array;
+    const uv = uvAttr.array as Float32Array;
+    const alp = aAttr.array as Float32Array;
+    const sed = sAttr.array as Float32Array;
+    const MAX_SEGS = 512;
+    let segIdx = 0;
+
+    const pushChain = (
+      x0: number, y0: number, z0: number,
+      x1: number, y1: number, z1: number,
+      steps: number, jitter: number, arcAlpha: number, forkDepth: number,
+    ): void => {
+      const seedVal = this.nextMythRand();
+      const tmpX = new Float32Array(steps + 1);
+      const tmpY = new Float32Array(steps + 1);
+      const tmpZ = new Float32Array(steps + 1);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const env = Math.sin(t * Math.PI);
+        // Multi-octave angular zig-zag displacement for realistic jagged plasma discharge (never straight wire segments!)
+        const k1 = (this.nextMythRand() - 0.5) * jitter * env;
+        const k2 = Math.sin(t * 17.0 + seedVal * 29.0) * jitter * 0.28 * env;
+        tmpX[i] = x0 + (x1 - x0) * t + (i > 0 && i < steps ? k1 + k2 : 0);
+        tmpY[i] = y0 + (y1 - y0) * t + (i > 0 && i < steps ? (this.nextMythRand() - 0.5) * jitter * 0.78 * env + 0.04 * env : 0);
+        tmpZ[i] = z0 + (z1 - z0) * t + (i > 0 && i < steps ? (this.nextMythRand() - 0.5) * jitter * env : 0);
+      }
+      for (let i = 0; i < steps && segIdx < MAX_SEGS; i++) {
+        const ax = tmpX[i], ay = tmpY[i], az = tmpZ[i];
+        const bx = tmpX[i + 1], by = tmpY[i + 1], bz = tmpZ[i + 1];
+        const dx = bx - ax, dy = by - ay, dz = bz - az;
+        const inv = 1 / Math.max(1e-4, Math.hypot(dx, dy, dz));
+        const tx = dx * inv, ty = dy * inv, tz = dz * inv;
+        const u0 = i / steps;
+        const u1 = (i + 1) / steps;
+        const b = segIdx * 4;
+        for (let k = 0; k < 2; k++) {
+          const v = b + k;
+          pos[v * 3] = ax; pos[v * 3 + 1] = ay; pos[v * 3 + 2] = az;
+          uv[v * 2] = u0;
+        }
+        for (let k = 2; k < 4; k++) {
+          const v = b + k;
+          pos[v * 3] = bx; pos[v * 3 + 1] = by; pos[v * 3 + 2] = bz;
+          uv[v * 2] = u1;
+        }
+        for (let k = 0; k < 4; k++) {
+          const v = b + k;
+          tan[v * 3] = tx; tan[v * 3 + 1] = ty; tan[v * 3 + 2] = tz;
+          alp[v] = arcAlpha;
+          sed[v] = seedVal;
+        }
+        segIdx++;
+      }
+      if (forkDepth > 0 && segIdx + 8 < MAX_SEGS && steps >= 6) {
+        const branches = forkDepth > 1 ? 2 : 1;
+        for (let br = 0; br < branches; br++) {
+          const fi = Math.max(1, Math.floor(steps * (0.28 + this.nextMythRand() * 0.45)));
+          const fx = tmpX[fi], fy = tmpY[fi], fz = tmpZ[fi];
+          pushChain(
+            fx, fy, fz,
+            fx + (this.nextMythRand() - 0.5) * 0.12,
+            fy + (this.nextMythRand() - 0.45) * 0.10,
+            fz + 0.05 + this.nextMythRand() * 0.10,
+            6, jitter * 0.42, arcAlpha * 0.58, forkDepth - 1,
+          );
+        }
+      }
+    };
+
+    const isGripen = this.airframeId === 'gripen';
+    const isKestrel = this.airframeId === 'kestrel';
+    if (isGripen) {
+      for (const s of [-1, 1]) {
+        pushChain(s * 0.46, -0.26, -4.65, s * 0.82, -0.22, -2.05, 16, 0.10, 1.0, 1);
+        pushChain(s * 1.12, 0.14, -1.85, s * 3.45, 0.04, 1.85, 18, 0.10, 0.96, 1);
+      }
+      pushChain(0.0, 0.86, 2.25, (this.nextMythRand() - 0.5) * 0.05, 2.20, 4.10, 16, 0.09, 0.96, 1);
+    } else if (isKestrel) {
+      for (const s of [-1, 1]) {
+        pushChain(s * 1.35, 0.30, -2.1, s * 5.25, 0.14, 4.1, 18, 0.30, 0.96, 2);
+      }
+      pushChain(-1.8, 2.4, 6.8, 1.8, 2.4, 6.8, 14, 0.28, 0.88, 1);
+    } else {
+      // Su-30MKI tightly surface-hugging arcs along true measured mesh contours (chin, LERX shoulder, wing chord & vertical fin hinge)
+      for (const s of [-1, 1]) {
+        pushChain(s * 0.52, -0.32, -10.10, s * 1.28, -0.36, -5.50, 18, 0.09, 0.96, 1);
+        pushChain(s * 0.88, 0.48, -4.65, s * 1.78, 0.28, -1.35, 18, 0.09, 0.96, 1);
+        pushChain(s * 1.92, 0.22, 1.75, s * 5.90, 0.04, 2.52, 18, 0.09, 0.94, 1);
+        // Hug true vertical-fin rudder hinge chord at x = ±2.13 (z: 3.92..5.02, y: 1.05..2.88 — ZERO air-gap overhang!)
+        pushChain(s * 2.12, 1.05, 3.92, s * 2.13, 2.88, 5.02, 16, 0.06, 0.92, 0);
+      }
+      // Single razor-tight dorsal stinger tailcone plasma filament inside tailboom envelope
+      pushChain(0.0, 0.06, 6.05, (this.nextMythRand() - 0.5) * 0.06, 0.14, 7.65, 14, 0.07, 0.88, 1);
+    }
+
+    g.setDrawRange(0, segIdx * 6);
+    posAttr.needsUpdate = true;
+    tanAttr.needsUpdate = true;
+    uvAttr.needsUpdate = true;
+    aAttr.needsUpdate = true;
+    sAttr.needsUpdate = true;
   }
 
   private nextEmberRand(): number {
@@ -4924,22 +5923,20 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       y = 0.1 + r3 * 1.1;
       z = -0.6 + r4 * 5.2;
     } else {
-      // Su-30MKI: wing flame contours + LERX shoulder flames + twin tails + engine nozzles
-      if (r1 < 0.55) {
+      // Su-30MKI: trace subtly ONLY off the aft tailpipe cowls & rear dorsal/fin flame trailing edges (zero nose clutter)
+      if (r1 < 0.45) {
         const t = r2;
-        x = side * (1.9 + t * 5.2);
-        y = 0.14 + (r3 - 0.5) * 0.35;
-        z = -0.3 + t * 2.5 + (r4 - 0.5) * 1.1;
-      } else if (r1 < 0.82) {
-        // Twin canted tails & dorsal spine
-        x = side * (1.95 + (r2 - 0.5) * 0.35);
-        y = 0.95 + r3 * 2.55;
-        z = 2.4 + r3 * 2.9 + (r4 - 0.5) * 0.5;
+        x = side * (2.6 + t * 4.4);
+        y = 0.08 + (r3 - 0.5) * 0.22;
+        z = 1.6 + t * 2.2 + (r4 - 0.5) * 0.5;
+      } else if (r1 < 0.78) {
+        x = side * (1.95 + (r2 - 0.5) * 0.24);
+        y = 1.15 + r3 * 2.15;
+        z = 3.2 + r3 * 2.4 + (r4 - 0.5) * 0.4;
       } else {
-        // Side LERX & aft engine nacelle cowls
-        x = side * (0.65 + r2 * 1.15);
-        y = 0.35 + (r3 - 0.5) * 0.55;
-        z = -1.8 + r4 * 5.2;
+        x = side * (0.95 + (r2 - 0.5) * 0.45);
+        y = -0.35 + (r3 - 0.5) * 0.42;
+        z = 5.4 + r4 * 1.8;
       }
     }
 
@@ -4947,13 +5944,13 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     es.pos[o] = x;
     es.pos[o + 1] = y;
     es.pos[o + 2] = z;
-    es.vel[o] = side * (0.15 + r2 * 0.45);
-    es.vel[o + 1] = 0.32 + r3 * 0.72;
-    es.vel[o + 2] = 0.65 + r4 * 1.65;
-    es.life[idx] = 0.85 + r4 * 1.35;
+    es.vel[o] = side * (0.08 + r2 * 0.22);
+    es.vel[o + 1] = 0.16 + r3 * 0.38;
+    es.vel[o + 2] = 0.42 + r4 * 1.15;
+    es.life[idx] = 0.95 + r4 * 1.45;
     es.age[idx] = staggerAge ? this.nextEmberRand() : 0;
     es.seed[idx] = r2;
-    es.size[idx] = 0.22 + r3 * 0.32;
+    es.size[idx] = 0.09 + r3 * 0.11;
   }
 
   private repositionSkinFX(): void {
@@ -4994,11 +5991,13 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         this.respawnEmber(i, true);
       }
     }
+    this.rebuildMythArcs();
   }
 
   private syncSkinFXPalette(): void {
     const spec = JET_SKIN_BY_ID[this.skinId] ?? JET_SKIN_BY_ID.flame_phantom;
     const isCustom = this.skinId !== 'stock' && !this.insideOn;
+    const isMyth = this.skinId === 'myth_sovereign';
     if (this.holoAuraMat) {
       this.holoAuraMat.uniforms.uAccent.value.setHex(spec.accentHex);
       this.holoAuraMat.uniforms.uCore.value.setHex(spec.coreHex);
@@ -5011,19 +6010,48 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       this.holoAuraGroup.visible = isCustom && this.holoAuraEnabled;
     }
     if (this.emberPoints) {
-      this.emberPoints.visible = isCustom;
+      this.emberPoints.visible = isCustom && this.holoAuraEnabled && !isMyth;
+    }
+    if (this.mythArcsMesh) {
+      this.mythArcsMesh.visible = isMyth && this.holoAuraEnabled && !this.insideOn;
+    }
+    if (this.rig) {
+      for (const rt of this.rig.turbineRotors) rt.visible = !isMyth;
+      for (const vm of this.rig.mythVoidMeshes) vm.visible = isMyth;
+      for (const lm of this.rig.linerMats) lm.color.setHex(isMyth ? 0x4b3326 : 0x171a20);
+      for (const fg of this.rig.flameholderGroups) fg.visible = !isMyth;
+      for (const im of this.rig.mythIgniterMeshes) im.visible = isMyth;
     }
   }
 
   private updateSkinFX(dt: number, timeSec: number, abBoost: number, gLoad: number, speedNorm: number): void {
     const isCustom = this.skinId !== 'stock' && !this.insideOn;
+    const mythActive = this.skinId === 'myth_sovereign' && this.holoAuraEnabled && !this.insideOn;
     if (this.holoAuraGroup) {
-      this.holoAuraGroup.visible = isCustom && this.holoAuraEnabled;
+      this.holoAuraGroup.visible = false;
     }
     if (this.emberPoints) {
-      this.emberPoints.visible = isCustom;
+      this.emberPoints.visible = isCustom && this.holoAuraEnabled && (this.skinId !== 'myth_sovereign' || abBoost > 0.15);
     }
-    if (!isCustom) return;
+    if (this.mythArcsMesh) {
+      this.mythArcsMesh.visible = mythActive;
+    }
+    if (!isCustom || !this.holoAuraEnabled) return;
+
+    if (mythActive && this.mythArcState && this.mythArcsMat) {
+      const gNormArc = Math.max(0, (gLoad - 1) / 8);
+      const pulseAge = this.skinU.uSkinPulseAge.value;
+      const pulseBoost = pulseAge < 2.2 ? Math.exp(-pulseAge * 1.6) * 1.4 : 0;
+      const stepPeriod = Math.max(0.032, 0.072 - abBoost * 0.030 - gNormArc * 0.022);
+      this.mythArcState.timer += dt;
+      if (this.mythArcState.timer >= stepPeriod) {
+        this.mythArcState.timer = 0;
+        this.rebuildMythArcs();
+      }
+      this.mythArcsMat.uniforms.uTime.value = timeSec;
+      this.mythArcsMat.uniforms.uHalfWidth.value = 0.095 + abBoost * 0.048 + pulseBoost * 0.036;
+      this.mythArcsMat.uniforms.uBoostGlow.value = 0.88 + abBoost * 0.75 + gNormArc * 0.55 + pulseBoost * 0.85;
+    }
 
     if (this.holoAuraMat) {
       const hu = this.holoAuraMat.uniforms;
@@ -5058,7 +6086,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
           continue;
         }
         const o = i * 3;
-        const swirl = Math.sin(timeSec * 4.2 + es.seed[i] * 25.0) * (0.45 + abBoost * 0.85);
+        const swirl = Math.sin(timeSec * 3.1 + es.seed[i] * 25.0) * (0.20 + abBoost * 0.65);
         es.pos[o] += (es.vel[o] + swirl) * dt;
         es.pos[o + 1] += es.vel[o + 1] * riseDamp * dt;
         es.pos[o + 2] += es.vel[o + 2] * speedMul * dt;
@@ -5130,16 +6158,21 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     u.uTime.value = timeSec;
     // Subtle translucent blue heat shimmer in dry cruise expanding into a vivid 7-10 m Mach-diamond
     // flame jet under Afterburner Zones 1..3
+    const isMyth = this.skinId === 'myth_sovereign';
     const dryVis = THREE.MathUtils.smoothstep(throttle, 0.08, 1.0);
-    const len = 0.85 + dryVis * 1.75 + abBoost * 6.8 + vacuum * 2.5;
+    const len = (0.85 + dryVis * 1.75 + abBoost * 6.8 + vacuum * 2.5) * (isMyth ? 0.45 : 1.0);
     // Under-expanded in vacuum: a little wider, never a balloon
     const widen = 1 + vacuum * 0.45 * (0.3 + throttle);
     const r = widen * (0.82 + 0.16 * dryVis + abBoost * 0.34) * this.plumeScale;
     for (const p of this.plumes) p.scale.set(r, r, (len / 9) * Math.sqrt(this.plumeScale));
     // Natural recessed turbine glow deep behind spinning LP blades: dark metallic contrast at dry cruise
     // (18 spinning titanium blades read sharply!), exploding into incandescent gold-amber under AB1..3!
-    this.nozzleGlowMat.opacity = 0.015 + 0.045 * dryVis + 0.76 * abBoost;
-    this.nozzleGlowMat.color.setRGB(1.0, 0.44 + 0.42 * abBoost, 0.12 + 0.40 * abBoost);
+    this.nozzleGlowMat.opacity = (isMyth ? 0.022 : 0.015) + 0.045 * dryVis + (isMyth ? 0.34 : 0.68) * abBoost;
+    if (isMyth) {
+      this.nozzleGlowMat.color.setRGB(0.56 - 0.14 * abBoost, 0.42 + 0.42 * abBoost, 1.0);
+    } else {
+      this.nozzleGlowMat.color.setRGB(1.0, 0.44 + 0.42 * abBoost, 0.12 + 0.40 * abBoost);
+    }
 
     // Spin LP turbine rotors & illuminate radial afterburner flameholder rings proportional to power
     const omegaRadS = 9.0 + throttle * 34.0 + abBoost * 26.0;
@@ -5149,7 +6182,16 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const dir = i % 2 === 0 ? 1 : -1;
       this.rig.turbineRotors[i].rotation.z = this.rig.turbineAngleRad * dir;
     }
-    const fhEmissive = 0.02 + 0.08 * dryVis + 3.0 * abBoost;
+    for (const rt of this.rig.turbineRotors) rt.visible = !isMyth;
+    for (const vm of this.rig.mythVoidMeshes) vm.visible = isMyth;
+    for (const lm of this.rig.linerMats) lm.color.setHex(isMyth ? 0x4b3326 : 0x171a20);
+    for (const fg of this.rig.flameholderGroups) fg.visible = !isMyth;
+    for (const im of this.rig.mythIgniterMeshes) im.visible = isMyth;
+    for (const imMat of this.rig.mythIgniterMats) {
+      imMat.uniforms.uTime.value = timeSec;
+      imMat.uniforms.uBoost.value = abBoost;
+    }
+    const fhEmissive = 0.02 + 0.12 * dryVis + 2.8 * abBoost;
     for (const fm of this.rig.flameholderMats) {
       fm.emissiveIntensity = fhEmissive;
       fm.emissive.setRGB(1.0, 0.32 + 0.50 * abBoost, 0.05 + 0.42 * abBoost);
@@ -5157,18 +6199,19 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
 
     this.applyRigAnimation(dt, timeSec, visual);
 
-    // Anti-collision strobes: a double flash every 1.4 s
+    // Anti-collision strobes active in flight (suppressed cleanly in parked Hangar bay; compact nav pinpoints stay refined)
     const ph = timeSec % 1.4;
-    const on = ph < 0.05 || (ph > 0.16 && ph < 0.21);
+    const on = this.crew.visible && (ph < 0.05 || (ph > 0.16 && ph < 0.21));
     for (const s of this.strobes) s.visible = on;
-    for (const s of this.navLights) (s.material as THREE.SpriteMaterial).opacity = 0.9;
+    for (const s of this.navLights) (s.material as THREE.SpriteMaterial).opacity = this.crew.visible ? 0.9 : 0.48;
   }
 
-  public setPilotVisible(v: boolean): void {
+  public setPilotVisible(v: boolean, interiorWeight = v ? 0 : 1): void {
     this.pilot.visible = v;
-    // From inside, the canopy is all but invisible: just the glints
-    this.canopyGlass.opacity = v ? 0.2 : 0.06;
-    this.canopyGlass.envMapIntensity = v ? 0.8 : 0.35;
+    const w = THREE.MathUtils.clamp(interiorWeight, 0, 1);
+    // Smoothly transition exterior canopy glass opacity across chase -> cockpit transitions
+    this.canopyGlass.opacity = THREE.MathUtils.lerp(0.2, 0.06, w);
+    this.canopyGlass.envMapIntensity = THREE.MathUtils.lerp(0.8, 0.35, w);
     this.applyCanopyMaterialProps();
   }
 

@@ -28,6 +28,13 @@ import {
   type JetTelemetry,
   createDefaultJetTelemetry,
 } from './JetTelemetry';
+import {
+  FlightCameraController,
+  computeSphericalHorizonMetrics,
+  type EffectiveCameraState,
+  type GoProLensMode,
+  type GoProRollMode,
+} from './FlightCamera';
 import { JetAudio } from './JetAudio';
 import { AIR } from './worlds';
 import { Cockpit, NavPoint } from './Cockpit';
@@ -179,7 +186,20 @@ export class JetController {
   private lastAirshowWorld = new THREE.Vector3();
   private lastAirshowValid = false;
   public active = false;
-  public view: JetView = 'chase';
+  public readonly flightCamera = new FlightCameraController();
+  public get view(): JetView {
+    return this.flightCamera.view;
+  }
+  public set view(v: JetView) {
+    if (!this.active || this.hold) {
+      this.flightCamera.view = v;
+      const upNow = this.vVertical.lengthSq() > 0.25 ? this.vVertical : this.v1.set(0, 1, 0);
+      this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, upNow);
+      return;
+    }
+    const upm = 1 / (Math.max(1e-9, this.lastKmPerUnit) * 1000);
+    this.flightCamera.setView(v, this.flight.position, this.flight.quaternion, upm);
+  }
   public assist = true;
   public throttle = 0.68;
   /** The era of the sky you fly under (a deep-time scene id, src/explorer/DeepTime), or null: today. */
@@ -255,12 +275,11 @@ export class JetController {
   private destScroll = 0;
   private lastInput: FlightInput = { pitch: 0, roll: 0, yaw: 0, throttle: 0, boost: false, assist: true };
   private toSceneNdc: (x: number, y: number) => [number, number] = (x, y) => [x, y];
+  /** Optional same-frame callback invoked immediately once camera pose/FOV is computed, before HUD/target projection. */
+  public onCameraPlaced: ((eff: EffectiveCameraState, aspect: number) => void) | null = null;
   /** The full screen-space symbology (ladder, tapes) instead of the minimal overlay. */
   public fullHud = false;
-  /** The pilot's head: lags the airframe slightly and sinks under G (cockpit view). */
-  private headQuat = new THREE.Quaternion();
-  private headDrop = 0;
-  private headOffset = { x: 0, y: 0, z: 0 };
+  /** The pilot's head offset (computed authoritatively by FlightCameraController). */
   private smoke = new ExhaustSmoke();
   private wasBoosting = false;
   private prevAbStage = 0;
@@ -277,6 +296,7 @@ export class JetController {
   private vWheel = new THREE.Vector3();
   private lastNozzleWorld = [{ p: new THREE.Vector3(), valid: false }, { p: new THREE.Vector3(), valid: false }];
   private sun = new THREE.DirectionalLight(0xfff4e6, 3.2);
+  private orbitRim = new THREE.DirectionalLight(0xa8cbff, 1.45);
   private planetShine = new THREE.HemisphereLight(0x0b0d14, 0x000000, 0.0);
   private ambient = new THREE.AmbientLight(0x1a1f2b, 0.06);
   private cockpitLight = new THREE.PointLight(0xdfe8ff, 0.0, 4, 1.6);
@@ -367,24 +387,16 @@ export class JetController {
   private touchStartPos = { x: 0, y: 0, t: 0, moved: false };
   private lastTapTime = 0;
   private lastTapPos = { x: 0, y: 0 };
-  private eChase = new THREE.Euler(0, 0, 0, 'YXZ');
   private envViewport = new THREE.Vector4();
   private envScissor = new THREE.Vector4();
   private envOuterViewport = new THREE.Vector4();
   private envTargetChecked = false;
-  /**
-   * The head's actual angles (yaw, pitch), chasing `look` on a critically damped spring: eyes and
-   * neck move smoothly, ease in and out, never snap. And its velocity.
-   */
-  private head = new THREE.Vector2();
   /** Inside views with the pointer captured, the mouse is the head (Shift: the mouse is the stick). */
   private mouseHead = false;
   private lastHeadMove = 0;
   private pointerUnlockedAt = 0;
-  private headVel = new THREE.Vector2();
-  /** Field of view chosen inside (Shift + wheel), degrees, and its smoothed value. */
+  /** Field of view chosen inside (Shift + wheel), degrees. */
   private insideFov = 76;
-  private insideFovNow = 76;
   private lastMouse = new THREE.Vector2();
   private aligning = false;
   /** Latches Shift+Z FPV-hold presses so releasing Shift a frame before Z never triggers align. */
@@ -401,112 +413,8 @@ export class JetController {
   /** Height over the nearest surface last frame, render units (depth range, env capture). */
   private lastAltUnits = 1;
 
-  private chaseQuat = new THREE.Quaternion();
   private chaseDist = 17;
-  private chasePullSmooth = 1;
-  private chaseLeadX = 0;
-  private chaseLeadY = 0;
-  private chaseVelQ = new THREE.Quaternion();
-  private chaseTargetQ = new THREE.Quaternion();
-  private chaseVelDir = new THREE.Vector3();
-  private flybyPoint = new THREE.Vector3();
-  private flybyValid = false;
-  /** The fly-by director's current shot and how long it has run. */
-  private shot = { kind: 0, t: 0, len: 9, seed: 1 };
-  private shotUp = new THREE.Vector3();
-  private shotFwd = new THREE.Vector3();
-  private shotSide = new THREE.Vector3();
-
-  /**
-   * The fly-by view as a drone crew would film it: a sequence of shots, each 7-11 s, cut between.
-   *  0 orbit       circling the jet slowly, a little above it
-   *  1 tracking    off the wing with a long lens, keeping pace, a touch ahead
-   *  2 fly-past    from a point low on the path ahead: the jet roars over and away, tracked
-   *  3 overhead    straight down from above, the ground streaming under the jet
-   *  4 low chase   behind and below with a wide lens, the ground rushing up
-   *  5 reveal      starting close at the nose, pulling back and up to show where it is flying
-   * Every shot rides with the jet (no lag at any speed) with a drone's slight drift on top.
-   */
-  private flybyDirector(dt: number, timeSec: number, camera: THREE.PerspectiveCamera, f: FlightModel, upm: number, speedMps: number, fwd: THREE.Vector3, nearest: BodyInfo | null): void {
-    const sh = this.shot;
-    sh.t += dt;
-    if (sh.t > sh.len || !this.flybyValid) {
-      // Next shot: never the same twice in a row
-      const next = (sh.kind + 1 + Math.floor(Math.random() * 5)) % 6;
-      sh.kind = this.flybyValid ? next : 0;
-      sh.t = 0;
-      sh.len = 7 + Math.random() * 4;
-      sh.seed = Math.random();
-      this.flybyValid = true;
-      this.flybyPoint.set(0, 0, 0);
-    }
-    // A level frame at the jet: up from the world, forward along the flight path, the side
-    const up = nearest ? this.shotUp.subVectors(f.position, nearest.center).normalize() : this.shotUp.set(0, 1, 0).applyQuaternion(f.quaternion);
-    const dir = f.velocity.lengthSq() > 0 ? this.shotFwd.copy(f.velocity).normalize() : this.shotFwd.copy(fwd);
-    const fwdH = this.v2.copy(dir).addScaledVector(up, -dir.dot(up));
-    if (fwdH.lengthSq() < 1e-10) fwdH.copy(fwd);
-    fwdH.normalize();
-    const side = this.shotSide.crossVectors(fwdH, up).normalize();
-    const m = upm; // render units per metre
-    const k = sh.t / sh.len;
-    const L = (this.model?.length ?? 14) * (1 + 0.4 * sh.seed);
-    const pos = camera.position;
-    let look = f.position;
-    let fov = 45;
-    switch (sh.kind) {
-      case 0: {
-        const a = sh.seed * 6.28 + sh.t * 0.22;
-        const r = L * 3.2;
-        pos.copy(f.position).addScaledVector(fwdH, Math.cos(a) * r * m).addScaledVector(side, Math.sin(a) * r * m).addScaledVector(up, L * 0.55 * m);
-        fov = 42;
-        break;
-      }
-      case 1: {
-        const s2 = sh.seed > 0.5 ? 1 : -1;
-        pos.copy(f.position).addScaledVector(side, s2 * L * 9 * m).addScaledVector(fwdH, L * (1.5 - 2 * k) * m).addScaledVector(up, L * 0.4 * m);
-        fov = 14;
-        break;
-      }
-      case 2: {
-        const span = Math.max(80, Math.min(3000, speedMps * 2.6));
-        if (this.flybyPoint.lengthSq() === 0) {
-          this.flybyPoint.copy(f.position).addScaledVector(dir, span * m).addScaledVector(side, (sh.seed - 0.5) * span * 0.18 * m).addScaledVector(up, -Math.min(span * 0.06, 60) * m);
-        }
-        pos.copy(this.flybyPoint);
-        const d = pos.distanceTo(f.position) / m;
-        fov = THREE.MathUtils.clamp(2 * THREE.MathUtils.radToDeg(Math.atan(26 / Math.max(d, 1))), 7, 60);
-        break;
-      }
-      case 3: {
-        // Straight down from a drone's height: the jet a fifth of the frame over the ground
-        const h = L * (4.5 + 3 * k);
-        pos.copy(f.position).addScaledVector(up, h * m).addScaledVector(fwdH, -L * 0.3 * m);
-        fov = 36;
-        break;
-      }
-      case 4: {
-        pos.copy(f.position).addScaledVector(fwdH, -L * 1.8 * m).addScaledVector(up, -L * 0.35 * m).addScaledVector(side, (sh.seed - 0.5) * L * 0.8 * m);
-        fov = 78;
-        break;
-      }
-      default: {
-        const e = k * k * (3 - 2 * k);
-        pos.copy(f.position).addScaledVector(fwdH, L * (1.6 - 7 * e) * m).addScaledVector(side, L * (0.9 + 2.5 * e) * m).addScaledVector(up, L * (0.2 + 5 * e) * m);
-        look = this.v3.copy(f.position).addScaledVector(fwdH, L * 40 * e * m);
-        fov = 50 + 14 * e;
-        break;
-      }
-    }
-    // A drone's drift: slow, a metre or so
-    const w = timeSec + sh.seed * 100;
-    pos.addScaledVector(side, Math.sin(w * 0.7) * 0.6 * m).addScaledVector(up, Math.sin(w * 0.53 + 1) * 0.45 * m);
-    const lookUp = sh.kind === 3 ? fwdH : up;
-    this.m1.lookAt(pos, look, lookUp);
-    camera.quaternion.setFromRotationMatrix(this.m1);
-    camera.fov = fov;
-  }
   private shake = 0;
-  private fovKick = 0;
   private wasSupersonic = false;
   private heat = 0;
   private warning = 0;
@@ -536,7 +444,7 @@ export class JetController {
   constructor() {
     this.overlayScene.add(this.jetGroup, this.field.mesh);
     this.jetGroup.add(this.shock.group);
-    this.overlayScene.add(this.sun, this.sun.target, this.planetShine, this.ambient);
+    this.overlayScene.add(this.sun, this.sun.target, this.orbitRim, this.orbitRim.target, this.planetShine, this.ambient);
     // The jet's own shadows (on itself): tight frustum around the 40 m light distance to avoid wing shadow acne
     this.sun.castShadow = perf.settings.shadowMap > 0;
     this.sun.shadow.mapSize.set(Math.max(256, perf.settings.shadowMap), Math.max(256, perf.settings.shadowMap));
@@ -850,15 +758,12 @@ export class JetController {
     this.flight.velocity.copy(fwd).multiplyScalar(this.flight.speed);
     this.throttle = 0.68;
     this.kbdSmooth.pitch = this.kbdSmooth.roll = this.kbdSmooth.yaw = 0;
-    this.chasePullSmooth = 1;
-    this.chaseLeadX = this.chaseLeadY = 0;
     this.anchor = start;
     this.anchorPrev.copy(start.center);
     this.spinValid = false;
-    this.chaseQuat.copy(this.flight.quaternion);
-    this.headQuat.copy(this.flight.quaternion);
     this.look.set(0, 0);
-    this.flybyValid = false;
+    this.vVertical.copy(up);
+    this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, up);
     this.target = start.name === 'Earth' ? 'Moon' : 'Earth';
     this.flight.setAirframe(this.airframeId, true);
     this.flight.setFbwMode('norm');
@@ -1114,8 +1019,8 @@ export class JetController {
     this.flight.speed = 0;
     this.flight.velocity.set(0, 0, 0);
     this.throttle = 0;
-    this.chaseQuat.copy(this.flight.quaternion);
     this.look.set(0, 0);
+    this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, refUp);
     this.target = targetBundle.definition.name;
     const tb = this.bodyIndex.get(this.target);
     if (tb) tb.center.copy(pos);
@@ -1134,9 +1039,40 @@ export class JetController {
 
   public cycleView(): void {
     const order: JetView[] = ['chase', 'cockpit', 'gopro', 'flyby'];
-    this.view = order[(order.indexOf(this.view) + 1) % order.length];
-    this.flybyValid = false;
-    this.look.set(0, 0);
+    const cur = this.flightCamera.view;
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    const wasInside = cur === 'cockpit' || cur === 'gopro';
+    const nextInside = next === 'cockpit' || next === 'gopro';
+    // Keep pilot head angle turned toward e.g. sunset when slipping between cockpit & helmet GoPro;
+    // reset orbit look cleanly when crossing between interior and exterior camera modes.
+    if (wasInside !== nextInside) {
+      this.look.set(0, 0);
+    }
+    if (!nextInside && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    this.view = next;
+  }
+
+  public resetCameraPose(): void {
+    const up = this.vVertical.lengthSq() > 0.25 ? this.vVertical : this.v1.set(0, 1, 0);
+    this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, up);
+  }
+
+  public getEffectiveCameraState(): EffectiveCameraState {
+    return this.flightCamera.state;
+  }
+
+  public cycleGoProLens(): GoProLensMode {
+    const next = this.flightCamera.cycleGoProLens();
+    this.radio(`GOPRO LENS · ${next.toUpperCase()}`, 2.0);
+    return next;
+  }
+
+  public toggleGoProHorizonLock(): GoProRollMode {
+    const next = this.flightCamera.toggleGoProHorizonLock();
+    this.radio(next === 'horizon-lock' ? 'GOPRO ROLL · HORIZON LOCK' : 'GOPRO ROLL · FPV AIRCRAFT', 2.2);
+    return next;
   }
 
   public toggleAssist(): void {
@@ -1185,7 +1121,10 @@ export class JetController {
       if (document.pointerLockElement || performance.now() - this.pointerUnlockedAt < 400) return;
       this.exitRequest?.();
     }
-    else if (k === 'c') this.cycleView();
+    else if (k === 'c') {
+      if (e.shiftKey && this.flightCamera.view === 'gopro') this.toggleGoProHorizonLock();
+      else this.cycleView();
+    }
     else if (k === '`' || (k === 'g' && e.shiftKey)) this.flight.cycleFbwMode();
     else if (k === 'g') this.toggleAssist();
     else if (k === 't') this.cycleTarget(e.shiftKey ? -1 : 1);
@@ -1308,8 +1247,9 @@ export class JetController {
         if (Math.hypot(t.clientX - this.touchStartPos.x, t.clientY - this.touchStartPos.y) > 12) {
           this.touchStartPos.moved = true;
         }
-        const inside = this.view === 'cockpit' || this.view === 'gopro';
-        const k = inside ? 0.005 * (this.insideFovNow / 76) : 0.0065;
+        const inside = this.flightCamera.view === 'cockpit' || this.flightCamera.view === 'gopro';
+        const sens = Math.max(0.25, this.flightCamera.state.preWarpFovDeg / 76);
+        const k = inside ? 0.005 * sens : 0.0065;
         this.look.x -= dx * k;
         if (inside) this.look.x = THREE.MathUtils.clamp(this.look.x, -2.7, 2.7);
         this.look.y = THREE.MathUtils.clamp(this.look.y - dy * k, inside ? -1.0 : -1.3, inside ? 1.45 : 1.3);
@@ -1433,13 +1373,13 @@ export class JetController {
   };
 
   private onMouseMove = (e: MouseEvent): void => {
-    if (this.mouseHead) {
+    if (this.mouseHead && (this.flightCamera.view === 'cockpit' || this.flightCamera.view === 'gopro')) {
       if (e.shiftKey) {
         // Shift: the mouse is the stick (deflection builds with movement; let go of Shift and it centres)
         this.steer.x = THREE.MathUtils.clamp(this.steer.x + e.movementX * 0.006, -1, 1);
         this.steer.y = THREE.MathUtils.clamp(this.steer.y + e.movementY * 0.006, -1, 1);
       } else {
-        const k = 0.0028 * (this.insideFovNow / 76);
+        const k = 0.0028 * Math.max(0.25, this.flightCamera.state.preWarpFovDeg / 76);
         this.look.x = THREE.MathUtils.clamp(this.look.x - e.movementX * k, -2.7, 2.7);
         this.look.y = THREE.MathUtils.clamp(this.look.y - e.movementY * k, -1.0, 1.45);
         this.lastHeadMove = performance.now();
@@ -1453,9 +1393,9 @@ export class JetController {
     }
     if (this.dragSteer) this.updateSteer(e.clientX, e.clientY);
     if (this.lookDrag) {
-      const inside = this.view === 'cockpit' || this.view === 'gopro';
+      const inside = this.flightCamera.view === 'cockpit' || this.flightCamera.view === 'gopro';
       // Inside, the look slows as you zoom in (fine aiming at a narrow field)
-      const k = inside ? 0.0045 * (this.insideFovNow / 76) : 0.006;
+      const k = inside ? 0.0045 * Math.max(0.25, this.flightCamera.state.preWarpFovDeg / 76) : 0.006;
       this.look.x -= (e.clientX - this.lastMouse.x) * k;
       if (inside) this.look.x = THREE.MathUtils.clamp(this.look.x, -2.7, 2.7);
       this.look.y = THREE.MathUtils.clamp(this.look.y - (e.clientY - this.lastMouse.y) * k, inside ? -1.0 : -1.3, inside ? 1.45 : 1.3);
@@ -1487,10 +1427,11 @@ export class JetController {
     e.preventDefault();
   };
 
-  /** Move everything left hanging in the air (smoke, trails) with the world the jet rides. */
+  /** Move everything left hanging in the air (smoke, trails, camera flyby anchors) with the world the jet rides. */
   private shiftAir(delta: THREE.Vector3, rot: THREE.Quaternion | null, centre: THREE.Vector3): void {
     this.smoke.shift(delta, rot, centre);
     this.vortex.shift(delta, rot, centre);
+    this.flightCamera.shiftOriginAndSpin(delta, rot, centre);
     for (const l of this.lastNozzleWorld) {
       if (rot) l.p.sub(centre).applyQuaternion(rot).add(centre);
       else l.p.add(delta);
@@ -1627,9 +1568,6 @@ export class JetController {
   }
   private qSurf = new THREE.Quaternion();
   private vSurf = new THREE.Vector3();
-  private camGroundUp = new THREE.Vector3();
-  private camMidPoint = new THREE.Vector3();
-  private camLookQuat = new THREE.Quaternion();
   private localGroundKm = 0;
   private localGroundPos = new THREE.Vector3();
   private holdSpawnAglKm: number | null = null;
@@ -1644,7 +1582,7 @@ export class JetController {
 
   /** A click inside the cockpit: operate a switch, destination display, or any MFD bezel tab. */
   private clickCockpit(cx: number, cy: number): boolean {
-    if (this.view !== 'cockpit' && this.view !== 'gopro') return false;
+    if (this.flightCamera.state.interiorWeight < 0.55 || this.cutscene) return false;
     const r = this.dom?.getBoundingClientRect();
     if (!r) return false;
     const [nx, ny] = this.toSceneNdc(((cx - r.left) / r.width) * 2 - 1, -(((cy - r.top) / r.height) * 2 - 1));
@@ -1796,8 +1734,9 @@ export class JetController {
     this.m1.lookAt(new THREE.Vector3(), fwd, up);
     this.flight.quaternion.setFromRotationMatrix(this.m1);
     this.flight.rates.set(0, 0, 0);
-    this.chaseQuat.copy(this.flight.quaternion);
     this.look.set(0, 0);
+    this.vVertical.copy(up);
+    this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, up);
     this.throttle = 0.68;
     // Clear exhaust smoke & wingtip/contrail ribbons so instant vantage jumps never stretch a streak across the sky
     this.vortex.clear();
@@ -2144,8 +2083,8 @@ export class JetController {
     this.m1.lookAt(new THREE.Vector3(), noseDir, up);
     this.flight.quaternion.setFromRotationMatrix(this.m1);
     this.flight.rates.set(0, 0, 0);
-    this.chaseQuat.copy(this.flight.quaternion);
-    this.headQuat.copy(this.flight.quaternion);
+    this.vVertical.copy(up);
+    this.flightCamera.resetToPose(this.flight.position, this.flight.quaternion, up);
     this.flight.speed = cruiseMps * unitsPerMps(kmNear);
     this.flight.velocity.copy(fwd).multiplyScalar(this.flight.speed);
     this.flight.resetEnvelopePeaks();
@@ -2854,7 +2793,6 @@ export class JetController {
             f.position.copy(ride.center).add(rel);
             f.velocity.applyQuaternion(this.q2);
             f.quaternion.premultiply(this.q2);
-            this.chaseQuat.premultiply(this.q2);
             this.shiftAir(this.v3.set(0, 0, 0), this.q2, ride.center);
           }
           this.spinPrev.copy(this.q1);
@@ -3276,7 +3214,10 @@ export class JetController {
     this.placeCamera(dt, camera, nearest, kmPerUnit, density, timeSec);
     const mpu = kmPerUnit * 1000; // metres per render unit
 
-    // Overlay: the jet in metres around the camera
+    // Overlay: the jet in metres around the unified effective camera
+    const camState = this.flightCamera.state;
+    const interiorW = this.cutscene ? 0 : camState.interiorWeight;
+    const inCockpitView = !this.cutscene && interiorW > 0.35;
     const jetRel = this.v2.subVectors(f.position, camera.position).multiplyScalar(mpu);
     this.jetGroup.position.copy(jetRel);
     this.jetGroup.quaternion.copy(f.quaternion);
@@ -3284,18 +3225,20 @@ export class JetController {
     this.overlayCamera.quaternion.copy(camera.quaternion);
     this.overlayCamera.fov = camera.fov;
     this.overlayCamera.aspect = camera.aspect;
-    const inCockpitView = (this.view === 'cockpit' || this.view === 'gopro') && !this.cutscene;
-    this.model.setInsideView(inCockpitView);
-    if (inCockpitView && this.mfdCount > 0) this.mfd.update(this.telemetry, timeSec);
-    // Inside (cockpit, GoPro) the glass and the pilot are centimetres away: a near plane that does not clip them
-    this.overlayCamera.near = inCockpitView ? 0.02 : 0.2;
+    this.model.setInsideView(inCockpitView, interiorW);
+    if (interiorW > 0.12 && !this.cutscene && this.mfdCount > 0) this.mfd.update(this.telemetry, timeSec);
+    // Inside (cockpit, GoPro) the glass and instrument cowl are centimetres away: smoothly tighten near plane
+    this.overlayCamera.near = this.cutscene ? 0.2 : camState.overlayNear;
+    this.overlayCamera.far = this.cutscene ? 60000 : camState.overlayFar;
     this.overlayCamera.updateProjectionMatrix();
     this.overlayCamera.updateMatrixWorld();
-    // Inside you are the pilot: no body, no helmet in view (outside the pilot is seen in the seat)
-    this.model.setPilotVisible(!inCockpitView);
-    this.model.crew.visible = !inCockpitView;
-    if (this.model.crewHead) this.model.crewHead.visible = !inCockpitView;
-    if (this.cockpit) this.cockpit.group.visible = this.view === 'cockpit' && !this.cutscene && !this.model.hasInterior;
+    // Inside you are the pilot: hide head smoothly inside helmet radius, body near seat
+    const pilotVisible = this.cutscene ? true : camState.pilotBodyVisible;
+    const headVisible = this.cutscene ? true : camState.crewHeadVisible;
+    this.model.setPilotVisible(pilotVisible, interiorW);
+    this.model.crew.visible = pilotVisible;
+    if (this.model.crewHead) this.model.crewHead.visible = headVisible;
+    if (this.cockpit) this.cockpit.group.visible = !this.cutscene && !this.model.hasInterior && interiorW > 0.35;
 
     // --- Light: the Sun (eclipsed by the nearest world), planet-shine, the cube capture
     const sunDir = this.v3.copy(f.position).negate().normalize();
@@ -3353,7 +3296,7 @@ export class JetController {
       this.lastLit = lit;
     }
     const solar = Math.min(2.2, Math.max(0.35, Math.pow(56355 / Math.max(sunDist, 1000), 0.5)));
-    this.sun.intensity = 3.0 * solar * lit;
+    this.sun.intensity = (lit > 0.1 ? Math.max(3.15, 3.85 * solar * lit) : 3.0 * solar * lit);
     this.sun.position.copy(jetRel).addScaledVector(sunDir, 40);
     this.sun.target.position.copy(jetRel);
     this.sun.target.updateMatrixWorld();
@@ -3362,23 +3305,28 @@ export class JetController {
     const solid = Math.min(1, Math.pow(nearest.radius / Math.max(nearest.radius + altUnits, 1e-9), 2));
     const col = nearest.bundle.definition.physical.colorHex ?? '#8899aa';
     this.planetShine.groundColor.set(col);
-    this.planetShine.color.set(0x0b0d14);
+    this.planetShine.color.set(0x8bb4e8);
     this.planetShine.position.copy(bodyUp);
-    this.planetShine.intensity = (isSun ? 0 : 1.4) * solid * phase * solar;
+    this.planetShine.intensity = (isSun ? 0 : 0.92) * Math.max(0.40, solid * phase) * solar;
+    this.orbitRim.color.set(col).lerp(new THREE.Color(0xc8e0ff), 0.72);
+    this.orbitRim.intensity = (isSun ? 0.5 : 1.05) * Math.max(0.45, solid) * solar;
+    this.orbitRim.position.copy(jetRel).addScaledVector(bodyUp, 14).addScaledVector(this.v2.set(0, 0, 1).applyQuaternion(f.quaternion), 16);
+    this.orbitRim.target.position.copy(jetRel);
+    this.orbitRim.target.updateMatrixWorld();
     const inside = inCockpitView;
-    // Inside: instrument flood and the light bouncing round the tub, so the cockpit reads
-    this.cockpitLight.intensity = inside ? 1.6 : 0;
-    this.ambient.intensity = inside ? 0.32 : 0.06;
+    // Inside: instrument flood and the light bouncing round the tub, smoothly ramped with interiorWeight
+    this.cockpitLight.intensity = 1.5 * interiorW;
+    this.ambient.intensity = THREE.MathUtils.lerp(0.12, 0.28, interiorW);
     // Sunlight on the optics: the flare in every view, the canopy scratches from inside.
     // A low Sun seen through air is warm (golden hour); in vacuum it stays white.
     const elevation = bodyUp.dot(sunDir);
     this.flare.warmth = density > 0 ? Math.min(1, density * 8) * (1 - THREE.MathUtils.smoothstep(elevation, 0, 0.35)) : 0;
-    this.flare.update(this.overlayCamera, sunDir, lit * (density > 0 ? 0.7 : 1) * (inside ? 1 : 0.75) * (1 + this.sky.flareBoost));
+    this.flare.update(this.overlayCamera, sunDir, lit * (density > 0 ? 0.7 : 1) * THREE.MathUtils.lerp(0.75, 1, interiorW) * (1 + this.sky.flareBoost));
     if (!this.glints && this.model.canopyMesh) this.glints = new CanopyGlints(this.model.canopyMesh);
-    this.glints?.update(sunDir, inside ? lit : 0);
+    this.glints?.update(sunDir, lit * interiorW);
     // The Sun on the canopy glass (its dust lights up looking towards it)
-    this.model.setGlassSun(this.v1.copy(sunDir).transformDirection(this.overlayCamera.matrixWorldInverse), inside ? lit : 0);
-    if (inside) this.model.setGlassEye(this.overlayCamera.getWorldPosition(this.v1));
+    this.model.setGlassSun(this.v1.copy(sunDir).transformDirection(this.overlayCamera.matrixWorldInverse), lit * interiorW);
+    if (interiorW > 0.02) this.model.setGlassEye(this.overlayCamera.getWorldPosition(this.v1));
 
     // The sky from inside the air is the world's own atmosphere shell (AtmosphereShader)
 
@@ -3624,7 +3572,8 @@ export class JetController {
         earthDistKm: this.telemetry.earthDistKm,
       });
     }
-    this.hudGlass?.update(this.telemetry, inside);
+    const hudW = this.cutscene || this.landing ? 0 : this.flightCamera.state.hudGlassWeight;
+    this.hudGlass?.update(this.telemetry, hudW > 0.02, hudW);
     if (this.controls) {
       const dest = this.destinations();
       const active = dest.items.findIndex((d) => d.row.active);
@@ -3656,201 +3605,76 @@ export class JetController {
     }
   }
 
-  /** Widen vertical FOV slightly on portrait viewports so wings and horizon stay visible, and tame ultrawide edge stretch. */
-  private responsiveFov(baseDeg: number, aspect: number, maxDeg = 108): number {
-    const safeAspect = Math.max(0.35, aspect || 1);
-    const portraitBoost = safeAspect < 1.15 ? Math.min(24, (1.15 - safeAspect) * 32) : 0;
-    const ultraTrim = safeAspect > 2.25 ? Math.max(-6, (2.25 - safeAspect) * 4.5) : 0;
-    return THREE.MathUtils.clamp(baseDeg + portraitBoost + ultraTrim, 18, maxDeg);
-  }
-
   private placeCamera(dt: number, camera: THREE.PerspectiveCamera, nearest: BodyInfo, kmPerUnit: number, density: number, timeSec: number): void {
     const f = this.flight;
     const upm = 1 / (kmPerUnit * 1000); // units per metre
-    const fwd = f.forward(this.v1);
     // The landing cutscene has its own camera beside the runway
     if (this.placeCutsceneCamera(camera)) {
       camera.near = 2e-6;
       camera.far = Math.max(1.25e8, camera.position.length() * 2.5);
       camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
       return;
     }
+
     this.shake = Math.max(0, this.shake - dt * 1.5);
     const speedMps = f.velocity.length() / unitsPerMps(kmPerUnit);
-    const buffet = Math.max(f.buffetFactor, density > 0 ? Math.min(0.6, density * (speedMps / 900) ** 2 * 0.4) : 0);
-    const shakeAmp = (this.shake + buffet + (f.boosting ? 0.35 : 0)) * 0.004;
-    const machVal = f.mach > 0 ? f.mach : speedMps / (f.soundMps > 1 ? f.soundMps : 340.3);
-    const machKick = THREE.MathUtils.clamp((machVal - 0.7) * 2.2, 0, 48);
-    const boostKick = f.boosting ? 12 : 0;
-    const targetFovKick = boostKick + machKick + Math.min(8, Math.log10(1 + speedMps / 1000) * 1.6);
-    this.fovKick += (targetFovKick - this.fovKick) * (1 - Math.exp(-3.5 * dt));
+    const shownAltKm = Math.max(0, (f.position.distanceTo(nearest.center) - nearest.radius) * (nearest.radiusKm / nearest.radius));
+    const hasHorizon = !nearest.noSurface && !nearest.cloud && shownAltKm < nearest.radiusKm * 20;
+    const planetUp = hasHorizon ? this.vVertical : this.v1.set(0, 1, 0);
 
-    // Under G the head sinks into the seat and tips forward a touch
-    const g = this.flight.gLoad;
-    this.headDrop += (THREE.MathUtils.clamp((g - 1) * 0.012, -0.03, 0.09) - this.headDrop) * (1 - Math.exp(-6 * dt));
-    if (this.view === 'cockpit' || this.view === 'gopro') {
-      // A head, not a turret: the angles chase the look on a critically damped spring (smooth
-      // starts and stops, no overshoot), the neck lags the airframe's rotation a little, and the
-      // head moves as a real one does when it turns: over the shoulder it slides sideways and
-      // rises (you lean to see past the seat), looking up it tips back, and under G it sinks
-      if (this.mouseHead && !this.lookDrag && performance.now() - this.lastHeadMove > 3000) {
-        this.look.multiplyScalar(Math.exp(-1.2 * dt));
-      }
-      const w = 13; // spring rate, 1/s
-      const ax = (this.look.x - this.head.x) * w * w - 2 * w * this.headVel.x;
-      const ay = (this.look.y - this.head.y) * w * w - 2 * w * this.headVel.y;
-      this.headVel.x += ax * dt;
-      this.headVel.y += ay * dt;
-      this.head.x += this.headVel.x * dt;
-      this.head.y += this.headVel.y * dt;
-      this.insideFovNow += (this.insideFov - this.insideFovNow) * (1 - Math.exp(-8 * dt));
-      this.headQuat.slerp(f.quaternion, 1 - Math.exp(-14 * dt));
-      if (this.headQuat.angleTo(f.quaternion) > 0.25) this.headQuat.copy(f.quaternion);
-      const turn = Math.abs(Math.sin(this.head.x));
-      const back = Math.max(0, -Math.cos(this.head.x));
-      const aosSway = THREE.MathUtils.clamp(-f.aosDeg * 0.0028, -0.045, 0.045);
-      const lonShift = THREE.MathUtils.clamp(this.throttle * 0.014 - (f.boosting ? 0.018 : 0) + (f.airbrakeActive ? -0.012 : 0), -0.025, 0.025);
-      const buffetTremorX = buffet > 0.05 ? Math.sin(timeSec * 53) * buffet * 0.008 : 0;
-      const buffetTremorY = buffet > 0.05 ? Math.cos(timeSec * 61) * buffet * 0.007 : 0;
-      const lean = this.v3.set(
-        -Math.sin(this.head.x) * 0.11 + aosSway + buffetTremorX,
-        -this.headDrop + 0.05 * back + 0.03 * Math.max(0, this.head.y) + buffetTremorY,
-        0.05 * turn - 0.04 * Math.max(0, this.head.y) + lonShift,
-      );
-      this.headOffset = { x: lean.x, y: lean.y, z: lean.z };
-      const eye = this.v2.copy(this.model!.eye).add(lean).applyQuaternion(f.quaternion).multiplyScalar(upm);
-      camera.position.copy(f.position).add(eye);
-      camera.quaternion.copy(this.headQuat);
-      camera.rotateY(this.head.x);
-      camera.rotateX(this.head.y - this.headDrop * 0.6);
-      // The head tilts a little into a look over the shoulder
-      camera.rotateZ(-Math.sin(this.head.x) * 0.06);
-      camera.fov = this.responsiveFov(this.insideFovNow + this.fovKick * 0.5, camera.aspect, 120);
-    }
-    if (this.view === 'gopro') {
-      // The GoPro is now at the eyes too (first person): the picture is an action camera's
-      // Rigid mount: the airframe's buzz reaches the camera (more with power and afterburner)
-      const buzz = (0.0004 + this.throttle * 0.0007 + (f.boosting ? 0.0012 : 0)) * (1 + this.shake);
-      camera.rotateX(Math.sin(timeSec * 97) * Math.sin(timeSec * 13.1) * buzz);
-      camera.rotateY(Math.sin(timeSec * 83 + 1.7) * buzz * 0.8);
-      // Rendered wide; the lens folds it into an action camera's picture (zoom still applies)
-      camera.fov = this.responsiveFov(Math.min(132, this.insideFovNow * 1.32 + this.fovKick * 0.4), camera.aspect, 136);
-    } else if (this.view === 'chase') {
-      // Ace-Combat-meets-DCS Velocity-Vector Cinematic Chase Camera:
-      // Smoothly blends camera aim toward the flight path during high-AoA maneuvers (Cobra, Kulbit,
-      // Herbst, High-G Drift) so you watch the jet pitch dramatically across the frame while keeping
-      // total spatial awareness, with visceral thrust/airbrake breathing and subtle turn framing!
-      const absAoa = Math.abs(f.aoaDeg);
-      const velBlend =
-        density > 0.02 && speedMps > 30
-          ? THREE.MathUtils.smoothstep(absAoa, 8, 34) * (f.cobraT >= 0 ? 0.80 : f.fbwMode === 'psm' ? 0.65 : 0.45)
-          : 0;
-      this.chaseTargetQ.copy(f.quaternion);
-      if (velBlend > 0.01 && f.velocity.lengthSq() > 1e-12) {
-        // Singularity-free minimal-arc alignment from jet forward (-Z) to velocity vector:
-        // rotates cleanly by -alpha across 0° -> 90° -> 120° -> 180° -> 360° with ZERO gimbal
-        // roll-flip snap (unlike Matrix4.lookAt(0, velDir, bodyUp) which breaks at 90° Cobra AoA!).
-        const jetFwd = this.v1.set(0, 0, -1).applyQuaternion(f.quaternion);
-        this.chaseVelDir.copy(f.velocity).normalize();
-        const dotFV = THREE.MathUtils.clamp(jetFwd.dot(this.chaseVelDir), -1, 1);
-        if (dotFV > -0.995) {
-          this.q1.setFromUnitVectors(jetFwd, this.chaseVelDir);
-          this.chaseVelQ.copy(this.q1).multiply(f.quaternion).normalize();
-          this.chaseTargetQ.slerp(this.chaseVelQ, velBlend);
-        }
-      }
-      const cobraFrac = f.cobraT >= 0 ? THREE.MathUtils.smoothstep(absAoa, 18, 65) : 0;
-      const chaseRotRate = f.cobraT >= 0 ? 4.4 : 6.4;
-      this.chaseQuat.slerp(this.chaseTargetQ, 1 - Math.exp(-chaseRotRate * dt));
-      if (!this.lookDrag) this.look.multiplyScalar(Math.exp(-1.8 * dt));
-      this.eChase.set(this.look.y * 0.8 - 0.055 + cobraFrac * 0.075, this.look.x, 0, 'YXZ');
-      this.q1.setFromEuler(this.eChase);
-      const q = this.q2.copy(this.chaseQuat).multiply(this.q1);
+    const eff = this.flightCamera.update({
+      dt,
+      timeSec,
+      aspect: camera.aspect,
+      upm,
+      kmPerUnit,
+      airDensity: density,
+      speedMps,
+      mach: density > 0 ? f.mach : 0,
+      gLoad: f.gLoad,
+      aoaDeg: f.aoaDeg,
+      aosDeg: f.aosDeg,
+      throttle: this.throttle,
+      boosting: f.boosting,
+      afterburnerStage: f.abStage,
+      airbrakeActive: f.airbrakeActive,
+      buffetFactor: f.buffetFactor,
+      cobraT: f.cobraT,
+      fbwMode: f.fbwMode,
+      shakeInput: this.shake,
+      vibration: this.telemetry.vibration,
+      jetPosition: f.position,
+      jetQuaternion: f.quaternion,
+      jetVelocity: f.velocity,
+      jetRates: f.rates,
+      jetLengthM: this.model?.length ?? 14,
+      eyeLocal: this.model!.eye,
+      goproMountLocal: this.model!.goproMount,
+      nearestCenter: nearest.noSurface || nearest.cloud ? null : nearest.center,
+      nearestRadius: nearest.radius,
+      hasHorizon,
+      planetUp,
+      sampleSurfaceRadius: (worldPoint) => this.surfaceRadius(nearest, worldPoint),
+      lookTarget: this.look,
+      lookDragging: this.lookDrag,
+      mouseHeadActive: this.mouseHead,
+      lastHeadMoveMs: this.lastHeadMove,
+      nowMs: performance.now(),
+      insideFovTarget: this.insideFov,
+      chaseDistTarget: this.chaseDist,
+      cutsceneActive: !!this.cutscene,
+      landingActive: !!this.landing,
+    });
 
-      // Visceral thrust-pull / airbrake-push breathing + heroic Cobra pullback so the entire jet stays centered
-      const pullTarget =
-        1 +
-        THREE.MathUtils.clamp((machVal - 0.9) * 0.018, 0, 0.22) +
-        (f.boosting ? 0.095 : 0) -
-        (f.airbrakeActive ? 0.065 : 0) +
-        (f.cobraT >= 0 ? 0.26 * Math.max(0.45, cobraFrac) : 0);
-      this.chasePullSmooth += (pullTarget - this.chasePullSmooth) * (1 - Math.exp(-4.2 * dt));
-      const effChaseDist = this.chaseDist * this.chasePullSmooth;
-
-      const leadTargetX = THREE.MathUtils.clamp(f.rates.z * 0.24 - f.rates.y * 0.35, -0.75, 0.75);
-      const leadTargetY = THREE.MathUtils.clamp((g - 1) * 0.055, -0.35, 0.45);
-      const kLead = 1 - Math.exp(-5.0 * dt);
-      this.chaseLeadX += (leadTargetX - this.chaseLeadX) * kLead;
-      this.chaseLeadY += (leadTargetY - this.chaseLeadY) * kLead;
-
-      const off = this.v2
-        .set(this.chaseLeadX, effChaseDist * 0.175 + this.chaseLeadY, effChaseDist)
-        .applyQuaternion(q)
-        .multiplyScalar(upm);
-      camera.position.copy(f.position).add(off);
-      camera.quaternion.copy(q);
-      const kickScale = camera.aspect > 2.2 ? Math.max(0.65, 2.2 / camera.aspect) : 1;
-      // Natural 1:1 telephoto chase lens (48° baseline instead of wide-angle 60° shrinkage) so
-      // 8,849 m peaks (Mount Everest) and skyscrapers tower with true colossal 1:1 perspective!
-      camera.fov = this.responsiveFov(48 + Math.min(34, this.fovKick * 0.62 * kickScale), camera.aspect, 96);
-    } else if (this.view === 'flyby') {
-      this.flybyDirector(dt, timeSec, camera, f, upm, speedMps, fwd, nearest);
-    }
-    if (shakeAmp > 0) {
-      const t = timeSec * 31;
-      camera.rotateX(Math.sin(t) * Math.sin(t * 0.37) * shakeAmp);
-      camera.rotateY(Math.sin(t * 1.3 + 1) * Math.sin(t * 0.29) * shakeAmp);
-    }
-
-    // --- Anti-Underground Camera Protection ---
-    // The camera MUST NEVER clip into terrain, mountains, or landmark buildings
-    if (nearest) {
-      const camSurfR = this.surfaceRadius(nearest, camera.position);
-      const camDist = camera.position.distanceTo(nearest.center);
-      const camKmNear = nearest.radiusKm / nearest.radius;
-      const minCamClearanceUnits = 0.005 / camKmNear; // Strict 5.0 metres clearance above ground/buildings
-      const minAllowedDist = camSurfR + minCamClearanceUnits;
-
-      if (camDist < minAllowedDist) {
-        // Camera is trying to go underground or inside a mountain/building!
-        this.camGroundUp.subVectors(camera.position, nearest.center).normalize();
-        camera.position.addScaledVector(this.camGroundUp, minAllowedDist - camDist);
-        if (this.view === 'chase' && camera.position.distanceTo(f.position) > 0.0001) {
-          this.m1.lookAt(camera.position, f.position, this.camGroundUp);
-          this.camLookQuat.setFromRotationMatrix(this.m1);
-          camera.quaternion.slerp(this.camLookQuat, 0.75);
-        }
-      }
-
-      // Spring-arm terrain line-of-sight check in chase mode: if terrain between jet and camera is higher, pull camera closer!
-      if (this.view === 'chase') {
-        this.camMidPoint.addVectors(f.position, camera.position).multiplyScalar(0.5);
-        const midSurfR = this.surfaceRadius(nearest, this.camMidPoint);
-        const midDist = this.camMidPoint.distanceTo(nearest.center);
-        if (midDist < midSurfR + minCamClearanceUnits) {
-          camera.position.lerp(f.position, 0.45);
-          const newSurfR = this.surfaceRadius(nearest, camera.position);
-          const newDist = camera.position.distanceTo(nearest.center);
-          if (newDist < newSurfR + minCamClearanceUnits) {
-            this.camGroundUp.subVectors(camera.position, nearest.center).normalize();
-            camera.position.addScaledVector(this.camGroundUp, (newSurfR + minCamClearanceUnits) - newDist);
-          }
-          if (camera.position.distanceTo(f.position) > 0.0001) {
-            this.camGroundUp.subVectors(camera.position, nearest.center).normalize();
-            this.m1.lookAt(camera.position, f.position, this.camGroundUp);
-            camera.quaternion.setFromRotationMatrix(this.m1);
-          }
-        }
-      }
-    }
-
-    // Depth range for the world: near follows camera height over local ground without collapsing depth precision
-    const camDistAboveGround = nearest ? Math.max(0, camera.position.distanceTo(nearest.center) - this.surfaceRadius(nearest, camera.position)) : this.lastAltUnits;
-    const nearFrac = camDistAboveGround > 5e-5 ? 0.22 : 0.14;
-    camera.near = Math.max(2e-6, Math.min(0.02, camDistAboveGround * nearFrac));
-    camera.far = Math.max(1.25e8, camera.position.length() * 2.5);
+    camera.position.copy(eff.worldPosition);
+    camera.quaternion.copy(eff.quaternion);
+    camera.fov = eff.preWarpFovDeg;
+    camera.near = eff.near;
+    camera.far = eff.far;
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
+    this.onCameraPlaced?.(eff, camera.aspect);
   }
 
   /** Re-render the cube map that lights and reflects the jet. Called inside the floating-origin draw. */
@@ -3869,14 +3693,15 @@ export class JetController {
       }
     }
     {
-      // The mirrors, live, while the cockpit is in view
-      const inside = (this.view === 'cockpit' || this.view === 'gopro') && !this.cutscene && this.mirrorCount > 0;
+      // The mirrors, live, while the cockpit is in view (even partially mid-transition)
+      const interiorW = this.cutscene ? 0 : this.flightCamera.state.interiorWeight;
+      const inside = interiorW > 0.35 && this.mirrorCount > 0;
       const fwd = this.flight.forward(this.vMirF);
       this.vMirU.set(0, 1, 0).applyQuaternion(this.flight.quaternion);
       const viewport = renderer.getViewport(this.envOuterViewport);
       this.mirror.render(renderer, scene, fwd, this.vMirU, Math.max(1e-6, this.lastAltUnits * 0.02), inside);
       // The cockpit displays' 3D views (synthetic vision ahead, the moving map below)
-      const insideAny = (this.view === 'cockpit' || this.view === 'gopro') && !this.cutscene && this.mfdCount > 0 && perf.tier !== 'low';
+      const insideAny = interiorW > 0.12 && !this.cutscene && this.mfdCount > 0 && perf.tier !== 'low';
       this.mfd.renderViews(renderer, scene, fwd, this.vMirU, this.vVertical, 1 / this.lastKmPerUnit, this.telemetry.altKm, Math.max(1e-6, this.lastAltUnits * 0.02), insideAny);
       // The canopy reflects the cockpit and the world beyond it: captured from the eye every few
       // frames (six draws of the cockpit each time; the reflection is faint, a lag never shows)
@@ -4122,21 +3947,41 @@ export class JetController {
     t.gearDown = this.gearDown;
     t.weatherMode = this.weather.mode;
     t.abArmed = this.abArmed;
-    t.lens = this.view === 'gopro' && !this.cutscene && !this.landing ? 'gopro' : null;
+    const camState = this.flightCamera.state;
+    const isCutscene = !!this.cutscene;
+    const isLanding = !!this.landing;
+    t.lens = !isCutscene && !isLanding && camState.goproWeight > 0.01 ? 'gopro' : null;
+    t.goproWeight = isCutscene || isLanding ? 0 : camState.goproWeight;
+    t.goproProjectionWeight = isCutscene || isLanding ? 0 : camState.goproProjectionWeight;
+    t.helmetWeight = isCutscene || isLanding ? 0 : camState.helmetWeight;
+    t.interiorWeight = isCutscene || isLanding ? 0 : camState.interiorWeight;
+    t.hudGlassWeight = isCutscene || isLanding ? 0 : camState.hudGlassWeight;
+    t.externalHudWeight = isCutscene ? 0 : camState.externalHudWeight;
+    t.preWarpFovDeg = camera.fov;
+    t.displayedFovDeg = camState.displayedFovDeg;
+    t.goproLensMode = camState.goproLensMode;
+    t.goproRollMode = camState.goproRollMode;
+    t.isCameraCut = camState.isCut;
+    t.exposureTargetBias = camState.exposureTargetBias;
+    t.cameraHorizonDistKm =
+      !nearest.noSurface && !nearest.cloud
+        ? computeSphericalHorizonMetrics(nearest.radiusKm, shownAltKm, camera.fov).horizonDistanceKm
+        : 0;
     t.sunInView = this.flare.inView;
     {
-      const inside = (this.view === 'cockpit' || this.view === 'gopro') && !this.cutscene;
       const sc = this.flare.screen;
       const onScreen = sc.z > 0 && Math.abs(sc.x) < 1.6 && Math.abs(sc.y) < 1.6;
-      t.canopySun = { x: sc.x, y: sc.y, k: inside && onScreen ? Math.min(1, this.flare.inView * 1.4 + 0.15) * this.lastLit : 0 };
+      const interiorGlow = isCutscene ? 0 : camState.interiorWeight;
+      t.canopySun = { x: sc.x, y: sc.y, k: interiorGlow > 0.01 && onScreen ? Math.min(1, this.flare.inView * 1.4 + 0.15) * this.lastLit * interiorGlow : 0 };
       // God rays: in air, the Sun in front (even a little off the frame), above the horizon
       const near = sc.z > 0 && Math.abs(sc.x) < 1.8 && Math.abs(sc.y) < 1.8;
       const airK = Math.min(1, t.airDensity * 6);
       t.sunNdc = { x: sc.x, y: sc.y, k: near ? this.lastLit * airK * Math.max(0, 1 - Math.hypot(sc.x, sc.y) / 2.2) : 0 };
       // Signed G-effect: +5..+9 G greys/blacks out; -1.8..-3.8 G induces arterial redout (cockpit pilot eyes only)
-      const activeGWindow = this.view === 'cockpit' && !this.cutscene && t.airDensity > 0;
-      const posG = activeGWindow ? THREE.MathUtils.smoothstep(f.gLoad, 5, 9) : 0;
-      const negG = activeGWindow ? THREE.MathUtils.smoothstep(-f.gLoad, 1.8, 3.8) : 0;
+      const cockpitWeight = isCutscene ? 0 : THREE.MathUtils.clamp(camState.interiorWeight * (1 - camState.goproWeight * 0.5), 0, 1);
+      const activeGWindow = cockpitWeight > 0.1 && t.airDensity > 0;
+      const posG = activeGWindow ? THREE.MathUtils.smoothstep(f.gLoad, 5, 9) * cockpitWeight : 0;
+      const negG = activeGWindow ? THREE.MathUtils.smoothstep(-f.gLoad, 1.8, 3.8) * cockpitWeight : 0;
       const gTarget = posG - negG;
       const dtT = Math.min(0.1, Math.max(0, timeSec - this.lastTelemetrySec));
       this.lastTelemetrySec = timeSec;
@@ -4211,7 +4056,7 @@ export class JetController {
     t.alphaWarning = f.alphaWarning;
     t.overGWarning = f.overGWarning;
     t.surfaces = f.surfaces;
-    t.headOffset = (this.view === 'cockpit' || this.view === 'gopro') ? this.headOffset : { x: 0, y: 0, z: 0 };
+    t.headOffset = !isCutscene && camState.interiorWeight > 0.05 ? camState.headOffset : { x: 0, y: 0, z: 0 };
     t.mfdPages = this.mfd.getPages();
 
     // Attitude against the local horizon (or the ecliptic far from any world)
@@ -4224,11 +4069,11 @@ export class JetController {
     const upProj = up.clone().addScaledVector(fwd, -fwd.dot(up));
     t.rollDeg = upProj.lengthSq() > 1e-10 ? THREE.MathUtils.radToDeg(Math.atan2(upProj.dot(jetRight), upProj.dot(jetUp))) : 0;
     const pole = new THREE.Vector3(0, 1, 0).applyQuaternion(nearest.bundle.bodyGroup.quaternion);
-    const north = pole.addScaledVector(up, -pole.dot(up));
-    if (north.lengthSq() > 1e-10) {
-      north.normalize();
-      const east = new THREE.Vector3().crossVectors(north, up).normalize();
-      const fh = fwd.clone().addScaledVector(up, -fwd.dot(up));
+    const north = new THREE.Vector3();
+    const east = new THREE.Vector3();
+    this.flightCamera.getContinuousNorthEast(up, pole, north, east);
+    const fh = fwd.clone().addScaledVector(up, -fwd.dot(up));
+    if (fh.lengthSq() > 1e-10) {
       t.headingDeg = (THREE.MathUtils.radToDeg(Math.atan2(fh.dot(east), fh.dot(north))) + 360) % 360;
     }
 

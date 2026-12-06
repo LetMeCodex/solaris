@@ -106,8 +106,10 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
   const airframePrefix = state.airframe === 'su30' ? 'SU-30MKI' : 'JAS 39C';
   const spotlightTitle = activeSkin.id === 'stock' ? `${airframePrefix} Stock` : activeSkin.name;
   const spotlightBadge =
-    activeSkin.id === 'flame_phantom' && state.airframe === 'gripen'
-      ? 'LIVING 3D SKIN · JAS 39C'
+    (activeSkin.id === 'flame_phantom' || activeSkin.id === 'myth_sovereign') && state.airframe === 'gripen'
+      ? activeSkin.id === 'myth_sovereign'
+        ? 'MYTH × MACHINE · JAS 39C'
+        : 'LIVING 3D SKIN · JAS 39C'
       : activeSkin.badge;
 
   const afterburnerNorm = Math.max(0, Math.min(1, state.afterburner));
@@ -337,10 +339,10 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
             aria-pressed={state.holoAura}
             className={`hangar-fx-btn ${state.holoAura ? 'is-on' : ''}`}
             onClick={() => onSelectHoloAura(!state.holoAura)}
-            title="Toggle floating 3D holographic wing & spine tactical rings"
+            title="Toggle fine molten trailing turbine & flame ember motes"
           >
             <Sparkles size={12} />
-            <span>AURA {state.holoAura ? 'ON' : 'OFF'}</span>
+            <span>EMBERS {state.holoAura ? 'ON' : 'OFF'}</span>
           </button>
         </div>
 

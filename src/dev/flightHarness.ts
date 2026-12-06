@@ -34,7 +34,7 @@ export function goto(lat: number, lon: number, altKm: number, hdgDeg = 0, pitchD
   M.lookAt(new V(), fwd, up);
   j.flight.quaternion.setFromRotationMatrix(M);
   j.flight.velocity.copy(fwd).multiplyScalar(speedKmS / kmN);
-  if (j.chaseQuat) j.chaseQuat.copy(j.flight.quaternion);
+  j.resetCameraPose?.();
 }
 
 let pinId = 0;

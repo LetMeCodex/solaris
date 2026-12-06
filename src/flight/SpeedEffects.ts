@@ -66,12 +66,11 @@ export class SpeedField {
     const machStretch = mach > 1 ? Math.min(0.12, (mach / 22) * 0.12) : 0;
     const stretch = 1 / 30 + Math.min(0.18, Math.log10(1 + speed / 300) * 0.06) + drive + boostStretch + machStretch;
     const active = Math.round(COUNT * (0.25 + 0.75 * air));
-    // In air the motes are only a hint (real air is clear: at Mach 20 nothing streaks past the
-    // canopy); in space the dust and the drive's threads carry the sense of speed
-    const inAir = air > 0.05;
+    // In air keep motes ultra-subtle (no anime warp tunnels); reserve crisp motion threads for sparse vacuum flight
+    const inAir = air > 0.008;
     const base = inAir
-      ? 0.07 * brightness * THREE.MathUtils.smoothstep(shown, 25, 300) * (boosting ? 1.4 : 1)
-      : (0.22 + 0.25 * air) * brightness * THREE.MathUtils.smoothstep(shown, 25, 300) * (1 + (mach > 1 ? 0.5 : 0) + (boosting ? 0.6 : 0));
+      ? 0.045 * brightness * THREE.MathUtils.smoothstep(shown, 45, 380) * (boosting ? 1.25 : 1)
+      : (0.20 + 0.18 * air) * brightness * THREE.MathUtils.smoothstep(shown, 45, 380) * (1 + (mach > 1 ? 0.35 : 0) + (boosting ? 0.45 : 0));
     const tint = mach > 2 ? [0.95, 0.98, 1.0] : mach >= 0.95 ? [0.9, 0.95, 1.0] : air > 0.05 ? [0.86, 0.92, 1.0] : [0.75, 0.82, 1.0];
     for (let i = 0; i < COUNT; i++) {
       let x = this.pts[i * 3] - vx * dt;
@@ -394,13 +393,13 @@ export class ShockEffects {
       vertexShader: `varying vec3 vN; varying vec3 vV; varying vec3 vP; void main(){ vP = position; vec4 mv = modelViewMatrix*vec4(position,1.0); vN = normalize(normalMatrix*normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix*mv; }`,
       fragmentShader: `uniform float uHeat; uniform float uTime; varying vec3 vN; varying vec3 vV; varying vec3 vP;
         void main(){
-          // A sheath of glowing air: bright at the rim of the shape and at the nose, clear through the middle
-          float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 3.0);
-          float front = smoothstep(0.1, -0.9, vP.z);          // hottest at the nose (-Z)
+          // Thin bow-shock plasma rim confined strictly to nose stagnation rim (never an opaque milky egg hiding the jet!)
+          float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 4.8);
+          float front = smoothstep(-0.18, -0.92, vP.z);
           float flick = 0.85 + 0.15 * sin(uTime * 37.0 + vP.z * 3.0) * sin(uTime * 23.0 + vP.x * 5.0);
-          vec3 col = mix(vec3(1.0, 0.35, 0.08), vec3(1.0, 0.85, 0.6), front);
-          float a = uHeat * fres * (0.15 + front) * flick;
-          gl_FragColor = vec4(col * a * 2.0, 1.0);
+          vec3 col = mix(vec3(1.0, 0.38, 0.10), vec3(1.0, 0.84, 0.62), front);
+          float a = clamp(uHeat, 0.0, 1.0) * fres * front * flick * 0.48;
+          gl_FragColor = vec4(col * a * 1.45, 1.0);
         }`,
       transparent: true,
       depthWrite: false,
