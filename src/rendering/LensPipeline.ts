@@ -183,6 +183,7 @@ const LensShader = {
     uProjA: { value: 0 },
     uSrcTan: { value: 1 },
     uLensK1: { value: 0 },
+    uFlightLens: { value: false },
     uLensK2: { value: 0 },
     uGrey: { value: 0 },
   },
@@ -201,6 +202,7 @@ const LensShader = {
     uniform float uProjA;
     uniform float uSrcTan;
     uniform float uLensK1;
+    uniform bool uFlightLens;
     uniform float uLensK2;
     uniform float uGrey;
     uniform vec2 uResolution;
@@ -241,9 +243,8 @@ const LensShader = {
       //    edges, so the horizon bows harder and harder the further out it runs. The angle off
       //    axis is theta(rho) = atan(k rho) + a max(rho - r0, 0)^2; the scene was rendered
       //    rectilinear and wider, so its point for that angle is tan(theta) / tan(half fov).
-      float kSum = abs(uLensK1) + abs(uLensK2);
       vec2 psBarrel;
-      if (kSum > 0.0001) {
+      if (uFlightLens) {
         psBarrel = p * (1.0 + uLensK1 * r2 + uLensK2 * r2 * r2) / max(1e-4, 1.0 + uLensK1 + uLensK2);
       } else {
         psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
@@ -1116,6 +1117,7 @@ export class LensPipeline {
     this.flightLensK2 = active ? THREE.MathUtils.clamp(k2, 0, 0.85) : 0;
     const u = this.lensPass.uniforms;
     u.uLensK1.value = this.flightLensK1;
+    u.uFlightLens.value = active;
     u.uLensK2.value = this.flightLensK2;
   }
 
@@ -1229,6 +1231,7 @@ export class LensPipeline {
       this.canopyPass.enabled = false;
       this.lensPass.uniforms.uProj.value = 0;
       this.lensPass.uniforms.uLensK1.value = 0;
+      this.lensPass.uniforms.uFlightLens.value = false;
       this.lensPass.uniforms.uLensK2.value = 0;
       this.flightLensActive = false;
       this.flightLensK1 = 0;

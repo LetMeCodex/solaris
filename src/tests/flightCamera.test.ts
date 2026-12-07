@@ -479,6 +479,53 @@ describe('FlightCameraController overhaul invariants', () => {
     }
   });
 
+  it('keeps a moving orbital jet in shot at multiple world scales and during fly-by entry and exit', () => {
+    for (const kmPerUnit of [KM_PER_UNIT_EARTH, 1e6]) {
+      const upm = 0.001 / kmPerUnit;
+      const ctx = makeBaseContext({
+        kmPerUnit, upm, airDensity: 0, speedMps: 7800, nearestCenter: null, hasHorizon: false,
+        jetVelocity: new THREE.Vector3(0, 0, -7800 * upm),
+      });
+      const cam = new FlightCameraController();
+      cam.resetToPose(ctx.jetPosition, ctx.jetQuaternion, ctx.planetUp);
+      cam.update(ctx);
+      const sight = new THREE.Vector3();
+      const inverse = new THREE.Quaternion();
+      for (const view of ['flyby', 'chase'] as const) {
+        cam.setView(view, ctx.jetPosition, ctx.jetQuaternion, upm);
+        for (let i = 0; i < 240; i++) {
+          ctx.jetPosition.addScaledVector(ctx.jetVelocity, ctx.dt);
+          ctx.timeSec += ctx.dt;
+          const st = cam.update(ctx);
+          sight.subVectors(ctx.jetPosition, st.worldPosition).divideScalar(upm);
+          expect(sight.length()).toBeLessThan(150);
+          if (view === 'flyby' && !cam.isTransitioning) {
+            sight.applyQuaternion(inverse.copy(st.quaternion).invert());
+            const halfHeight = -sight.z * Math.tan(THREE.MathUtils.degToRad(st.displayedFovDeg / 2));
+            expect(Math.abs(sight.x)).toBeLessThan(halfHeight * ctx.aspect * 0.65);
+            expect(Math.abs(sight.y)).toBeLessThan(halfHeight * 0.65);
+          }
+        }
+      }
+    }
+  });
+
+  it('starts interrupted blends from the displayed lens and fly-by weight', () => {
+    const ctx = makeBaseContext();
+    const cam = new FlightCameraController();
+    cam.resetToPose(ctx.jetPosition, ctx.jetQuaternion, ctx.planetUp);
+    cam.update(ctx);
+    for (const view of ['flyby', 'gopro', 'cockpit', 'chase'] as const) {
+      const { lensK1, lensK2, flybyWeight } = cam.state;
+      cam.setView(view, ctx.jetPosition, ctx.jetQuaternion, ctx.upm);
+      const next = cam.update({ ...ctx, dt: 0 });
+      expect(next.lensK1).toBeCloseTo(lensK1, 9);
+      expect(next.lensK2).toBeCloseTo(lensK2, 9);
+      expect(next.flybyWeight).toBeCloseTo(flybyWeight, 9);
+      for (let i = 0; i < 12; i++) cam.update(ctx);
+    }
+  });
+
   it('classifies CarX fly-by maneuver situations deterministically & preserves LOS terrain clearance', () => {
     const dt = 1 / 60;
     const runPass = (cobraT: number, ratesZ: number): { sit: string; minAglM: number; maxStepDeg: number } => {

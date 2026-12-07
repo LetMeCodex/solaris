@@ -519,7 +519,7 @@ function mulberry32(seed: number): () => number {
 }
 
 interface TransitionSnapshot {
-  fromView: JetView;
+  fromFlybyWeight: number;
   toView: JetView;
   elapsedSec: number;
   durationSec: number;
@@ -531,8 +531,8 @@ interface TransitionSnapshot {
   fromLocalPos: THREE.Vector3;
   fromLocalVel: THREE.Vector3;
   fromLocalQuat: THREE.Quaternion;
-  fromWorldPos: THREE.Vector3;
-  fromWorldVel: THREE.Vector3;
+  fromOffset: THREE.Vector3;
+  fromOffsetVel: THREE.Vector3;
   fromWorldQuat: THREE.Quaternion;
   fromPreWarpFov: number;
   fromDisplayedFov: number;
@@ -590,7 +590,7 @@ export class FlightCameraController {
 
   private transition: TransitionSnapshot | null = null;
   private readonly trSlot: TransitionSnapshot = {
-    fromView: 'chase',
+    fromFlybyWeight: 0,
     toView: 'chase',
     elapsedSec: 0,
     durationSec: 0.5,
@@ -602,8 +602,8 @@ export class FlightCameraController {
     fromLocalPos: new THREE.Vector3(),
     fromLocalVel: new THREE.Vector3(),
     fromLocalQuat: new THREE.Quaternion(),
-    fromWorldPos: new THREE.Vector3(),
-    fromWorldVel: new THREE.Vector3(),
+    fromOffset: new THREE.Vector3(),
+    fromOffsetVel: new THREE.Vector3(),
     fromWorldQuat: new THREE.Quaternion(),
     fromPreWarpFov: 67,
     fromDisplayedFov: 53.5,
@@ -654,16 +654,16 @@ export class FlightCameraController {
   private fovBoostNow = 1;
 
   // Displayed velocity trackers for C1 interrupted transitions
-  private prevDisplayedWorldPos = new THREE.Vector3();
+  private prevDisplayedOffset = new THREE.Vector3();
   private prevDisplayedLocalPos = new THREE.Vector3();
   private prevDisplayedDispFov = 53.5;
   private hasPrevDisplayed = false;
-  private curWorldVel = new THREE.Vector3();
+  private curOffsetVel = new THREE.Vector3();
   private curLocalVel = new THREE.Vector3();
   private curDispFovVel = 0;
-  private destWorldVel = new THREE.Vector3();
+  private destOffsetVel = new THREE.Vector3();
   private destLocalVel = new THREE.Vector3();
-  private prevDestWorldPos = new THREE.Vector3();
+  private prevDestOffset = new THREE.Vector3();
   private prevDestLocalPos = new THREE.Vector3();
   private hasPrevDest = false;
 
@@ -676,14 +676,16 @@ export class FlightCameraController {
   private flybyBeatNameNow = 'front-quarter-cross';
   private flybyDesiredWorld = new THREE.Vector3();
   private flybyPosWorld = new THREE.Vector3();
-  private flybyVelWorld = new THREE.Vector3();
+  private flybyPreviousJet = new THREE.Vector3();
+  private flybyRelativeVelocity = new THREE.Vector3();
   private flybyAimWorld = new THREE.Vector3();
   private flybyTrackQuat = new THREE.Quaternion();
   private flybyDistM = 48;
+  private flybyCenterFov = 54;
   private flybyValid = false;
   private flybyTrackInit = false;
   private flybySpawnNearCurrent = false;
-  private readonly flybySpawnWorldHint = new THREE.Vector3();
+  private readonly flybySpawnOffset = new THREE.Vector3();
   private flybyTerrainSideSign = 1;
 
   // Continuous polar tangent tracking
@@ -716,6 +718,7 @@ export class FlightCameraController {
   private readonly e1 = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly destLocalPos = new THREE.Vector3();
   private readonly destLocalQuat = new THREE.Quaternion();
+  private readonly chaseHullCenter = new THREE.Vector3();
   private readonly camLocalPosTmp = new THREE.Vector3();
   private readonly camLocalQuatTmp = new THREE.Quaternion();
   private readonly camLocalInvQuatTmp = new THREE.Quaternion();
@@ -766,7 +769,7 @@ export class FlightCameraController {
     this.flybyTrackInit = false;
     this.flybyBeatTimerSec = 0;
     this.flybySitDwellSec = 0;
-    this.flybyVelWorld.set(0, 0, 0);
+    this.flybyRelativeVelocity.set(0, 0, 0);
     this.flybySpawnNearCurrent = false;
     this.goproStableUp.copy(worldUp).normalize();
     this.goproStableUpValid = true;
@@ -774,7 +777,7 @@ export class FlightCameraController {
     this.hasValidState = false;
     this.hasPrevDisplayed = false;
     this.hasPrevDest = false;
-    this.curWorldVel.set(0, 0, 0);
+    this.curOffsetVel.set(0, 0, 0);
     this.curLocalVel.set(0, 0, 0);
     this.curDispFovVel = 0;
     this.pendingCutFrame = true;
@@ -802,10 +805,10 @@ export class FlightCameraController {
     xformQuat(this.chaseTargetQuat);
     xformQuat(this.chaseVelQuat);
     xformQuat(this.flybyTrackQuat);
-    xformPos(this.prevDisplayedWorldPos);
-    xformPos(this.prevDestWorldPos);
-    xformVec(this.curWorldVel);
-    xformVec(this.destWorldVel);
+    xformVec(this.prevDisplayedOffset);
+    xformVec(this.prevDestOffset);
+    xformVec(this.curOffsetVel);
+    xformVec(this.destOffsetVel);
     xformVec(this.chaseVelDir);
     xformVec(this.goproStableUp);
     xformVec(this.prevTanUp);
@@ -820,14 +823,15 @@ export class FlightCameraController {
       xformPos(this.flybyPosWorld);
       xformPos(this.flybyDesiredWorld);
       xformPos(this.flybyAimWorld);
-      xformVec(this.flybyVelWorld);
+      xformPos(this.flybyPreviousJet);
+      xformVec(this.flybyRelativeVelocity);
     }
     if (this.flybySpawnNearCurrent) {
-      xformPos(this.flybySpawnWorldHint);
+      xformVec(this.flybySpawnOffset);
     }
     if (this.transition) {
-      xformPos(this.transition.fromWorldPos);
-      xformVec(this.transition.fromWorldVel);
+      xformVec(this.transition.fromOffset);
+      xformVec(this.transition.fromOffsetVel);
       xformQuat(this.transition.fromWorldQuat);
     }
   }
@@ -893,7 +897,7 @@ export class FlightCameraController {
       this.flybyTrackInit = false;
       this.flybyBeatTimerSec = 0;
       this.flybySpawnNearCurrent = true;
-      this.flybySpawnWorldHint.copy(this.state.worldPosition);
+      this.flybySpawnOffset.subVectors(this.state.worldPosition, jetPos);
     }
 
     const isEyeMorph =
@@ -919,7 +923,7 @@ export class FlightCameraController {
 
     const prevSideSign = curLocalPos.x >= -0.05 ? 1 : -1;
     const tr = this.trSlot;
-    tr.fromView = prevView;
+    tr.fromFlybyWeight = this.state.flybyWeight;
     tr.toView = nextView;
     tr.elapsedSec = 0;
     tr.durationSec = durationSec;
@@ -931,8 +935,8 @@ export class FlightCameraController {
     tr.fromLocalPos.copy(curLocalPos);
     tr.fromLocalVel.copy(this.curLocalVel);
     tr.fromLocalQuat.copy(curLocalQuat);
-    tr.fromWorldPos.copy(this.state.worldPosition);
-    tr.fromWorldVel.copy(this.curWorldVel);
+    tr.fromOffset.subVectors(this.state.worldPosition, jetPos);
+    tr.fromOffsetVel.copy(this.curOffsetVel);
     tr.fromWorldQuat.copy(this.state.quaternion);
     tr.fromPreWarpFov = this.state.preWarpFovDeg;
     tr.fromDisplayedFov = this.state.displayedFovDeg;
@@ -1064,18 +1068,19 @@ export class FlightCameraController {
     const safeUpm = Math.max(1e-12, ctx.upm);
     this.destLocalPos.subVectors(this.modePos, ctx.jetPosition).divideScalar(safeUpm).applyQuaternion(qInv);
     this.destLocalQuat.copy(qInv).multiply(this.modeQuat).normalize();
+    const destOffset = this.v8.subVectors(this.modePos, ctx.jetPosition);
     if (this.hasPrevDest && dt > 1e-4) {
-      this.destWorldVel.subVectors(this.modePos, this.prevDestWorldPos).divideScalar(dt);
+      this.destOffsetVel.subVectors(destOffset, this.prevDestOffset).divideScalar(dt);
       this.destLocalVel.subVectors(this.destLocalPos, this.prevDestLocalPos).divideScalar(dt);
       const maxLin = 2800 * ctx.upm;
-      if (this.destWorldVel.lengthSq() > maxLin * maxLin) this.destWorldVel.setLength(maxLin);
+      if (this.destOffsetVel.lengthSq() > maxLin * maxLin) this.destOffsetVel.setLength(maxLin);
       const maxLoc = 45;
       if (this.destLocalVel.lengthSq() > maxLoc * maxLoc) this.destLocalVel.setLength(maxLoc);
     } else {
-      this.destWorldVel.copy(ctx.jetVelocity);
+      this.destOffsetVel.set(0, 0, 0);
       this.destLocalVel.set(0, 0, 0);
     }
-    this.prevDestWorldPos.copy(this.modePos);
+    this.prevDestOffset.copy(destOffset);
     this.prevDestLocalPos.copy(this.destLocalPos);
     this.hasPrevDest = true;
 
@@ -1094,17 +1099,10 @@ export class FlightCameraController {
       const destHudW = this.hudGlassWeightForView(tr.toView);
       const destExtW = this.externalHudWeightForView(tr.toView);
 
-      this.evalWeightsForView(tr.fromView, this.lensWeights);
-      const wFromChase = this.lensWeights.chase;
-      const wFromCockpit = this.lensWeights.cockpit;
-      const wFromGopro = this.lensWeights.gopro;
-      const wFromFlyby = this.lensWeights.flyby;
       this.evalWeightsForView(tr.toView, this.lensWeights);
-      this.lensWeights.chase = THREE.MathUtils.lerp(wFromChase, this.lensWeights.chase, s);
-      this.lensWeights.cockpit = THREE.MathUtils.lerp(wFromCockpit, this.lensWeights.cockpit, s);
-      this.lensWeights.gopro = THREE.MathUtils.lerp(wFromGopro, this.lensWeights.gopro, s);
-      this.lensWeights.flyby = THREE.MathUtils.lerp(wFromFlyby, this.lensWeights.flyby, s);
       computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, this.flybyDistM, this.curLensParams);
+      this.curLensParams.k1 = THREE.MathUtils.lerp(tr.fromLensK1, this.curLensParams.k1, s);
+      this.curLensParams.k2 = THREE.MathUtils.lerp(tr.fromLensK2, this.curLensParams.k2, s);
 
       // Hermite scalar coefficients for C1 start + end velocity preservation
       const t2 = rawT * rawT;
@@ -1139,7 +1137,7 @@ export class FlightCameraController {
         // World-space Hermite sweep (flyby <-> chase / cockpit / gopro) with radial or hull clearance
         if (tr.isRadialApproach) {
           // Far flyby -> chase: smooth exponential radial approach sweeping outside wingspan radius
-          const relStart = this.v6.subVectors(tr.fromWorldPos, ctx.jetPosition);
+          const relStart = this.v6.copy(tr.fromOffset);
           const relEnd = this.v7.subVectors(this.modePos, ctx.jetPosition);
           const r0 = Math.max(0.1 * ctx.upm, relStart.length());
           const r1 = Math.max(0.1 * ctx.upm, relEnd.length());
@@ -1153,11 +1151,11 @@ export class FlightCameraController {
           const rNow = r0 * Math.exp(s * Math.log(Math.max(1e-4, r1 / r0)));
           this.state.worldPosition.copy(ctx.jetPosition).addScaledVector(dirInterp, rNow);
         } else {
-          this.state.worldPosition.set(0, 0, 0)
-            .addScaledVector(tr.fromWorldPos, h00)
-            .addScaledVector(tr.fromWorldVel, h10 * T)
-            .addScaledVector(this.modePos, h01)
-            .addScaledVector(this.destWorldVel, h11 * T);
+          this.state.worldPosition.copy(ctx.jetPosition)
+            .addScaledVector(tr.fromOffset, h00)
+            .addScaledVector(tr.fromOffsetVel, h10 * T)
+            .addScaledVector(this.prevDestOffset, h01)
+            .addScaledVector(this.destOffsetVel, h11 * T);
 
           if (tr.isCanopyEnter) {
             // Final approach arches cleanly over canopy glass/shoulder
@@ -1195,7 +1193,7 @@ export class FlightCameraController {
       this.state.goproWeight = THREE.MathUtils.lerp(tr.fromGoproWeight, destGopW, s);
       this.state.hudGlassWeight = THREE.MathUtils.lerp(tr.fromHudGlassWeight, destHudW, s);
       this.state.externalHudWeight = THREE.MathUtils.lerp(tr.fromExternalHudWeight, destExtW, s);
-      this.state.flybyWeight = this.lensWeights.flyby;
+      this.state.flybyWeight = THREE.MathUtils.lerp(tr.fromFlybyWeight, this.lensWeights.flyby, s);
 
       if (rawT >= 1) this.transition = null;
     } else {
@@ -1212,20 +1210,21 @@ export class FlightCameraController {
     this.enforceTerrainClearance(ctx, env);
 
     // Update current displayed velocities for any subsequent interruption
-    const nowLocal = this.v7.subVectors(this.state.worldPosition, ctx.jetPosition).divideScalar(safeUpm).applyQuaternion(qInv);
+    const displayedOffset = this.v8.subVectors(this.state.worldPosition, ctx.jetPosition);
+    const nowLocal = this.v7.copy(displayedOffset).divideScalar(safeUpm).applyQuaternion(qInv);
     if (this.hasPrevDisplayed && dt > 1e-4) {
-      this.curWorldVel.subVectors(this.state.worldPosition, this.prevDisplayedWorldPos).divideScalar(dt);
+      this.curOffsetVel.subVectors(displayedOffset, this.prevDisplayedOffset).divideScalar(dt);
       this.curLocalVel.subVectors(nowLocal, this.prevDisplayedLocalPos).divideScalar(dt);
       const maxW = 2800 * ctx.upm;
-      if (this.curWorldVel.lengthSq() > maxW * maxW) this.curWorldVel.setLength(maxW);
+      if (this.curOffsetVel.lengthSq() > maxW * maxW) this.curOffsetVel.setLength(maxW);
       if (this.curLocalVel.lengthSq() > 2500) this.curLocalVel.setLength(50);
       this.curDispFovVel = THREE.MathUtils.clamp((this.state.displayedFovDeg - this.prevDisplayedDispFov) / dt, -140, 140);
     } else {
-      this.curWorldVel.copy(ctx.jetVelocity);
+      this.curOffsetVel.set(0, 0, 0);
       this.curLocalVel.set(0, 0, 0);
       this.curDispFovVel = 0;
     }
-    this.prevDisplayedWorldPos.copy(this.state.worldPosition);
+    this.prevDisplayedOffset.copy(displayedOffset);
     this.prevDisplayedLocalPos.copy(nowLocal);
     this.prevDisplayedDispFov = this.state.displayedFovDeg;
     this.hasPrevDisplayed = true;
@@ -1480,8 +1479,8 @@ export class FlightCameraController {
     const baseArmM = THREE.MathUtils.clamp(Math.max(spanFitDist, minTailDist), 12.0, 68.0) * userZoom;
 
     const jetInvQuat = this.q3.copy(ctx.jetQuaternion).invert();
-    const centerY = env.centerLocal[1];
-    const centerZ = env.centerLocal[2];
+    const hullCenter = this.chaseHullCenter.fromArray(env.centerLocal).applyQuaternion(ctx.jetQuaternion)
+      .multiplyScalar(ctx.upm).add(ctx.jetPosition);
 
     // Decoupled chase position (orbit around aircraft center in chase frame) + independent aim-target look
     // More positive aimUpM pitches camera up (lowering aircraft on screen); smaller/negative aimUpM lifts aircraft up.
@@ -1493,7 +1492,7 @@ export class FlightCameraController {
       armScale: number,
     ): void => {
       const armDist = baseArmM * pullScale * armScale;
-      const elevOffsetM = armDist * 0.21 + liftShiftM;
+      const elevOffsetM = armDist * 0.21;
 
       // Orbit yaw & pitch move the chase arm in the chase frame without fighting aim framing
       this.e1.set(orbitPitch - 0.04 * cobraFrac, orbitYaw, 0, 'YXZ');
@@ -1501,20 +1500,20 @@ export class FlightCameraController {
       const armFrame = this.q4.copy(this.chaseQuat).multiply(this.q1).normalize();
 
       const camOffsetWorld = this.v1
-        .set(this.chaseLeadX + sideShiftM, centerY + elevOffsetM + this.chaseLeadY, centerZ + armDist)
+        .set(this.chaseLeadX + sideShiftM, elevOffsetM + this.chaseLeadY, armDist)
         .applyQuaternion(armFrame)
         .multiplyScalar(ctx.upm);
-      outPos.copy(ctx.jetPosition).add(camOffsetWorld);
+      outPos.copy(hullCenter).add(camOffsetWorld).addScaledVector(ctx.planetUp, liftShiftM * ctx.upm);
 
       const aimTargetWorld = this.v2
-        .set(this.chaseLeadX, centerY + aimUpOffsetM + this.chaseLeadY, centerZ)
+        .set(this.chaseLeadX, aimUpOffsetM + this.chaseLeadY, 0)
         .applyQuaternion(this.chaseQuat)
         .multiplyScalar(ctx.upm)
-        .add(ctx.jetPosition);
+        .add(hullCenter);
 
       // Compute camera orientation looking from outPos -> aimTargetWorld while preserving armFrame's roll/up
       const camDir = this.v3.subVectors(aimTargetWorld, outPos);
-      if (camDir.lengthSq() > 1e-12) camDir.normalize();
+      if (camDir.lengthSq() > (0.001 * ctx.upm) ** 2) camDir.normalize();
       else camDir.set(0, 0, -1).applyQuaternion(armFrame);
       const armUp = this.v5.set(0, 1, 0).applyQuaternion(armFrame).normalize();
       this.m1.lookAt(this.v6.set(0, 0, 0), camDir, armUp);
@@ -1660,9 +1659,10 @@ export class FlightCameraController {
     if (edgeViolation || metrics.widthFrac > maxSpanTarget) {
       const ratioW = metrics.widthFrac / Math.max(0.25, safeAspect < 1.1 ? 0.56 : 0.51);
       const hudBump = metrics.hudOverlap > 0.008 ? 1 + Math.min(0.22, metrics.hudOverlap * 2.2) : 1;
+      const sideOrTopBump = 1 + 2 * Math.max(0, 0.06 - metrics.minSx, metrics.maxSx - 0.94, 0.11 - metrics.minSy);
       const bottomBump = metrics.maxSy > 0.925 ? 1 + (metrics.maxSy - 0.90) * 1.6 : 1;
       targetPull = THREE.MathUtils.clamp(
-        this.chaseSafetyPullSmooth * Math.max(ratioW, hudBump, bottomBump, metrics.behindCamera ? 1.35 : 1.0),
+        this.chaseSafetyPullSmooth * Math.max(ratioW, hudBump, sideOrTopBump, bottomBump, metrics.behindCamera ? 1.35 : 1.0),
         0.85,
         2.2,
       );
@@ -1747,6 +1747,14 @@ export class FlightCameraController {
     outQuat: THREE.Quaternion,
   ): void {
     const upm = Math.max(1e-12, ctx.upm);
+    const firstShotFrame = !this.flybyValid;
+    // Carry the rig with the aircraft before springing toward the next shot offset.
+    if (this.flybyValid) {
+      const jetTravel = this.v6.subVectors(ctx.jetPosition, this.flybyPreviousJet);
+      this.flybyPosWorld.add(jetTravel);
+      this.flybyAimWorld.add(jetTravel);
+    }
+    this.flybyPreviousJet.copy(ctx.jetPosition);
     const velWorldMps = this.v1.copy(ctx.jetVelocity).divideScalar(upm);
     const spdMps = velWorldMps.length();
     const fwd = spdMps > 8
@@ -1780,10 +1788,10 @@ export class FlightCameraController {
 
       if (!this.flybyValid && this.flybySpawnNearCurrent) {
         // Spawn initial drone position smoothly near active camera to keep mode transition continuous!
-        this.flybyPosWorld.copy(this.flybySpawnWorldHint);
+        this.flybyPosWorld.copy(ctx.jetPosition).add(this.flybySpawnOffset);
         const rel = this.v6.subVectors(this.flybyPosWorld, ctx.jetPosition);
         this.flybySideSign = rel.dot(right) >= 0 ? 1 : -1;
-        this.flybyVelWorld.copy(ctx.jetVelocity).multiplyScalar(0.85);
+        this.flybyRelativeVelocity.set(0, 0, 0);
         this.flybySpawnNearCurrent = false;
         this.flybyValid = true;
       } else if (!this.flybyValid) {
@@ -1792,7 +1800,7 @@ export class FlightCameraController {
           .addScaledVector(fwd, initDistUnits * 1.15)
           .addScaledVector(right, this.flybySideSign * initDistUnits * 0.72)
           .addScaledVector(up, initDistUnits * 0.28);
-        this.flybyVelWorld.copy(ctx.jetVelocity).multiplyScalar(0.55);
+        this.flybyRelativeVelocity.set(0, 0, 0);
         this.flybyValid = true;
       }
     }
@@ -1918,7 +1926,7 @@ export class FlightCameraController {
     const vRelMps = Math.abs(1 - velRatio) * spdMps;
     const minSafeMiss = Math.max(minMissForSlewM * 0.72, Math.min(68, vRelMps / 1.35));
     if (Math.hypot(sideM, upM) < minSafeMiss && aheadM < 12 && aheadM > -12) {
-      sideM = side * Math.sqrt(Math.max(100, minSafeMiss * minSafeMiss - upM * upM));
+      sideM = (Math.sign(sideM) || side) * Math.sqrt(Math.max(100, minSafeMiss * minSafeMiss - upM * upM));
     }
 
     // Compute desired world waypoint around live jet
@@ -1950,12 +1958,13 @@ export class FlightCameraController {
     }
 
     // Decoupled spring-damper drone motion with feed-forward velocity
-    const ffVel = this.v6.copy(ctx.jetVelocity).multiplyScalar(velRatio);
+    const driftMps = THREE.MathUtils.clamp((velRatio - 1) * spdMps, -18, 18);
+    const ffVel = this.v6.copy(fwd).multiplyScalar(driftMps * upm);
     const posErr = this.v7.subVectors(this.flybyDesiredWorld, this.flybyPosWorld);
     const omegaPos = 3.2;
-    const accel = posErr.multiplyScalar(omegaPos * omegaPos).addScaledVector(this.v8.subVectors(ffVel, this.flybyVelWorld), 2 * omegaPos * 0.92);
-    this.flybyVelWorld.addScaledVector(accel, dt);
-    this.flybyPosWorld.addScaledVector(this.flybyVelWorld, dt);
+    const accel = posErr.multiplyScalar(omegaPos * omegaPos).addScaledVector(this.v8.subVectors(ffVel, this.flybyRelativeVelocity), 2 * omegaPos * 0.92);
+    this.flybyRelativeVelocity.addScaledVector(accel, dt);
+    this.flybyPosWorld.addScaledVector(this.flybyRelativeVelocity, dt);
 
     // Ensure final flybyPosWorld never dives inside wingspan hull radius of the jet itself
     const relJet = this.v7.subVectors(this.flybyPosWorld, ctx.jetPosition);
@@ -1969,7 +1978,9 @@ export class FlightCameraController {
     outPos.copy(this.flybyPosWorld);
 
     // Decoupled predictive aim point (gives leading space in frame + crisp tracking)
-    const desiredAim = this.v6.copy(ctx.jetPosition).addScaledVector(velWorldMps, aimLeadSec * upm);
+    const leadLimitM = Math.min(env.lengthM * 0.45, this.flybyDistM * 0.16);
+    const leadM = THREE.MathUtils.clamp(spdMps * aimLeadSec, -leadLimitM, leadLimitM);
+    const desiredAim = this.v6.copy(ctx.jetPosition).addScaledVector(fwd, leadM * upm);
     if (!this.flybyTrackInit) {
       this.flybyAimWorld.copy(desiredAim);
     } else {
@@ -1977,7 +1988,7 @@ export class FlightCameraController {
     }
 
     const lookFwd = this.v7.subVectors(this.flybyAimWorld, outPos);
-    if (lookFwd.lengthSq() > 1e-12) lookFwd.normalize();
+    if (lookFwd.lengthSq() > (0.001 * upm) ** 2) lookFwd.normalize();
     else lookFwd.copy(fwd);
 
     // Horizon-consistent planet up + tasteful <= 14° Dutch roll cant
@@ -2007,7 +2018,9 @@ export class FlightCameraController {
     this.evalWeightsForView('flyby', this.lensWeights);
     computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, this.flybyDistM, this.curLensParams);
 
-    this.modeDispFov = computeResponsiveFovDeg(desiredCenterFov, 1, ctx.aspect, 76);
+    this.flybyCenterFov = firstShotFrame ? desiredCenterFov :
+      THREE.MathUtils.lerp(this.flybyCenterFov, desiredCenterFov, expBlend(dt, 0.22));
+    this.modeDispFov = computeResponsiveFovDeg(this.flybyCenterFov, 1, ctx.aspect, 76);
     this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.curLensParams.k1, this.curLensParams.k2, 104);
   }
 
