@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { JetAirframeId, JetHeadOffset, JetView } from './JetTelemetry';
+import { PilotHeadMotion, type PilotHeadPose } from './PilotHeadMotion';
 import {
   computeRectangularLensParams,
   loadSavedFlightLensStyle,
@@ -147,6 +148,8 @@ export interface FlightCameraUpdateContext {
   chaseZoomScale?: number;
   airframeEnvelope?: AirframeEnvelope;
   gearDown?: boolean;
+  onGround?: boolean;
+  cloudInside?: number;
   flightLensStyle?: FlightLensStyle;
   reducedMotion?: boolean;
   hudExclusions?: readonly HudSafeRect[];
@@ -736,6 +739,19 @@ export class FlightCameraController {
     behindCamera: false,
   };
   private readonly scratchPair: [number, number] = [0, 0];
+  private readonly pilotHead = new PilotHeadMotion();
+  private pilotHeadPose: PilotHeadPose = this.pilotHead.step({
+    bankRad: 0,
+    rollRate: 0,
+    pitchRate: 0,
+    gLoad: 1,
+    buffet: 0,
+    onGround: false,
+    cloudInside: 0,
+    dt: 0,
+  });
+  private readonly pilotBankRight = new THREE.Vector3();
+  private readonly pilotBankUp = new THREE.Vector3();
 
   public resetToPose(jetPos: THREE.Vector3, jetQuat: THREE.Quaternion, worldUp: THREE.Vector3): void {
     this.headQuat.copy(jetQuat);
@@ -749,6 +765,7 @@ export class FlightCameraController {
     this.headDropVel = 0;
     this.lonShiftNow = 0;
     this.aosSwayNow = 0;
+    this.pilotHead.reset();
     this.chaseSafetyPullSmooth = 1;
     this.chaseSafetyPullVel = 0;
     this.chaseAimUpRadSmooth = -0.105;
@@ -1058,6 +1075,27 @@ export class FlightCameraController {
     const headTau = THREE.MathUtils.lerp(0.048, 0.014, lagStiffening);
     this.headQuat.slerp(ctx.jetQuaternion, expBlend(dt, headTau)).normalize();
 
+    // Biological pilot eye & vestibular head kinematics for cockpit / GoPro views (zero GC)
+    let bankRad = 0;
+    if (ctx.hasHorizon) {
+      this.pilotBankRight.set(1, 0, 0).applyQuaternion(ctx.jetQuaternion);
+      this.pilotBankUp.set(0, 1, 0).applyQuaternion(ctx.jetQuaternion);
+      bankRad = Math.atan2(-this.pilotBankRight.dot(ctx.planetUp), this.pilotBankUp.dot(ctx.planetUp));
+    }
+    this.pilotHeadPose = this.pilotHead.step({
+      bankRad,
+      rollRate: -ctx.jetRates.z,
+      pitchRate: ctx.jetRates.x,
+      gLoad: ctx.gLoad,
+      buffet: aeroBuffet,
+      onGround: !!ctx.onGround,
+      cloudInside: ctx.cloudInside ?? 0,
+      dt,
+      speedMps: ctx.speedMps,
+      aoaDeg: ctx.aoaDeg,
+      reducedMotion: ctx.reducedMotion,
+    });
+
     this.stepChaseFilters(dt, ctx);
 
     // 2. Evaluate destination mode pose LIVE
@@ -1332,18 +1370,24 @@ export class FlightCameraController {
       const back = Math.max(0, -Math.cos(this.head.x));
       const tremorX = aeroBuffet > 0.04 ? Math.sin(ctx.timeSec * 51) * aeroBuffet * 0.005 : 0;
       const tremorY = aeroBuffet > 0.04 ? Math.cos(ctx.timeSec * 59) * aeroBuffet * 0.004 : 0;
+      const bio = this.pilotHeadPose;
+      const freeLookActive = ctx.lookDragging || ctx.mouseHeadActive || Math.hypot(ctx.lookTarget.x, ctx.lookTarget.y) > 0.08;
+      const bioGazeScale = freeLookActive ? 0.15 : 1.0;
 
       const lean = this.v1.set(
-        -Math.sin(this.head.x) * 0.095 + this.aosSwayNow + tremorX,
-        -this.headDrop + 0.045 * back + 0.025 * Math.max(0, this.head.y) + tremorY,
-        0.045 * turn - 0.035 * Math.max(0, this.head.y) + this.lonShiftNow,
+        -Math.sin(this.head.x) * 0.095 + this.aosSwayNow * 0.6 + bio.offsetPosLocal.x + tremorX,
+        -this.headDrop * 0.55 + bio.offsetPosLocal.y + 0.045 * back + 0.025 * Math.max(0, this.head.y) + tremorY,
+        0.045 * turn - 0.035 * Math.max(0, this.head.y) + this.lonShiftNow * 0.7 + bio.offsetPosLocal.z,
       );
       this.state.headOffset = { x: lean.x, y: lean.y, z: lean.z };
 
       const eyeWorld = this.v2.copy(ctx.eyeLocal).add(lean).applyQuaternion(ctx.jetQuaternion).multiplyScalar(ctx.upm);
       outPos.copy(ctx.jetPosition).add(eyeWorld);
 
-      this.e1.set(this.head.y - this.headDrop * 0.45, this.head.x, -Math.sin(this.head.x) * 0.055, 'YXZ');
+      const bioYaw = -bio.lookYawRad * bioGazeScale;
+      const bioPitch = bio.lookPitchRad * bioGazeScale;
+      const bioRoll = -bio.headRollRad * bioGazeScale;
+      this.e1.set(this.head.y - this.headDrop * 0.32 + bioPitch, this.head.x + bioYaw, -Math.sin(this.head.x) * 0.055 + bioRoll, 'YXZ');
       this.q1.setFromEuler(this.e1);
       outQuat.copy(this.headQuat).multiply(this.q1).normalize();
 
@@ -1374,17 +1418,23 @@ export class FlightCameraController {
 
       const tremorX = aeroBuffet > 0.04 ? Math.sin(ctx.timeSec * 51) * aeroBuffet * 0.0022 : 0;
       const tremorY = aeroBuffet > 0.04 ? Math.cos(ctx.timeSec * 59) * aeroBuffet * 0.0018 : 0;
+      const bio = this.pilotHeadPose;
+      const freeLookActive = ctx.lookDragging || ctx.mouseHeadActive || Math.hypot(ctx.lookTarget.x, ctx.lookTarget.y) > 0.08;
+      const bioGazeScale = freeLookActive ? 0.12 : 0.72;
       const lean = this.v1.set(
-        mountDeltaX - Math.sin(this.head.x) * 0.08 + this.aosSwayNow * 0.65 + tremorX,
-        mountDeltaY - this.headDrop * 0.75 + 0.035 * back + 0.02 * Math.max(0, this.head.y) + tremorY,
-        mountDeltaZ + 0.035 * turn - 0.03 * Math.max(0, this.head.y) + this.lonShiftNow * 0.75,
+        mountDeltaX - Math.sin(this.head.x) * 0.08 + this.aosSwayNow * 0.45 + bio.offsetPosLocal.x * 0.7 + tremorX,
+        mountDeltaY - this.headDrop * 0.45 + bio.offsetPosLocal.y * 0.7 + 0.035 * back + 0.02 * Math.max(0, this.head.y) + tremorY,
+        mountDeltaZ + 0.035 * turn - 0.03 * Math.max(0, this.head.y) + this.lonShiftNow * 0.55 + bio.offsetPosLocal.z * 0.7,
       );
       this.state.headOffset = { x: lean.x, y: lean.y, z: lean.z };
 
       const eyeWorld = this.v2.copy(ctx.eyeLocal).add(lean).applyQuaternion(ctx.jetQuaternion).multiplyScalar(ctx.upm);
       outPos.copy(ctx.jetPosition).add(eyeWorld);
 
-      this.e1.set(this.head.y - this.headDrop * 0.35, this.head.x, -Math.sin(this.head.x) * 0.04, 'YXZ');
+      const bioYaw = -bio.lookYawRad * bioGazeScale;
+      const bioPitch = bio.lookPitchRad * bioGazeScale;
+      const bioRoll = this.goproRollMode === 'horizon-lock' ? 0 : -bio.headRollRad * bioGazeScale;
+      this.e1.set(this.head.y - this.headDrop * 0.25 + bioPitch, this.head.x + bioYaw, -Math.sin(this.head.x) * 0.04 + bioRoll, 'YXZ');
       this.q1.setFromEuler(this.e1);
       if (this.goproRollMode === 'horizon-lock' && ctx.hasHorizon) {
         const camFwd = this.v3.set(0, 0, -1).applyQuaternion(this.headQuat).normalize();

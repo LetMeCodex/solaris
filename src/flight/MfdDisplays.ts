@@ -31,8 +31,9 @@ import { formatAltitudeMeters, resolveAltitudeTelemetry } from './TacticalHud';
 const RES = 2048;
 const S = 1024;
 const PFD_FOV = 58;
-const STANDBY_W = 1024;
-const STANDBY_H = 512;
+const STANDBY_W = 2048;
+const STANDBY_H = 1024;
+const STANDBY_SCALE = 2;
 
 const MINT = '#58ffaa';
 const MINT_DIM = 'rgba(88, 255, 170, 0.56)';
@@ -120,8 +121,8 @@ void main() {
   vec2 d = screenUv - 0.5;
   float vig = 1.0 - dot(d, d) * 0.24;
   col *= vig;
-  // Crisp high-contrast military OLED emissive symbology
-  vec3 symLin = srgbToLinear(sym.rgb) * 1.48;
+  // Crisp high-contrast 8K military OLED emissive symbology (razor-sharp even in bright noon sun)
+  vec3 symLin = srgbToLinear(sym.rgb) * 1.88;
   col = mix(col, symLin, sym.a);
   gl_FragColor = vec4(col, 1.0);
 }`;
@@ -133,7 +134,7 @@ vec3 srgbToLinear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
 void main() {
   vec4 tex = texture2D(tStandby, vUv);
   // High-contrast self-luminous anti-glare cockpit instrumentation (zero sunlight washout)
-  vec3 col = srgbToLinear(tex.rgb) * 1.32;
+  vec3 col = srgbToLinear(tex.rgb) * 1.58;
   // Ultra-subtle optical glass bezel shading across each tile
   vec2 tileUv = fract(vUv * vec2(4.0, 2.0)) - 0.5;
   float glassSpec = smoothstep(0.62, 0.0, length(tileUv - vec2(-0.18, -0.22))) * 0.012;
@@ -150,12 +151,20 @@ function pageModeValue(page: MfdPage): number {
 }
 
 export class MfdDisplays {
+  private static activeInstance: MfdDisplays | null = null;
+
   public readonly texture: THREE.CanvasTexture;
   private canvas = document.createElement('canvas');
   private ctx: CanvasRenderingContext2D;
   private last = -1;
 
-  // Dedicated 60 FPS standby instrument & glareshield annunciator atlas (4x2 tiles = 1024x512)
+  // Interactive MFD tactical state (clickable bezel OSBs & Master Caution acknowledge)
+  private radarRangeNm = 80;
+  private radarGridMode: 'grid' | 'map' = 'grid';
+  private masterCautionAck = false;
+  private lastCautionActive = false;
+
+  // Dedicated 60 FPS high-DPI standby instrument & glareshield annunciator atlas (4x2 tiles = 2048x1024)
   private standbyCanvas = document.createElement('canvas');
   private standbyCtx: CanvasRenderingContext2D;
   private standbyTex: THREE.CanvasTexture;
@@ -230,6 +239,29 @@ export class MfdDisplays {
       fragmentShader: screenFrag,
     });
     this.screenMat.name = 'dynamic_mfd_live';
+    MfdDisplays.activeInstance = this;
+  }
+
+  public static getActive(): MfdDisplays | null {
+    return MfdDisplays.activeInstance;
+  }
+
+  /** Acknowledge & clear blinking Master Caution annunciator until a new caution event triggers. */
+  public acknowledgeMasterCaution(): void {
+    this.masterCautionAck = true;
+    this.lastStandby = -1;
+  }
+
+  public isMasterCautionAcknowledged(): boolean {
+    return this.masterCautionAck;
+  }
+
+  public getRadarRangeNm(): number {
+    return this.radarRangeNm;
+  }
+
+  public getRadarGridMode(): 'grid' | 'map' {
+    return this.radarGridMode;
   }
 
   public getPages(): MfdPageMap {
@@ -272,12 +304,27 @@ export class MfdDisplays {
     for (const slot of SLOTS) {
       const r = SLOT_RECTS[slot];
       if (ax < r.x - 10 || ax > r.x + r.w + 10 || ay < r.y - 10 || ay > r.y + r.h + 10) continue;
+      // Bottom bezel tab bar: PFD | FCS | ENG | NAV
       if (ay >= r.y + r.h - TAB_BAR_H - 8) {
         const idx = clamp(Math.floor(((ax - r.x) / r.w) * PAGE_ORDER.length), 0, PAGE_ORDER.length - 1);
         this.setSlotPage(slot, PAGE_ORDER[idx]);
-      } else {
-        this.cycleSlot(slot);
+        return true;
       }
+      // Left bezel Option Select Buttons (OSBs) on NAV/RDR screen: range + / - / grid toggle
+      if (this.pages[slot] === 'NAV' && ax <= r.x + 34 && ay >= r.y + 38 && ay <= r.y + r.h - TAB_BAR_H - 12) {
+        const relY = (ay - (r.y + 38)) / Math.max(1, r.h - TAB_BAR_H - 50);
+        if (relY < 0.34) {
+          this.radarRangeNm = this.radarRangeNm >= 160 ? 20 : this.radarRangeNm * 2;
+        } else if (relY < 0.67) {
+          this.radarRangeNm = this.radarRangeNm <= 20 ? 160 : this.radarRangeNm / 2;
+        } else {
+          this.radarGridMode = this.radarGridMode === 'grid' ? 'map' : 'grid';
+        }
+        this.forceAllDirty = true;
+        this.last = -1;
+        return true;
+      }
+      this.cycleSlot(slot);
       return true;
     }
     return false;
@@ -359,6 +406,9 @@ export class MfdDisplays {
   }
 
   public dispose(): void {
+    if (MfdDisplays.activeInstance === this) {
+      MfdDisplays.activeInstance = null;
+    }
     this.meshes = [];
     this.standbyAttached = false;
     this.pfdTarget.dispose();
@@ -505,10 +555,16 @@ export class MfdDisplays {
 
     this.drawBezelTabs(c, r, page);
 
-    // Outer display bezel border
+    // Outer display bezel border + tactile Option Select Button (OSB) bezel pips along left/right/top
     c.strokeStyle = MINT_DIM;
     c.lineWidth = 1.5;
     c.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+    c.fillStyle = 'rgba(88, 255, 170, 0.36)';
+    for (let i = 0; i < 4; i++) {
+      const py = r.y + 52 + i * ((r.h - TAB_BAR_H - 92) / 3);
+      c.fillRect(r.x + 2, py - 5, 4, 10);
+      c.fillRect(r.x + r.w - 6, py - 5, 4, 10);
+    }
     c.restore();
   }
 
@@ -742,10 +798,10 @@ export class MfdDisplays {
     c.fillStyle = MINT;
     c.font = `600 11px ${MONO}`;
     c.textAlign = 'left';
-    c.fillText(`TGT ${t.target.toUpperCase()} · ${formatDistance(t.targetDistKm)}`, r.x + 8, r.y + r.h - 10);
+    c.fillText(`TGT ${(t.target ?? '').toUpperCase()} · ${formatDistance(t.targetDistKm)}`, r.x + 8, r.y + r.h - 10);
     c.textAlign = 'right';
     c.fillStyle = t.gearDown ? AMBER : MINT_DIM;
-    c.fillText(t.gearDown ? 'GEAR DN · APPROACH' : t.nearest.toUpperCase(), r.x + r.w - 8, r.y + r.h - 10);
+    c.fillText(t.gearDown ? 'GEAR DN · APPROACH' : (t.nearest ?? '').toUpperCase(), r.x + r.w - 8, r.y + r.h - 10);
   }
 
   // ===========================================================================
@@ -1221,13 +1277,13 @@ export class MfdDisplays {
     c.textAlign = 'left';
     c.fillStyle = MINT_DIM;
     c.font = `600 11px ${MONO}`;
-    c.fillText(`TIER ${t.speedTier.toUpperCase()}`, r.x + pad, r.y + r.h - 10);
+    c.fillText(`TIER ${(t.speedTier ?? 'aero').toUpperCase()}`, r.x + pad, r.y + r.h - 10);
     c.textAlign = 'right';
-    c.fillText(`${t.weather.toUpperCase()} · ${t.airWorld.toUpperCase()}`, r.x + r.w - pad, r.y + r.h - 10);
+    c.fillText(`${(t.weather ?? 'clear').toUpperCase()} · ${(t.airWorld ?? 'earth').toUpperCase()}`, r.x + r.w - pad, r.y + r.h - 10);
   }
 
   // ===========================================================================
-  // PAGE 4: NAV (Moving Map Underlay + Tactical PPI Compass + Intercept Vector)
+  // PAGE 4: NAV / RDR (Tactical Emerald Radar Grid + Moving Map + PPI Compass + Intercept)
   // ===========================================================================
   private drawNavPage(c: CanvasRenderingContext2D, r: MfdRect, t: JetTelemetry): void {
     // Scrim bands top and bottom, leaving center transparent for tNav 3D map
@@ -1239,17 +1295,67 @@ export class MfdDisplays {
     const cy = r.y + r.h * 0.56;
     const radius = Math.min(r.w, r.h - 70) * 0.42;
 
-    // Range rings & compass rose
     c.save();
+
+    // Crisp tactical emerald radar grid overlay (Image 3 & Image 4 upper-left radar grid aesthetic)
+    if (this.radarGridMode === 'grid') {
+      const gPadX = 36;
+      const gTop = r.y + 38;
+      const gBot = r.y + r.h - 50;
+      const gW = r.w - gPadX * 2;
+      const gH = gBot - gTop;
+      c.strokeStyle = 'rgba(88, 255, 170, 0.36)';
+      c.lineWidth = 1.4;
+      for (let i = 0; i <= 4; i++) {
+        const gx = r.x + gPadX + (i / 4) * gW;
+        const gy = gTop + (i / 4) * gH;
+        c.beginPath();
+        c.moveTo(gx, gTop);
+        c.lineTo(gx, gBot);
+        c.moveTo(r.x + gPadX, gy);
+        c.lineTo(r.x + gPadX + gW, gy);
+        c.stroke();
+      }
+      // Animated emerald radar azimuth sweep beam
+      const sweepAng = ((t.timeSec * 1.15) % (Math.PI * 2)) - Math.PI * 0.5;
+      c.fillStyle = 'rgba(88, 255, 170, 0.10)';
+      c.beginPath();
+      c.moveTo(cx, cy);
+      c.arc(cx, cy, radius, sweepAng - 0.32, sweepAng);
+      c.closePath();
+      c.fill();
+      c.strokeStyle = 'rgba(130, 255, 195, 0.78)';
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.moveTo(cx, cy);
+      c.lineTo(cx + Math.cos(sweepAng) * radius, cy + Math.sin(sweepAng) * radius);
+      c.stroke();
+    }
+
+    // Left bezel clickable OSB legend (RNG+, RNG-, RDR/MAP)
+    c.font = `700 9px ${MONO}`;
+    c.textAlign = 'left';
+    c.fillStyle = MINT;
+    c.fillText('R+', r.x + 8, r.y + 62);
+    c.fillText('R-', r.x + 8, r.y + 114);
+    c.fillStyle = this.radarGridMode === 'grid' ? CYAN : MINT_DIM;
+    c.fillText(this.radarGridMode === 'grid' ? 'RDR' : 'MAP', r.x + 8, r.y + 166);
+    c.fillStyle = MINT_DIM;
+    c.fillText(`${this.radarRangeNm}N`, r.x + 8, r.y + 216);
+
+    // Range rings & compass rose
     c.strokeStyle = MINT_DIM;
-    c.lineWidth = 1.2;
+    c.lineWidth = 1.3;
     c.beginPath();
     c.arc(cx, cy, radius, 0, Math.PI * 2);
     c.stroke();
 
     c.strokeStyle = GRID_LINE;
     c.beginPath();
-    c.arc(cx, cy, radius * 0.5, 0, Math.PI * 2);
+    c.arc(cx, cy, radius * 0.66, 0, Math.PI * 2);
+    c.stroke();
+    c.beginPath();
+    c.arc(cx, cy, radius * 0.33, 0, Math.PI * 2);
     c.stroke();
 
     const hdgRad = (t.headingDeg * Math.PI) / 180;
@@ -1335,7 +1441,7 @@ export class MfdDisplays {
     c.fillStyle = MINT;
     c.font = `700 13px ${MONO}`;
     c.textAlign = 'left';
-    c.fillText(`NAV · ${t.anchor.toUpperCase()}`, r.x + 10, r.y + 22);
+    c.fillText(`NAV · ${(t.anchor ?? 'earth').toUpperCase()}`, r.x + 10, r.y + 22);
     c.textAlign = 'right';
     c.fillStyle = t.hasHorizon ? MINT : MINT_DIM;
     c.fillText(t.hasHorizon ? `HDG ${String(Math.round(((t.headingDeg % 360) + 360) % 360)).padStart(3, '0')}°` : 'DEEP SPACE', r.x + r.w - 10, r.y + 22);
@@ -1346,7 +1452,7 @@ export class MfdDisplays {
     c.font = `700 11px ${MONO}`;
     c.fillStyle = AMBER;
     c.fillText(
-      `TGT ${t.target.toUpperCase()} · ${formatDistance(t.targetDistKm)} · ${formatEta(t.targetEtaS)}`,
+      `TGT ${(t.target ?? '').toUpperCase()} · ${formatDistance(t.targetDistKm)} · ${formatEta(t.targetEtaS)}`,
       r.x + 10,
       by,
     );
@@ -1354,7 +1460,7 @@ export class MfdDisplays {
       c.fillStyle = CYAN;
       c.font = `600 10px ${MONO}`;
       c.fillText(
-        `WPT ${t.waypoint.name.toUpperCase()} · ${formatDistance(t.waypoint.distKm)} · BRG ${String(Math.round(t.waypoint.bearingDeg)).padStart(3, '0')}°`,
+        `WPT ${(t.waypoint.name ?? '').toUpperCase()} · ${formatDistance(t.waypoint.distKm)} · BRG ${String(Math.round(t.waypoint.bearingDeg)).padStart(3, '0')}°`,
         r.x + 10,
         by + 16,
       );
@@ -1372,7 +1478,7 @@ export class MfdDisplays {
     c.fillStyle = MINT_DIM;
     c.font = `600 10px ${MONO}`;
     c.fillText(`CLS ${formatSpeed(t.closingMps)}`, r.x + r.w - 10, by);
-    c.fillText(t.weather.toUpperCase(), r.x + r.w - 10, by + 16);
+    c.fillText((t.weather ?? 'clear').toUpperCase(), r.x + r.w - 10, by + 16);
   }
 
   // ===========================================================================
@@ -1380,12 +1486,12 @@ export class MfdDisplays {
   // ===========================================================================
   private drawStandbyCluster(t: JetTelemetry, dt: number): void {
     const c = this.standbyCtx;
-    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.setTransform(STANDBY_SCALE, 0, 0, STANDBY_SCALE, 0, 0);
     c.shadowBlur = 0;
     c.lineCap = 'round';
     c.lineJoin = 'round';
     c.fillStyle = '#050a08';
-    c.fillRect(0, 0, STANDBY_W, STANDBY_H);
+    c.fillRect(0, 0, 1024, 512);
 
     // Smooth needle response for engine EGT, VSI and G-load (zero jitter, real-instrument inertia)
     const kFast = 1 - Math.exp(-16 * dt);
@@ -1998,7 +2104,12 @@ export class MfdDisplays {
     const terrain = Boolean(t.airWorld && altInfo.terrainWarning);
     const lowFuel = clamp(t.fuelFrac ?? t.boostEnergy, 0, 1) <= 0.2;
     const masterWarn = Boolean(pullUp || t.spinWarning || t.overGWarning);
-    const masterCaut = Boolean(terrain || t.alphaWarning || lowFuel);
+    const rawCaut = Boolean(terrain || t.alphaWarning || lowFuel);
+    if (rawCaut && !this.lastCautionActive) {
+      this.masterCautionAck = false;
+    }
+    this.lastCautionActive = rawCaut;
+    const masterCaut = rawCaut && !this.masterCautionAck;
 
     const pad = 12;
     const gap = 8;

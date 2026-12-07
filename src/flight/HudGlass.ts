@@ -1,33 +1,39 @@
 import * as THREE from 'three';
-import type { JetTelemetry } from './JetTelemetry';
+import type { JetAirframeId, JetTelemetry } from './JetTelemetry';
 import { formatDistance, formatSpeed } from './worlds';
 import { formatAltitudeMeters, resolveAltitudeTelemetry } from './TacticalHud';
+import { CockpitCanopyArch } from './CockpitCanopyArch';
 
 /**
- * Wide-angle collimated military fighter HUD combiner glass (Saab EP-17 / DCS standard):
- *  - Subtle dichroic optical combiner tint + dark contrast backing so military emerald phosphor
- *    (`#38ff8c`) stays razor-sharp against bright sunlit sky & clouds.
+ * Wide-angle collimated military fighter HUD combiner glass (Image 3, Image 4 & Pin 2 standard):
+ *  - Physical 3D dual vertical dark-metal HUD combiner stanchions framing the combiner glass,
+ *    catching warm golden sunlight on their sun-facing edges (Image 3 & Image 4).
+ *  - Physical amber/gold-rimmed holographic combiner glass bezel gleaming warm gold in direct
+ *    sunlight (Pin 2 & Image 4) + horizontal glowing green optical collimator lens at the base.
+ *  - Sun-adaptive emerald phosphor (`#5cff9e` -> `#c2ffda`) with contrast-preserving dark optical
+ *    halo that dynamically compresses contrast against peak blinding sun glare without washing out.
+ *  - Interactive HUD brightness (`0.3..1.4`) and declutter mode (`full` / `declutter`).
  *  - Collimated pitch ladder, roll bank scale, `-o-` flight path marker (velocity vector),
- *    boresight waterline `-W-`, and gear-down AoA E-bracket with eyepoint parallax.
- *  - Scrolling vertical IAS/Mach left tape, scrolling MSL/AGL right altitude tape, top heading tape,
- *    energy/propulsion telemetry (`α`, `G/PK`, `T/W`, `Ps`, `FUEL`), throttle/AB stage bar,
- *    status pills, and flashing GPWS `PULL UP` double chevron cue.
- *  - Zero per-frame heap allocations in the render loop.
+ *    boresight waterline `-W-`, gear-down AoA E-bracket with eyepoint parallax, scrolling IAS/ALT
+ *    tapes, top heading tape, energy telemetry, and GPWS `PULL UP` double chevron cue.
+ *  - Zero `shadowBlur` calls; zero per-frame heap allocations in `update()`.
  */
 
 const W = 768;
 const H = 864;
 const SCALE = W / 512; // 1.5x logical-to-backing resolution while keeping 512x576 layout space
 
-const PHOSPHOR = '#5cff9e';
-const PHOSPHOR_BRIGHT = '#a6ffc8';
-const PHOSPHOR_MID = 'rgba(116, 255, 172, 0.90)';
-const PHOSPHOR_DIM = 'rgba(92, 255, 158, 0.66)';
+const PHOSPHOR = '#42ff90';
+const PHOSPHOR_BRIGHT = '#a8ffcb';
+const PHOSPHOR_SUN = '#36ff88';
+const PHOSPHOR_MID = 'rgba(104, 255, 168, 0.94)';
+const PHOSPHOR_DIM = 'rgba(84, 255, 152, 0.74)';
 const AMBER = '#ffc44d';
 const CYAN = '#6be8ff';
 const RED = '#ff4d4d';
-const HALO = 'rgba(2, 12, 8, 0.90)';
-const BOX_BG = 'rgba(2, 14, 9, 0.04)';
+const HALO_BASE = 'rgba(2, 12, 8, 0.92)';
+const HALO_SUN = 'rgba(1, 10, 6, 0.99)';
+const BOX_BG = 'rgba(2, 14, 9, 0.05)';
 const MONO = '"JetBrains Mono", ui-monospace, monospace';
 
 const DEG2RAD = Math.PI / 180;
@@ -49,6 +55,8 @@ function wrap360(deg: number): number {
 }
 
 export class HudGlass {
+  private static activeInstance: HudGlass | null = null;
+
   public readonly mesh: THREE.Mesh;
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -57,6 +65,25 @@ export class HudGlass {
   private readonly widthM: number;
   private readonly heightM: number;
   private readonly baseDist: number;
+
+  // Physical 3D HUD hardware children (dual stanchions, amber combiner glass edge, collimator lens)
+  private readonly hardwareGroup: THREE.Group;
+  private readonly amberRimMat: THREE.MeshBasicMaterial;
+  private readonly combinerTintMat: THREE.MeshBasicMaterial;
+  private readonly leftPostRimMat: THREE.MeshBasicMaterial;
+  private readonly rightPostRimMat: THREE.MeshBasicMaterial;
+  private readonly collimatorMat: THREE.MeshBasicMaterial;
+  private readonly hardwareDisposables: Array<{ dispose(): void }> = [];
+
+  // Optional auto-mounted 3D Canopy Arch (skipped cleanly if Phase B mounts one externally)
+  private autoCanopyArch: CockpitCanopyArch | null = null;
+  private autoCanopyArchChecked = false;
+
+  // Interactive HUD display settings (controllable via CockpitControls HUD BRT / DCLTR switches)
+  private brightness = 1.0;
+  private declutter = false;
+  private currentHalo = HALO_BASE;
+
   // Pre-allocated reusable structs for zero-GC 60 FPS draws
   private readonly vecAngles = { dxDeg: 0, dyDeg: 0 };
   private readonly pills: HudPill[] = [
@@ -101,13 +128,234 @@ export class HudGlass {
     this.mesh.renderOrder = 20;
     this.mesh.frustumCulled = false;
     this.baseDist = Math.max(0.2, eye.distanceTo(centre));
+
+    // --- Physical 3D Dual-Post HUD Combiner Hardware (Image 3, Image 4 & Pin 2) ---
+    this.hardwareGroup = new THREE.Group();
+    this.hardwareGroup.name = 'HudCombinerHardware';
+    const track = <T extends { dispose(): void }>(d: T): T => {
+      this.hardwareDisposables.push(d);
+      return d;
+    };
+
+    const postMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0x16191d,
+        roughness: 0.72,
+        metalness: 0.56,
+        envMapIntensity: 0.55,
+      }),
+    );
+
+    this.leftPostRimMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xffd078,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    this.rightPostRimMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xffd078,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+
+    // Dual tapered vertical combiner stanchions flanking left & right of HUD glass
+    const hw = this.widthM * 0.5;
+    const hh = this.heightM * 0.5;
+    const postH = this.heightM * 0.86;
+    const postW = this.widthM * 0.055;
+    const postD = this.widthM * 0.14;
+    const postGeo = track(new THREE.BoxGeometry(postW, postH, postD));
+    const postRimGeo = track(new THREE.BoxGeometry(postW * 0.28, postH * 0.94, postD * 0.24));
+    const baseFootGeo = track(new THREE.BoxGeometry(postW * 1.45, postH * 0.14, postD * 1.45));
+
+    for (const side of [-1, 1] as const) {
+      const xPos = side * (hw + postW * 0.36);
+      const yPos = -hh * 0.16;
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(xPos, yPos, -postD * 0.15);
+      // Slight inward taper at top like real F-16 / Su-30 / Gripen HUD combiner brackets
+      post.rotation.z = side * 0.045;
+
+      const foot = new THREE.Mesh(baseFootGeo, postMat);
+      foot.position.set(xPos, -hh * 0.98, -postD * 0.12);
+
+      // Sunlit golden specular edge strip along outer/inner bevel of each stanchion (Image 3!)
+      const rim = new THREE.Mesh(postRimGeo, side < 0 ? this.leftPostRimMat : this.rightPostRimMat);
+      rim.position.set(xPos - side * postW * 0.48, yPos, postD * 0.36);
+      rim.rotation.z = side * 0.045;
+
+      this.hardwareGroup.add(post, foot, rim);
+    }
+
+    // Subtle physical dichroic emerald-cyan tinted combiner glass pane behind symbology (crystal-clear, never milky!)
+    this.combinerTintMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x45c8a2,
+        transparent: true,
+        opacity: 0.022,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const glassPaneGeo = track(new THREE.PlaneGeometry(this.widthM * 0.97, this.heightM * 0.88));
+    const glassPane = new THREE.Mesh(glassPaneGeo, this.combinerTintMat);
+    glassPane.position.set(0, -hh * 0.03, -0.002);
+    glassPane.renderOrder = 19;
+    this.hardwareGroup.add(glassPane);
+
+    // Physical amber/gold-rimmed beveled combiner edge that gleams warm gold in direct sun (Pin 2 & Image 4!)
+    this.amberRimMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xffc64e,
+        transparent: true,
+        opacity: 0.24,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    const edgeThick = this.widthM * 0.0145;
+    const topEdge = new THREE.Mesh(track(new THREE.BoxGeometry(this.widthM * 0.98, edgeThick, edgeThick * 1.4)), this.amberRimMat);
+    topEdge.position.set(0, hh * 0.82, -0.001);
+    const botEdge = new THREE.Mesh(track(new THREE.BoxGeometry(this.widthM * 0.98, edgeThick, edgeThick * 1.4)), this.amberRimMat);
+    botEdge.position.set(0, -hh * 0.88, -0.001);
+    const sideEdgeGeo = track(new THREE.BoxGeometry(edgeThick, this.heightM * 0.86, edgeThick * 1.4));
+    const leftEdge = new THREE.Mesh(sideEdgeGeo, this.amberRimMat);
+    leftEdge.position.set(-hw * 0.97, -hh * 0.03, -0.001);
+    const rightEdge = new THREE.Mesh(sideEdgeGeo, this.amberRimMat);
+    rightEdge.position.set(hw * 0.97, -hh * 0.03, -0.001);
+    this.hardwareGroup.add(topEdge, botEdge, leftEdge, rightEdge);
+
+    // Horizontal circular green optical collimator projector lens on top of glareshield (Image 3!)
+    this.collimatorMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x3ef08e,
+        transparent: true,
+        opacity: 0.36,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    const lensRing = new THREE.Mesh(
+      track(new THREE.RingGeometry(this.widthM * 0.24, this.widthM * 0.28, 28)),
+      postMat,
+    );
+    lensRing.rotation.x = -Math.PI * 0.5;
+    lensRing.position.set(0, -hh * 1.03, -0.02);
+    const lensGlow = new THREE.Mesh(
+      track(new THREE.CircleGeometry(this.widthM * 0.24, 28)),
+      this.collimatorMat,
+    );
+    lensGlow.rotation.x = -Math.PI * 0.5;
+    lensGlow.position.set(0, -hh * 1.028, -0.02);
+    this.hardwareGroup.add(lensRing, lensGlow);
+
+    this.hardwareGroup.traverse((o) => {
+      o.frustumCulled = false;
+    });
+    this.mesh.add(this.hardwareGroup);
+
+    HudGlass.activeInstance = this;
+  }
+
+  /** Active HudGlass instance for live cockpit switch binding (HUD BRT / DCLTR). */
+  public static getActive(): HudGlass | null {
+    return HudGlass.activeInstance;
+  }
+
+  /** Set phosphor brightness multiplier [0.3..1.4]. */
+  public setBrightness(level: number): void {
+    this.brightness = clamp(level, 0.3, 1.4);
+  }
+
+  public getBrightness(): number {
+    return this.brightness;
+  }
+
+  /** Toggle HUD declutter mode (hides non-essential secondary tapes & footer pills). */
+  public setDeclutter(enabled: boolean): void {
+    this.declutter = enabled;
+  }
+
+  public isDecluttered(): boolean {
+    return this.declutter;
+  }
+
+  /** Cycle brightness smoothly through 4 cockpit presets (1.0 -> 1.35 -> 0.55 -> 0.8). */
+  public cycleBrightness(): number {
+    if (this.brightness < 0.65) this.brightness = 0.85;
+    else if (this.brightness < 0.95) this.brightness = 1.0;
+    else if (this.brightness < 1.2) this.brightness = 1.35;
+    else this.brightness = 0.5;
+    return this.brightness;
   }
 
   public update(t: JetTelemetry, visible: boolean, opacityWeight = visible ? 1 : 0): void {
     const alpha = visible ? clamp(opacityWeight, 0, 1) : 0;
     this.mesh.visible = alpha > 0.01;
+
+    // Lazy deduplicated 3D Canopy Arch mount for full-interior airframes (skipped if externally mounted)
+    if (!this.autoCanopyArchChecked && this.mesh.parent) {
+      this.autoCanopyArchChecked = true;
+      const af: JetAirframeId = t.airframeId ?? 'su30';
+      const archName = `CockpitCanopyArch_${af}`;
+      if ((af === 'su30' || af === 'gripen') && !this.mesh.parent.getObjectByName(archName)) {
+        this.autoCanopyArch = new CockpitCanopyArch(af);
+        this.mesh.parent.add(this.autoCanopyArch.group);
+      }
+    }
+    if (this.autoCanopyArch) {
+      const showArch =
+        visible &&
+        t.view === 'cockpit' &&
+        (t.helmetWeight ?? 0) < 0.35 &&
+        (t.interiorWeight ?? 1) > 0.45;
+      const sunK = clamp(Math.max(t.sunNdc?.k ?? 0, t.canopySun?.k ?? 0, t.sunInView ?? 0), 0, 1);
+      const sunX = t.sunNdc?.x ?? t.canopySun?.x ?? 0.55;
+      const sunY = t.sunNdc?.y ?? t.canopySun?.y ?? 0.35;
+      const cloudMoist = t.weatherMode === 'overcast' || t.weatherMode === 'storm' ? 0.55 : t.weatherMode === 'scattered' ? 0.25 : 0.08;
+      this.autoCanopyArch.update({
+        visible: showArch,
+        headingDeg: t.headingDeg,
+        sunNdcX: sunX,
+        sunNdcY: sunY,
+        sunStrength: sunK,
+        cloudMoisture: cloudMoist,
+        aoaDeg: t.aoaDeg,
+        cautionActive: Boolean(t.warning || t.terrainWarning || t.overGWarning),
+        timeSec: t.timeSec,
+        rollDeg: t.rollDeg,
+      });
+    }
+
     if (!this.mesh.visible) return;
-    this.material.opacity = alpha;
+
+    // Solar glare intensity near HUD sightline drives amber combiner edge gleam & phosphor contrast adaptation
+    const sunK = clamp(Math.max(t.sunNdc?.k ?? 0, t.canopySun?.k ?? 0, t.sunInView ?? 0), 0, 1);
+    const sunX = clamp(t.sunNdc?.x ?? t.canopySun?.x ?? 0, -1.5, 1.5);
+    const sunY = clamp(t.sunNdc?.y ?? t.canopySun?.y ?? 0, -1.5, 1.5);
+    const sunCenterProx = Math.exp(-Math.hypot(sunX, sunY) * 1.4) * sunK;
+
+    // Update physical 3D combiner hardware gleams (Pin 2 golden amber edge + Image 3 stanchion rim light!)
+    this.amberRimMat.opacity = clamp((0.24 + 0.76 * sunK) * alpha, 0, 0.96);
+    // Subtle sun-adaptive neutral-emerald combiner attenuation only when staring straight into blinding sun
+    this.combinerTintMat.opacity = clamp((0.018 + 0.062 * sunCenterProx) * alpha, 0, 0.088);
+    this.leftPostRimMat.opacity = clamp(clamp(-sunX * 0.75 + 0.35, 0, 1) * sunK * 0.88 * alpha, 0, 0.90);
+    this.rightPostRimMat.opacity = clamp(clamp(sunX * 0.75 + 0.35, 0, 1) * sunK * 0.88 * alpha, 0, 0.90);
+    this.collimatorMat.opacity = clamp(0.32 * this.brightness * alpha, 0.10, 0.58);
+
+    this.material.opacity = clamp(alpha * clamp(this.brightness, 0.35, 1.0), 0, 1);
+    this.currentHalo = sunCenterProx > 0.25 ? HALO_SUN : HALO_BASE;
 
     const x = this.ctx;
     x.setTransform(SCALE, 0, 0, SCALE, 0, 0);
@@ -119,13 +367,13 @@ export class HudGlass {
     const LW = 512;
     const LH = 576;
 
-    // Crystal-clear holographic combiner glazing with subtle emerald border edge
-    x.fillStyle = 'rgba(4, 24, 14, 0.02)';
-    x.fillRect(6, 4, LW - 12, LH - 8);
-    x.strokeStyle = 'rgba(92, 255, 158, 0.28)';
+    // Crystal-clear combiner glass with subtle warm-gold/emerald perimeter edge (zero milky haze)
+    x.strokeStyle =
+      sunK > 0.35 ? 'rgba(255, 206, 108, 0.48)' : 'rgba(92, 255, 158, 0.30)';
     x.lineWidth = 1.4;
     x.strokeRect(6.5, 4.5, LW - 13, LH - 9);
 
+    const activeBright = this.brightness > 1.15 || sunCenterProx > 0.35 ? PHOSPHOR_SUN : PHOSPHOR_BRIGHT;
     x.strokeStyle = PHOSPHOR;
     x.fillStyle = PHOSPHOR;
     x.lineWidth = 2.1;
@@ -152,7 +400,7 @@ export class HudGlass {
 
     // 1. Top Heading Tape
     if (t.hasHorizon) {
-      this.drawHeadingTape(x, t.headingDeg, cx);
+      this.drawHeadingTape(x, t.headingDeg, cx, activeBright);
     }
 
     // 2. Roll Bank Arc + Collimated Pitch Ladder + FPM + AoA E-Bracket
@@ -162,12 +410,14 @@ export class HudGlass {
     x.clip();
 
     if (t.hasHorizon) {
-      this.drawBankArc(x, t.rollDeg, bx, by);
-      this.drawPitchLadder(x, t.pitchDeg, t.rollDeg, bx, by, ppd);
+      if (!this.declutter) {
+        this.drawBankArc(x, t.rollDeg, bx, by, activeBright);
+      }
+      this.drawPitchLadder(x, t.pitchDeg, t.rollDeg, bx, by, ppd, activeBright);
     }
 
     // Fixed boresight waterline `-W-` (dark optical halo + bright emerald phosphor)
-    this.strokePathWithHalo(x, PHOSPHOR_BRIGHT, 2.3, () => {
+    this.strokePathWithHalo(x, activeBright, 2.3, () => {
       x.beginPath();
       x.moveTo(bx - 26, by);
       x.lineTo(bx - 11, by);
@@ -199,26 +449,28 @@ export class HudGlass {
       x.restore();
     }
 
-    this.drawFpm(x, drawX, drawY, clamped);
+    this.drawFpm(x, drawX, drawY, clamped, activeBright);
 
     if (t.gearDown && t.airDensity > 0) {
       const aoa = t.aoaDeg ?? 12;
-      this.drawAoABracket(x, drawX, fpmY, aoa, ppd, clipL, clipR, clipT, clipB);
+      this.drawAoABracket(x, drawX, fpmY, aoa, ppd, clipL, clipR, clipT, clipB, activeBright);
     }
 
     x.restore();
 
     // 3. Left Scrolling IAS Tape & Speed / Mach / Alpha / G Column
-    this.drawLeftColumn(x, t, cy);
+    this.drawLeftColumn(x, t, cy, activeBright);
 
     // 4. Right Scrolling Altitude Tape (AGL/MSL) & Energy / Fuel Column
-    this.drawRightColumn(x, t, cy);
+    this.drawRightColumn(x, t, cy, activeBright);
 
     // 5. Warnings & Cautions (GPWS PULL UP chevrons, SPIN, OVER-G, HIGH AOA, Maneuver)
     this.drawCautions(x, t, cx, cy);
 
-    // 6. Throttle / AB Stage bar & bottom status pills
-    this.drawFooter(x, t, cx, LW, LH);
+    // 6. Throttle / AB Stage bar & bottom status pills (simplified in declutter mode)
+    if (!this.declutter) {
+      this.drawFooter(x, t, cx, LW, LH, activeBright);
+    }
 
     this.texture.needsUpdate = true;
   }
@@ -230,11 +482,11 @@ export class HudGlass {
     buildPath: () => void,
   ): void {
     buildPath();
-    x.strokeStyle = HALO;
-    x.lineWidth = width + 2.8;
+    x.strokeStyle = this.currentHalo;
+    x.lineWidth = width + 3.8;
     x.stroke();
     x.strokeStyle = color;
-    x.lineWidth = width + 0.15;
+    x.lineWidth = width + 0.4;
     x.stroke();
   }
 
@@ -245,8 +497,8 @@ export class HudGlass {
     ty: number,
     color: string,
   ): void {
-    x.strokeStyle = HALO;
-    x.lineWidth = 3.4;
+    x.strokeStyle = this.currentHalo;
+    x.lineWidth = 4.4;
     x.strokeText(text, tx, ty);
     x.fillStyle = color;
     x.fillText(text, tx, ty);
@@ -272,7 +524,7 @@ export class HudGlass {
     this.vecAngles.dyDeg = 0;
   }
 
-  private drawHeadingTape(x: CanvasRenderingContext2D, headingDeg: number, cx: number): void {
+  private drawHeadingTape(x: CanvasRenderingContext2D, headingDeg: number, cx: number, brightCol: string): void {
     const hdg = wrap360(headingDeg);
     const tapeY = 44;
     const tapeHalf = 134;
@@ -317,16 +569,15 @@ export class HudGlass {
 
     // Lubber chevron & high-contrast digital heading box
     x.fillStyle = BOX_BG;
-    x.strokeStyle = PHOSPHOR_BRIGHT;
+    x.strokeStyle = brightCol;
     x.lineWidth = 1.8;
     x.fillRect(cx - 26, 5, 52, 21);
     x.strokeRect(cx - 26, 5, 52, 21);
     x.font = `700 15px ${MONO}`;
     x.textAlign = 'center';
-    x.fillStyle = PHOSPHOR_BRIGHT;
-    x.fillText(String(Math.round(hdg) % 360).padStart(3, '0'), cx, 21);
+    this.drawCrispText(x, String(Math.round(hdg) % 360).padStart(3, '0'), cx, 21, brightCol);
 
-    x.strokeStyle = PHOSPHOR_BRIGHT;
+    x.strokeStyle = brightCol;
     x.lineWidth = 1.8;
     x.beginPath();
     x.moveTo(cx - 6, 50);
@@ -340,6 +591,7 @@ export class HudGlass {
     rollDeg: number,
     bx: number,
     by: number,
+    brightCol: string,
   ): void {
     const r = 132;
     x.save();
@@ -363,8 +615,8 @@ export class HudGlass {
     // Rotating sky pointer triangle
     const clampedRoll = clamp(rollDeg, -65, 65) * DEG2RAD;
     x.rotate(-clampedRoll);
-    x.strokeStyle = PHOSPHOR_BRIGHT;
-    x.fillStyle = PHOSPHOR_BRIGHT;
+    x.strokeStyle = brightCol;
+    x.fillStyle = brightCol;
     x.lineWidth = 1.9;
     x.beginPath();
     x.moveTo(0, -(r - 2));
@@ -382,13 +634,15 @@ export class HudGlass {
     bx: number,
     by: number,
     ppd: number,
+    brightCol: string,
   ): void {
     x.save();
     x.translate(bx, by);
     x.rotate(-rollDeg * DEG2RAD);
     x.font = `700 12.5px ${MONO}`;
+    const step = this.declutter ? 10 : 5;
 
-    for (let deg = -90; deg <= 90; deg += 5) {
+    for (let deg = -90; deg <= 90; deg += step) {
       const y = (pitchDeg - deg) * ppd;
       if (Math.abs(y) > 360) continue;
       const isHorizon = deg === 0;
@@ -398,8 +652,8 @@ export class HudGlass {
 
       // Dark halo pass for crisp sky contrast
       x.setLineDash(deg < 0 ? [8, 5] : []);
-      x.strokeStyle = HALO;
-      x.lineWidth = isHorizon ? 4.4 : 3.8;
+      x.strokeStyle = this.currentHalo;
+      x.lineWidth = isHorizon ? 4.6 : 4.0;
       x.beginPath();
       x.moveTo(-half, y);
       x.lineTo(-gap, y);
@@ -408,7 +662,7 @@ export class HudGlass {
       x.stroke();
 
       // Luminous emerald phosphor pass
-      x.strokeStyle = isHorizon ? PHOSPHOR_BRIGHT : PHOSPHOR;
+      x.strokeStyle = isHorizon ? brightCol : PHOSPHOR;
       x.lineWidth = isHorizon ? 2.3 : 1.9;
       x.beginPath();
       x.moveTo(-half, y);
@@ -419,7 +673,6 @@ export class HudGlass {
       x.setLineDash([]);
 
       if (!isHorizon) {
-        // End ticks point toward horizon
         x.strokeStyle = PHOSPHOR;
         x.lineWidth = 1.9;
         x.beginPath();
@@ -433,21 +686,20 @@ export class HudGlass {
       if (deg !== 0 && deg % 10 === 0) {
         const txt = String(Math.abs(deg));
         x.textAlign = 'right';
-        this.drawCrispText(x, txt, -half - 6, y + 4, PHOSPHOR_BRIGHT);
+        this.drawCrispText(x, txt, -half - 6, y + 4, brightCol);
         x.textAlign = 'left';
-        this.drawCrispText(x, txt, half + 6, y + 4, PHOSPHOR_BRIGHT);
+        this.drawCrispText(x, txt, half + 6, y + 4, brightCol);
       }
     }
     x.restore();
   }
 
-  private drawFpm(x: CanvasRenderingContext2D, fx: number, fy: number, ghost: boolean): void {
-    const col = ghost ? AMBER : PHOSPHOR_BRIGHT;
+  private drawFpm(x: CanvasRenderingContext2D, fx: number, fy: number, ghost: boolean, brightCol: string): void {
+    const col = ghost ? AMBER : brightCol;
     x.save();
-    // Circle with halo
     if (ghost) x.setLineDash([4, 3]);
-    x.strokeStyle = HALO;
-    x.lineWidth = 4.6;
+    x.strokeStyle = this.currentHalo;
+    x.lineWidth = 4.8;
     x.beginPath();
     x.arc(fx, fy, 8, 0, Math.PI * 2);
     x.stroke();
@@ -458,7 +710,6 @@ export class HudGlass {
     x.stroke();
     x.setLineDash([]);
 
-    // Wings & fin
     this.strokePathWithHalo(x, col, 2.3, () => {
       x.beginPath();
       x.moveTo(fx - 19, fy);
@@ -481,9 +732,10 @@ export class HudGlass {
     clipR: number,
     clipT: number,
     clipB: number,
+    brightCol: string,
   ): void {
     const onSpeed = aoaDeg >= 11 && aoaDeg <= 13;
-    const color = onSpeed ? PHOSPHOR_BRIGHT : aoaDeg > 13 ? AMBER : CYAN;
+    const color = onSpeed ? brightCol : aoaDeg > 13 ? AMBER : CYAN;
     const eY = clamp(unclampedFpmY + (12 - aoaDeg) * ppd, clipT + 18, clipB - 18);
     const eX = clamp(drawFpmX - 24, clipL + 10, clipR - 14);
 
@@ -505,7 +757,7 @@ export class HudGlass {
     x.restore();
   }
 
-  private drawLeftColumn(x: CanvasRenderingContext2D, t: JetTelemetry, cy: number): void {
+  private drawLeftColumn(x: CanvasRenderingContext2D, t: JetTelemetry, cy: number, brightCol: string): void {
     const inAir = t.airDensity > 0;
     const ias = inAir && t.iasMps !== undefined ? t.iasMps : t.speedMps;
     const tas = t.tasMps ?? t.speedMps;
@@ -517,48 +769,49 @@ export class HudGlass {
     const by = cy - 15;
 
     x.save();
-    // Vertical scrolling airspeed scale ticks (right edge of left box, x = 102)
-    const tapeX = bx + boxW;
-    const tapeTop = cy - 110;
-    const tapeBot = cy + 105;
-    x.save();
-    x.beginPath();
-    x.rect(tapeX - 38, tapeTop, 42, tapeBot - tapeTop);
-    x.clip();
-    x.strokeStyle = PHOSPHOR_MID;
-    x.lineWidth = 1.5;
-    x.beginPath();
-    x.moveTo(tapeX, tapeTop);
-    x.lineTo(tapeX, tapeBot);
-    x.stroke();
+    if (!this.declutter) {
+      const tapeX = bx + boxW;
+      const tapeTop = cy - 110;
+      const tapeBot = cy + 105;
+      x.save();
+      x.beginPath();
+      x.rect(tapeX - 38, tapeTop, 42, tapeBot - tapeTop);
+      x.clip();
+      x.strokeStyle = PHOSPHOR_MID;
+      x.lineWidth = 1.5;
+      x.beginPath();
+      x.moveTo(tapeX, tapeTop);
+      x.lineTo(tapeX, tapeBot);
+      x.stroke();
 
-    if (inAir) {
-      const pxPerKt = 1.1;
-      const step = 20;
-      const minKt = Math.max(0, Math.floor((iasKt - 110) / step) * step);
-      const maxKt = Math.ceil((iasKt + 110) / step) * step;
-      x.font = `700 10px ${MONO}`;
-      x.textAlign = 'right';
-      for (let kt = minKt; kt <= maxKt; kt += step) {
-        const ty = cy - (kt - iasKt) * pxPerKt;
-        if (ty < tapeTop || ty > tapeBot || Math.abs(ty - cy) < 19) continue;
-        const major = kt % 100 === 0;
-        x.strokeStyle = PHOSPHOR;
-        x.lineWidth = major ? 1.8 : 1.2;
-        x.beginPath();
-        x.moveTo(tapeX, ty);
-        x.lineTo(tapeX - (major ? 10 : 6), ty);
-        x.stroke();
-        if (major) {
-          this.drawCrispText(x, String(kt), tapeX - 12, ty + 3.5, PHOSPHOR_MID);
+      if (inAir) {
+        const pxPerKt = 1.1;
+        const step = 20;
+        const minKt = Math.max(0, Math.floor((iasKt - 110) / step) * step);
+        const maxKt = Math.ceil((iasKt + 110) / step) * step;
+        x.font = `700 10px ${MONO}`;
+        x.textAlign = 'right';
+        for (let kt = minKt; kt <= maxKt; kt += step) {
+          const ty = cy - (kt - iasKt) * pxPerKt;
+          if (ty < tapeTop || ty > tapeBot || Math.abs(ty - cy) < 19) continue;
+          const major = kt % 100 === 0;
+          x.strokeStyle = PHOSPHOR;
+          x.lineWidth = major ? 1.8 : 1.2;
+          x.beginPath();
+          x.moveTo(tapeX, ty);
+          x.lineTo(tapeX - (major ? 10 : 6), ty);
+          x.stroke();
+          if (major) {
+            this.drawCrispText(x, String(kt), tapeX - 12, ty + 3.5, PHOSPHOR_MID);
+          }
         }
       }
+      x.restore();
     }
-    x.restore();
 
     // Boxed digital speed readout with pointer caret
     x.fillStyle = BOX_BG;
-    x.strokeStyle = PHOSPHOR_BRIGHT;
+    x.strokeStyle = brightCol;
     x.lineWidth = 1.9;
     x.beginPath();
     x.moveTo(bx, by);
@@ -574,10 +827,9 @@ export class HudGlass {
     x.textAlign = 'left';
     this.drawCrispText(x, spdTag, bx + 2, by - 5, PHOSPHOR_MID);
 
-    x.fillStyle = PHOSPHOR_BRIGHT;
     x.font = `700 18px ${MONO}`;
     x.textAlign = 'right';
-    x.fillText(inAir ? String(Math.round(iasKt)) : formatSpeed(ias), bx + boxW - 10, by + 21);
+    this.drawCrispText(x, inAir ? String(Math.round(iasKt)) : formatSpeed(ias), bx + boxW - 10, by + 21, brightCol);
 
     // Secondary speed / Mach / Alpha / G readouts below box
     x.textAlign = 'left';
@@ -585,13 +837,15 @@ export class HudGlass {
     let rowY = by + 48;
 
     if (inAir) {
-      this.drawCrispText(x, `${Math.round(ias * 3.6)} KMH`, bx + 2, rowY, PHOSPHOR_MID);
-      rowY += 16;
-      if (Math.abs(tas - ias) > 6) {
-        this.drawCrispText(x, `TAS ${Math.round(tas * 1.943844)}KT`, bx + 2, rowY, PHOSPHOR_DIM);
+      if (!this.declutter) {
+        this.drawCrispText(x, `${Math.round(ias * 3.6)} KMH`, bx + 2, rowY, PHOSPHOR_MID);
         rowY += 16;
+        if (Math.abs(tas - ias) > 6) {
+          this.drawCrispText(x, `TAS ${Math.round(tas * 1.943844)}KT`, bx + 2, rowY, PHOSPHOR_DIM);
+          rowY += 16;
+        }
       }
-      this.drawCrispText(x, `M ${t.mach.toFixed(2)}`, bx + 2, rowY, t.mach >= 1 ? CYAN : PHOSPHOR_BRIGHT);
+      this.drawCrispText(x, `M ${t.mach.toFixed(2)}`, bx + 2, rowY, t.mach >= 1 ? CYAN : brightCol);
       rowY += 16;
       const aoa = t.aoaDeg ?? 0;
       this.drawCrispText(x, `α ${aoa.toFixed(1)}°`, bx + 2, rowY, t.alphaWarning ? AMBER : PHOSPHOR);
@@ -602,20 +856,22 @@ export class HudGlass {
     }
 
     const gPeak = t.gPeak ?? t.gLoad;
-    this.drawCrispText(x, `G ${t.gLoad.toFixed(1)}`, bx + 2, rowY, t.overGWarning ? RED : PHOSPHOR_BRIGHT);
-    rowY += 15;
-    x.font = `600 11px ${MONO}`;
-    this.drawCrispText(x, `PK ${gPeak.toFixed(1)}G`, bx + 2, rowY, PHOSPHOR_MID);
+    this.drawCrispText(x, `G ${t.gLoad.toFixed(1)}`, bx + 2, rowY, t.overGWarning ? RED : brightCol);
+    if (!this.declutter) {
+      rowY += 15;
+      x.font = `600 11px ${MONO}`;
+      this.drawCrispText(x, `PK ${gPeak.toFixed(1)}G`, bx + 2, rowY, PHOSPHOR_MID);
+    }
     x.restore();
   }
 
-  private drawRightColumn(x: CanvasRenderingContext2D, t: JetTelemetry, cy: number): void {
+  private drawRightColumn(x: CanvasRenderingContext2D, t: JetTelemetry, cy: number, brightCol: string): void {
     const altInfo = resolveAltitudeTelemetry(t);
     const inAir = Boolean(t.airWorld);
     const altM = inAir ? altInfo.aglM : t.altKm * 1000;
     const pull = inAir && (altInfo.gpwsMode === 'pull-up' || t.warning === 1);
     const caut = inAir && altInfo.gpwsMode === 'caution';
-    const altColor = pull ? RED : caut ? AMBER : PHOSPHOR_BRIGHT;
+    const altColor = pull ? RED : caut ? AMBER : brightCol;
 
     const boxW = 92;
     const boxH = 30;
@@ -624,47 +880,48 @@ export class HudGlass {
     const by = cy - 15;
 
     x.save();
-    // Vertical scrolling altitude scale ticks (left edge of right box, x = bx)
-    const tapeTop = cy - 110;
-    const tapeBot = cy + 105;
-    x.save();
-    x.fillStyle = 'rgba(3, 14, 10, 0.34)';
-    x.fillRect(bx, tapeTop, 26, tapeBot - tapeTop);
-    x.beginPath();
-    x.rect(bx - 4, tapeTop, 42, tapeBot - tapeTop);
-    x.clip();
-    x.strokeStyle = PHOSPHOR_MID;
-    x.lineWidth = 1.5;
-    x.beginPath();
-    x.moveTo(bx, tapeTop);
-    x.lineTo(bx, tapeBot);
-    x.stroke();
+    if (!this.declutter) {
+      const tapeTop = cy - 110;
+      const tapeBot = cy + 105;
+      x.save();
+      x.fillStyle = 'rgba(3, 14, 10, 0.34)';
+      x.fillRect(bx, tapeTop, 26, tapeBot - tapeTop);
+      x.beginPath();
+      x.rect(bx - 4, tapeTop, 42, tapeBot - tapeTop);
+      x.clip();
+      x.strokeStyle = PHOSPHOR_MID;
+      x.lineWidth = 1.5;
+      x.beginPath();
+      x.moveTo(bx, tapeTop);
+      x.lineTo(bx, tapeBot);
+      x.stroke();
 
-    if (inAir && altM < 45000) {
-      const step = altM < 2500 ? 100 : 500;
-      const pxPerM = step === 100 ? 0.22 : 0.044;
-      const span = step * 5;
-      const minA = Math.max(0, Math.floor((altM - span) / step) * step);
-      const maxA = Math.ceil((altM + span) / step) * step;
-      x.font = `700 10px ${MONO}`;
-      x.textAlign = 'left';
-      for (let a = minA; a <= maxA; a += step) {
-        const ty = cy - (a - altM) * pxPerM;
-        if (ty < tapeTop || ty > tapeBot || Math.abs(ty - cy) < 19) continue;
-        const major = a % (step * 2) === 0;
-        x.strokeStyle = PHOSPHOR;
-        x.lineWidth = major ? 1.8 : 1.2;
-        x.beginPath();
-        x.moveTo(bx, ty);
-        x.lineTo(bx + (major ? 10 : 6), ty);
-        x.stroke();
-        if (major) {
-          const lbl = a >= 1000 ? `${(a / 1000).toFixed(1)}K` : String(a);
-          this.drawCrispText(x, lbl, bx + 12, ty + 3.5, PHOSPHOR_MID);
+      if (inAir && altM < 45000) {
+        const step = altM < 2500 ? 100 : 500;
+        const pxPerM = step === 100 ? 0.22 : 0.044;
+        const span = step * 5;
+        const minA = Math.max(0, Math.floor((altM - span) / step) * step);
+        const maxA = Math.ceil((altM + span) / step) * step;
+        x.font = `700 10px ${MONO}`;
+        x.textAlign = 'left';
+        for (let a = minA; a <= maxA; a += step) {
+          const ty = cy - (a - altM) * pxPerM;
+          if (ty < tapeTop || ty > tapeBot || Math.abs(ty - cy) < 19) continue;
+          const major = a % (step * 2) === 0;
+          x.strokeStyle = PHOSPHOR;
+          x.lineWidth = major ? 1.8 : 1.2;
+          x.beginPath();
+          x.moveTo(bx, ty);
+          x.lineTo(bx + (major ? 10 : 6), ty);
+          x.stroke();
+          if (major) {
+            const lbl = a >= 1000 ? `${(a / 1000).toFixed(1)}K` : String(a);
+            this.drawCrispText(x, lbl, bx + 12, ty + 3.5, PHOSPHOR_MID);
+          }
         }
       }
+      x.restore();
     }
-    x.restore();
 
     // Boxed digital AGL / ALT readout with pointer caret
     x.fillStyle = BOX_BG;
@@ -685,15 +942,14 @@ export class HudGlass {
     const altHdr = inAir ? (altM < 1500 ? 'R-AGL' : 'AGL') : 'ALT';
     this.drawCrispText(x, altHdr, rx - 2, by - 5, pull ? RED : PHOSPHOR_MID);
 
-    x.fillStyle = altColor;
     x.font = `700 17px ${MONO}`;
-    x.fillText(inAir ? formatAltitudeMeters(altM) : formatDistance(t.altKm), rx - 6, by + 21);
+    this.drawCrispText(x, inAir ? formatAltitudeMeters(altM) : formatDistance(t.altKm), rx - 6, by + 21, altColor);
 
     // Secondary MSL / VSI / T/W / Ps / Fuel readouts
     x.font = `700 12.5px ${MONO}`;
     let rowY = by + 48;
 
-    if (inAir) {
+    if (inAir && !this.declutter) {
       this.drawCrispText(x, `MSL ${formatAltitudeMeters(altInfo.mslM)}`, rx - 2, rowY, CYAN);
       rowY += 16;
     }
@@ -702,15 +958,17 @@ export class HudGlass {
     this.drawCrispText(x, `VS ${vsi >= 0 ? '+' : ''}${vsi}`, rx - 2, rowY, vsi >= 0 ? PHOSPHOR : AMBER);
     rowY += 16;
 
-    const tw = t.twRatio ?? 0;
-    this.drawCrispText(x, `T/W ${tw.toFixed(2)}`, rx - 2, rowY, tw >= 1 ? CYAN : PHOSPHOR_MID);
-    rowY += 16;
-
-    if (t.specificExcessPowerMps !== undefined) {
-      const ps = Math.round(t.specificExcessPowerMps);
-      const arrow = ps >= 2 ? '▲' : ps <= -2 ? '▼' : '·';
-      this.drawCrispText(x, `Ps ${ps >= 0 ? '+' : ''}${ps}${arrow}`, rx - 2, rowY, ps >= 0 ? PHOSPHOR : AMBER);
+    if (!this.declutter) {
+      const tw = t.twRatio ?? 0;
+      this.drawCrispText(x, `T/W ${tw.toFixed(2)}`, rx - 2, rowY, tw >= 1 ? CYAN : PHOSPHOR_MID);
       rowY += 16;
+
+      if (t.specificExcessPowerMps !== undefined) {
+        const ps = Math.round(t.specificExcessPowerMps);
+        const arrow = ps >= 2 ? '▲' : ps <= -2 ? '▼' : '·';
+        this.drawCrispText(x, `Ps ${ps >= 0 ? '+' : ''}${ps}${arrow}`, rx - 2, rowY, ps >= 0 ? PHOSPHOR : AMBER);
+        rowY += 16;
+      }
     }
 
     const fuelPct = Math.round(clamp((t.fuelFrac ?? t.boostEnergy) * 100, 0, 100));
@@ -721,10 +979,11 @@ export class HudGlass {
       rowY,
       fuelPct <= 15 ? RED : fuelPct <= 30 ? AMBER : PHOSPHOR_MID,
     );
-    rowY += 15;
-
-    x.font = `600 11px ${MONO}`;
-    this.drawCrispText(x, t.nearest.toUpperCase(), rx - 2, rowY, PHOSPHOR_DIM);
+    if (!this.declutter) {
+      rowY += 15;
+      x.font = `600 11px ${MONO}`;
+      this.drawCrispText(x, (t.nearest ?? '').toUpperCase(), rx - 2, rowY, PHOSPHOR_DIM);
+    }
     x.restore();
   }
 
@@ -743,7 +1002,6 @@ export class HudGlass {
     x.textAlign = 'center';
 
     if (pullUp && blink) {
-      // Flashing fighter GPWS break-X / double pull-up chevron cue
       this.strokePathWithHalo(x, RED, 3.2, () => {
         x.beginPath();
         x.moveTo(cx - 44, cy + 58);
@@ -800,7 +1058,14 @@ export class HudGlass {
     x.restore();
   }
 
-  private drawFooter(x: CanvasRenderingContext2D, t: JetTelemetry, cx: number, LW: number, LH: number): void {
+  private drawFooter(
+    x: CanvasRenderingContext2D,
+    t: JetTelemetry,
+    cx: number,
+    LW: number,
+    LH: number,
+    brightCol: string,
+  ): void {
     const barW = 248;
     const bx = cx - barW * 0.5;
     const by = LH - 66;
@@ -816,7 +1081,7 @@ export class HudGlass {
     x.lineWidth = 1.4;
     x.strokeStyle = PHOSPHOR_MID;
     x.strokeRect(bx, by, milW - 3, 9);
-    x.fillStyle = abStage > 0 ? AMBER : PHOSPHOR_BRIGHT;
+    x.fillStyle = abStage > 0 ? AMBER : brightCol;
     x.fillRect(bx + 1, by + 1, (milW - 5) * clamp(t.throttle, 0, 1), 7);
 
     const segW = (abW - 2) / 3;
@@ -835,7 +1100,6 @@ export class HudGlass {
     x.fillStyle = fuelOrBoost <= 0.15 ? RED : abStage > 0 ? AMBER : PHOSPHOR_MID;
     x.fillRect(bx, by + 12, barW * clamp(fuelOrBoost, 0, 1), 3);
 
-    // Reuse pre-allocated status pill array (zero GC)
     const fbw = (t.fbwMode ?? 'norm').toUpperCase();
     const fbwLbl = t.tvcActive ? `${fbw}·TVC` : fbw;
     const flp = (t.flapMode ?? 'auto').toUpperCase();
@@ -861,7 +1125,7 @@ export class HudGlass {
     this.pills[2].active = brkOn;
 
     this.pills[3].text = t.gearDown ? 'GEAR DN' : 'GEAR UP';
-    this.pills[3].color = t.gearDown ? PHOSPHOR_BRIGHT : PHOSPHOR_MID;
+    this.pills[3].color = t.gearDown ? brightCol : PHOSPHOR_MID;
     this.pills[3].active = t.gearDown;
 
     this.pills[4].text = abLbl;
@@ -891,6 +1155,15 @@ export class HudGlass {
   }
 
   public dispose(): void {
+    if (HudGlass.activeInstance === this) {
+      HudGlass.activeInstance = null;
+    }
+    if (this.autoCanopyArch) {
+      this.autoCanopyArch.dispose();
+      this.autoCanopyArch = null;
+    }
+    for (const d of this.hardwareDisposables) d.dispose();
+    this.hardwareDisposables.length = 0;
     this.mesh.geometry.dispose();
     this.material.dispose();
     this.texture.dispose();

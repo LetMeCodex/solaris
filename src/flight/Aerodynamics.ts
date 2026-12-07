@@ -762,3 +762,345 @@ export function computeTurnPerformance(
     clSust,
   };
 }
+
+// ============================================================================
+// Thermodynamic Condensation (Magnus-Tetens + Isentropic Expansion) &
+// Oleo-Pneumatic Landing Gear + Pacejka Magic Formula Tire Dynamics
+// ============================================================================
+
+export interface CondensationResult {
+  /** Combined aerodynamic condensation visibility factor [0..1]. */
+  factor: number;
+  /** Prandtl-Glauert transonic vapor cone condensation intensity [0..1]. */
+  transonicConeFactor: number;
+  /** LERX / wingtip vortex core condensation intensity [0..1]. */
+  vortexFactor: number;
+  /** Peak local suction pressure coefficient Cp_min (negative). */
+  cpMin: number;
+  /** Local static pressure at suction peak, Pa. */
+  localPressurePa: number;
+  /** Local isentropic static temperature at suction peak, K. */
+  localTempK: number;
+  /** Local dew-point temperature at expanded vapor partial pressure, K. */
+  dewPointK: number;
+  /** Supersaturation ratio e_local / e_sat(T_local) (> 1 implies condensation). */
+  supersaturation: number;
+}
+
+/**
+ * Magnus-Tetens saturation vapor pressure over liquid water (T >= 273.15 K)
+ * and ice (T < 273.15 K) in Pascals. Accurate within ~0.3% across -60..+50 °C.
+ */
+export function saturationVaporPressurePa(tempK: number): number {
+  const tC = clamp(tempK - 273.15, -90, 80);
+  if (tC >= 0) {
+    // Alduchov-Eskridge liquid water Magnus-Tetens constants
+    return 610.94 * Math.exp((17.625 * tC) / (tC + 243.04));
+  }
+  // Magnus-Tetens over ice for cold upper-tropospheric expansion
+  return 611.21 * Math.exp((22.587 * tC) / (tC + 273.86));
+}
+
+/**
+ * Inverse Magnus-Tetens dew-point temperature in Kelvin for a given vapor partial pressure (Pa).
+ */
+export function dewPointFromVaporPressureK(vaporPressurePa: number): number {
+  if (!(vaporPressurePa > 1e-4)) return 150;
+  const ratio = vaporPressurePa / 610.94;
+  if (ratio >= 1) {
+    const lnR = Math.log(ratio);
+    const tC = (243.04 * lnR) / Math.max(1e-4, 17.625 - lnR);
+    return 273.15 + clamp(tC, -90, 80);
+  }
+  const lnIce = Math.log(vaporPressurePa / 611.21);
+  const tC = (273.86 * lnIce) / Math.max(1e-4, 22.587 - lnIce);
+  return 273.15 + clamp(tC, -110, 0);
+}
+
+/**
+ * Magnus-Tetens / Isentropic Expansion Condensation Solver.
+ *
+ * Computes the local suction pressure drop `Cp` over the wing/fuselage (transonic Prandtl-Glauert
+ * expansion wave) and inside high-AoA LERX/wingtip vortex cores, applies exact compressible
+ * isentropic expansion cooling `T_local = T_inf * (p_local / p_inf)^((gamma - 1) / gamma)`,
+ * and compares `T_local` against the expanded dew point via Magnus-Tetens vapor equilibrium.
+ *
+ * @param mach Freestream Mach number.
+ * @param aoaDeg Angle of attack in degrees.
+ * @param tempK Ambient static temperature, K.
+ * @param pressurePa Ambient static pressure, Pa.
+ * @param relativeHumidity Ambient relative humidity [0..1] (e.g. 0.72 = 72% RH).
+ * @param gamma Specific heat ratio (default 1.4 for air).
+ * @param out Optional pre-allocated output object for zero-GC per-frame updates.
+ */
+export function computeCondensationFactor(
+  mach: number,
+  aoaDeg: number,
+  tempK: number,
+  pressurePa: number,
+  relativeHumidity: number,
+  gamma = GAMMA_ISA,
+  out?: CondensationResult,
+): CondensationResult {
+  const res: CondensationResult = out ?? {
+    factor: 0,
+    transonicConeFactor: 0,
+    vortexFactor: 0,
+    cpMin: 0,
+    localPressurePa: pressurePa,
+    localTempK: tempK,
+    dewPointK: tempK,
+    supersaturation: 0,
+  };
+
+  const m = Math.max(0, mach);
+  const rh = clamp(relativeHumidity, 0, 1.05);
+  const tInf = Math.max(50, tempK);
+  const pInf = Math.max(0, pressurePa);
+  const g = clamp(gamma, 1.1, 1.67);
+
+  if (pInf < 500 || m < 0.08 || rh <= 0.01) {
+    res.factor = 0;
+    res.transonicConeFactor = 0;
+    res.vortexFactor = 0;
+    res.cpMin = 0;
+    res.localPressurePa = pInf;
+    res.localTempK = tInf;
+    res.dewPointK = dewPointFromVaporPressureK(Math.max(1e-4, rh * saturationVaporPressurePa(tInf)));
+    res.supersaturation = rh;
+    return res;
+  }
+
+  const absAoa = Math.min(45, Math.abs(aoaDeg));
+  const sinA = Math.sin(absAoa * DEG);
+
+  // 1. Transonic Prandtl-Glauert suction trough peaking cleanly across M = 0.94..1.04
+  const transonicWindow =
+    smoothstep(m, 0.84, 0.985) * (1 - smoothstep(m, 1.005, 1.09));
+  // Slender-body / transonic expansion peak Cp ~ -0.58 at M ~ 0.99, enhanced slightly by lift
+  const cpTransonic = -0.56 * transonicWindow * (1 + 0.35 * sinA);
+
+  // 2. High-AoA LERX / wingtip vortex core suction Cp (scales with vortex circulation ~ sin^2(alpha))
+  // Bounded physically by compressible vacuum limit Cp_vac = -2 / (gamma * M^2)
+  const cpVortexRaw = -(2.4 * sinA * sinA + 0.55 * sinA) * smoothstep(m, 0.16, 0.55);
+
+  const cpVacuumLimit = -1.65 / Math.max(0.25, g * m * m);
+  const cpTransClamped = Math.max(cpVacuumLimit * 0.72, cpTransonic);
+  const cpVortexClamped = Math.max(cpVacuumLimit * 0.82, cpVortexRaw);
+  const cpMin = Math.max(cpVacuumLimit * 0.86, Math.min(cpTransClamped, cpVortexClamped) + 0.25 * Math.max(cpTransClamped, cpVortexClamped));
+
+  // Helper: evaluate isentropic cooling + Magnus-Tetens supersaturation for a given Cp
+  const evalCond = (cp: number): { pLoc: number; tLoc: number; tDew: number; superSat: number; intensity: number } => {
+    const pRatio = clamp(1 + 0.5 * g * m * m * cp, 0.14, 1.0);
+    const pLoc = pInf * pRatio;
+    const tLoc = tInf * Math.pow(pRatio, (g - 1) / g);
+    const eAmb = rh * saturationVaporPressurePa(tInf);
+    // Water vapor mole fraction conserved across rapid isentropic expansion: e_loc = e_amb * (p_loc / p_inf)
+    const eLoc = eAmb * pRatio;
+    const eSatLoc = Math.max(1e-4, saturationVaporPressurePa(tLoc));
+    const superSat = eLoc / eSatLoc;
+    const tDew = dewPointFromVaporPressureK(eLoc);
+    // Vapor condenses visibly once T_local drops below T_dew (supersaturation > 1.0)
+    // Scale smoothly with degree of subcooling (T_dew - T_local) and absolute moisture content
+    const subcoolK = tDew - tLoc;
+    const moistureMassWeight = smoothstep(pInf, 8_000, 42_000) * smoothstep(tInf, 210, 260);
+    const intensity = clamp(smoothstep(subcoolK, 0.0, 9.5) * (0.35 + 0.65 * moistureMassWeight), 0, 1);
+    return { pLoc, tLoc, tDew, superSat, intensity };
+  };
+
+  const trans = evalCond(cpTransClamped);
+  const vort = evalCond(cpVortexClamped);
+  const comb = evalCond(cpMin);
+
+  res.cpMin = cpMin;
+  res.localPressurePa = comb.pLoc;
+  res.localTempK = comb.tLoc;
+  res.dewPointK = comb.tDew;
+  res.supersaturation = comb.superSat;
+  res.transonicConeFactor = trans.intensity * transonicWindow;
+  res.vortexFactor = vort.intensity * smoothstep(absAoa, 6.0, 15.0);
+  res.factor = clamp(Math.max(res.transonicConeFactor, res.vortexFactor, comb.intensity * 0.85), 0, 1);
+  return res;
+}
+
+export interface OleoStrutParams {
+  /** Initial nitrogen charge pressure P0 at zero compression, Pa (default 1.8e6 Pa). */
+  p0Pa?: number;
+  /** Effective oleo piston area A, m^2 (default 0.0085 m^2). */
+  pistonAreaM2?: number;
+  /** Initial nitrogen gas volume V0 at full extension, m^3 (default 0.0045 m^3). */
+  initialVolumeM3?: number;
+  /** Polytropic gas exponent gamma (default 1.35 for fast compression of N2). */
+  polytropicGamma?: number;
+  /** Maximum physical strut stroke, m (default 0.42 m). */
+  maxStrokeM?: number;
+  /** Hydraulic orifice damping coefficient during compression c_comp, N*s^2/m^2 (default 28000). */
+  orificeDampCompNS2M2?: number;
+  /** Hydraulic orifice damping coefficient during rebound c_reb, N*s^2/m^2 (default 62000). */
+  orificeDampRebNS2M2?: number;
+  /** Peak tire-runway friction coefficient mu_peak (default 0.85 dry tarmac, ~0.45 wet). */
+  muPeak?: number;
+  /** Pacejka lateral stiffness factor B_y (default 9.5). */
+  pacejkaBy?: number;
+  /** Pacejka lateral shape factor C_y (default 1.35). */
+  pacejkaCy?: number;
+  /** Pacejka lateral curvature factor E_y (default -0.4). */
+  pacejkaEy?: number;
+  /** Pacejka longitudinal stiffness factor B_x (default 11.0). */
+  pacejkaBx?: number;
+  /** Pacejka longitudinal shape factor C_x (default 1.55). */
+  pacejkaCx?: number;
+  /** Pacejka longitudinal curvature factor E_x (default -0.25). */
+  pacejkaEx?: number;
+}
+
+export interface OleoGearInput {
+  /** Strut compression displacement x >= 0, m (0 = just touching runway, <=0 = airborne). */
+  compressionM: number;
+  /** Strut compression rate v = dx/dt, m/s (positive = compressing downward, negative = extending). */
+  compressionRateMps: number;
+  /** Tire slip angle alpha_slip in radians (lateral skid angle). */
+  slipAngleRad?: number;
+  /** Tire longitudinal slip ratio kappa in [-1, 1] (negative = braking, positive = traction). */
+  longitudinalSlip?: number;
+  /** Ground speed at wheel contact patch, m/s (used for tire spin-up / smoke intensity). */
+  groundSpeedMps?: number;
+  /** Optional strut & tire configuration overrides. */
+  params?: OleoStrutParams;
+}
+
+export interface OleoGearResponse {
+  /** Nonlinear polytropic nitrogen gas spring force F_spring = P0*A*(V0/(V0 - A*x))^gamma, N. */
+  springForceN: number;
+  /** Quadratic hydraulic orifice damping force F_damp = c * v * |v|, N. */
+  damperForceN: number;
+  /** Unilateral vertical ground reaction force F_normal = max(0, F_spring + F_damp), N. */
+  normalForceN: number;
+  /** Pacejka Magic Formula lateral cornering tire force (opposing slip angle), N. */
+  lateralForceN: number;
+  /** Pacejka Magic Formula longitudinal braking/traction tire force, N. */
+  longitudinalForceN: number;
+  /** Fraction of maximum strut stroke compressed [0..1]. */
+  strokeFraction: number;
+  /** Tire smoke / rubber scuff intensity [0..1] for triggering ExhaustSmoke touchdown bursts. */
+  tireSmokeIntensity: number;
+}
+
+/**
+ * Evaluates a single Pacejka Magic Formula axis:
+ *   mu(s) = muPeak * sin(C * atan(B * s - E * (B * s - atan(B * s))))
+ */
+export function pacejkaMagicFormula(
+  slip: number,
+  muPeak: number,
+  B: number,
+  C: number,
+  E: number,
+): number {
+  const bx = B * slip;
+  const phi = bx - E * (bx - Math.atan(bx));
+  return muPeak * Math.sin(C * Math.atan(phi));
+}
+
+/**
+ * Polytropic Oleo-Pneumatic Landing Gear Strut + Pacejka Magic Formula Tire Solver.
+ *
+ * Models:
+ * - Nonlinear polytropic nitrogen spring: F_spring = P0 * A * (V0 / (V0 - A * x))^gamma
+ * - Asymmetric quadratic hydraulic orifice damper: F_damp = c * v * |v|
+ * - Unilateral tarmac contact: F_normal = max(0, F_spring + F_damp)
+ * - Combined-slip Pacejka Magic Formula lateral & longitudinal tire forces clamped to the friction circle.
+ */
+export function computeOleoGearResponse(
+  input: OleoGearInput,
+  out?: OleoGearResponse,
+): OleoGearResponse {
+  const res: OleoGearResponse = out ?? {
+    springForceN: 0,
+    damperForceN: 0,
+    normalForceN: 0,
+    lateralForceN: 0,
+    longitudinalForceN: 0,
+    strokeFraction: 0,
+    tireSmokeIntensity: 0,
+  };
+
+  if (!(input.compressionM > 0)) {
+    res.springForceN = 0;
+    res.damperForceN = 0;
+    res.normalForceN = 0;
+    res.lateralForceN = 0;
+    res.longitudinalForceN = 0;
+    res.strokeFraction = 0;
+    res.tireSmokeIntensity = 0;
+    return res;
+  }
+
+  const p = input.params;
+  const p0 = Math.max(1e4, p?.p0Pa ?? 1.8e6);
+  const area = Math.max(1e-4, p?.pistonAreaM2 ?? 0.0085);
+  const v0 = Math.max(area * 0.15, p?.initialVolumeM3 ?? 0.0045);
+  const gamma = clamp(p?.polytropicGamma ?? 1.35, 1.0, 1.67);
+  const maxStroke = Math.min(p?.maxStrokeM ?? 0.42, (v0 / area) * 0.92);
+
+  const x = clamp(input.compressionM, 0, maxStroke);
+  const v = Number.isFinite(input.compressionRateMps) ? input.compressionRateMps : 0;
+
+  // Polytropic nitrogen gas spring: F_spring = P0 * A * (V0 / (V0 - A*x))^gamma
+  const remainingVol = Math.max(v0 * 0.06, v0 - area * x);
+  const springForceN = p0 * area * Math.pow(v0 / remainingVol, gamma);
+
+  // Quadratic hydraulic orifice damper: F_damp = c * v * |v| (higher rebound snubber damping)
+  const cComp = Math.max(0, p?.orificeDampCompNS2M2 ?? 28_000);
+  const cReb = Math.max(0, p?.orificeDampRebNS2M2 ?? 62_000);
+  const c = v >= 0 ? cComp : cReb;
+  const damperForceN = c * v * Math.abs(v);
+
+  // Unilateral ground contact (tire cannot pull downward on tarmac)
+  const normalForceN = Math.max(0, springForceN + damperForceN);
+
+  const muPeak = clamp(p?.muPeak ?? 0.85, 0.05, 1.5);
+  const slipAlpha = clamp(input.slipAngleRad ?? 0, -Math.PI * 0.5, Math.PI * 0.5);
+  const slipKappa = clamp(input.longitudinalSlip ?? 0, -1, 1);
+
+  const muLat = pacejkaMagicFormula(
+    slipAlpha,
+    muPeak,
+    p?.pacejkaBy ?? 9.5,
+    p?.pacejkaCy ?? 1.35,
+    p?.pacejkaEy ?? -0.4,
+  );
+  const muLong = pacejkaMagicFormula(
+    slipKappa,
+    muPeak,
+    p?.pacejkaBx ?? 11.0,
+    p?.pacejkaCx ?? 1.55,
+    p?.pacejkaEx ?? -0.25,
+  );
+
+  // Combined traction circle scaling so sqrt(F_x^2 + F_y^2) <= muPeak * F_normal
+  let fLat = -normalForceN * muLat;
+  let fLong = normalForceN * muLong;
+  const fTotal = Math.hypot(fLat, fLong);
+  const fMax = normalForceN * muPeak;
+  if (fTotal > fMax && fTotal > 1e-6) {
+    const scale = fMax / fTotal;
+    fLat *= scale;
+    fLong *= scale;
+  }
+
+  const speed = Math.max(0, input.groundSpeedMps ?? 0);
+  const slipMag = Math.hypot(Math.sin(slipAlpha) * 2.2, slipKappa * 1.4);
+  const impactSpinup = smoothstep(v, 0.6, 3.2) * smoothstep(speed, 18, 55);
+  const skidSmoke = smoothstep(slipMag, 0.14, 0.65) * smoothstep(speed, 10, 45);
+  const loadWeight = smoothstep(normalForceN, 4_000, 45_000);
+
+  res.springForceN = springForceN;
+  res.damperForceN = damperForceN;
+  res.normalForceN = normalForceN;
+  res.lateralForceN = fLat;
+  res.longitudinalForceN = fLong;
+  res.strokeFraction = clamp(x / Math.max(1e-4, maxStroke), 0, 1);
+  res.tireSmokeIntensity = clamp(Math.max(impactSpinup, skidSmoke) * loadWeight, 0, 1);
+  return res;
+}

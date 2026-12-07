@@ -3,6 +3,7 @@ import { bodyLatLonToLocal } from '../explorer/TileMath';
 import type { WeatherKind, WeatherMode } from './Weather';
 import type { VolumetricCloudPass } from '../rendering/VolumetricClouds';
 import {
+  CLOUD_SHADOW_ON,
   GROUND_SNOW,
   GROUND_WETNESS,
   MOON_LIGHT,
@@ -47,16 +48,16 @@ export interface LiveWeather {
   label: string;
 }
 
-// CloudSea reference lighting palettes calibrated for AgX + 5:1 sculptural 4K cumulus contrast
-const DAY_SUN = new THREE.Color('#fff8ed').multiplyScalar(3.55);
-const DAY_SKY = new THREE.Color('#5486d4').multiplyScalar(0.78);
-const DAY_BOUNCE = new THREE.Color('#6d86ab').multiplyScalar(0.62);
-const DAY_HORIZON = new THREE.Color('#a6cff6').multiplyScalar(1.12);
+// Physically calibrated warm-ivory sunlit crest vs natural cool slate-blue shadow belly palettes (Image 2 & Image 3)
+const DAY_SUN = new THREE.Color('#fff5e2').multiplyScalar(4.25);
+const DAY_SKY = new THREE.Color('#5a84c6').multiplyScalar(0.62);
+const DAY_BOUNCE = new THREE.Color('#425674').multiplyScalar(0.42);
+const DAY_HORIZON = new THREE.Color('#8cbce8').multiplyScalar(1.04);
 
-const GOLD_SUN = new THREE.Color('#ffaa74').multiplyScalar(4.0);
-const GOLD_SKY = new THREE.Color('#b49ee0').multiplyScalar(1.12);
-const GOLD_BOUNCE = new THREE.Color('#c88aa6').multiplyScalar(0.85);
-const GOLD_HORIZON = new THREE.Color('#eb966c').multiplyScalar(1.25);
+const GOLD_SUN = new THREE.Color('#ff8e38').multiplyScalar(5.35);
+const GOLD_SKY = new THREE.Color('#4a5692').multiplyScalar(0.68);
+const GOLD_BOUNCE = new THREE.Color('#2c2846').multiplyScalar(0.44);
+const GOLD_HORIZON = new THREE.Color('#e48248').multiplyScalar(1.16);
 
 const NIGHT_SKY_BASE = new THREE.Color(0.0014, 0.0022, 0.0052);
 const NIGHT_BOUNCE_BASE = new THREE.Color(0.0008, 0.0013, 0.0032);
@@ -219,6 +220,7 @@ export class EarthClouds {
 
   public hide(): void {
     this.pass.enabled = false;
+    CLOUD_SHADOW_ON.value = 0;
     this.inside = 0;
     this.wxInitialized = false;
     SKY_AURORA.value = 0;
@@ -274,14 +276,14 @@ export class EarthClouds {
       : manualClear
         ? 0.16
         : storm
-          ? 0.84
+          ? 0.86
           : rainy
-            ? 0.62
-            : THREE.MathUtils.lerp(0.38, 0.58, liveCover) * (1 - nightPre * 0.35);
+            ? 0.66
+            : THREE.MathUtils.lerp(0.46, 0.64, liveCover) * (1 - nightPre * 0.35);
 
     const overcastT = rainy;
     // Calibrated volumetric cumulus deck: Clear starry nights & Aurora skies open up completely (0.0);
-    // snow/rain show dramatic sculpted alpine clouds with crisp visibility; storm builds towering dark anvil decks.
+    // fair weather sculpts bold towering cumulus clusters with clear canyon/lake sightlines below.
     const deckT = clearStarryNight
       ? 0.0
       : manualClear
@@ -290,7 +292,7 @@ export class EarthClouds {
           ? 0.58
           : rainy
             ? 0.36
-            : THREE.MathUtils.lerp(0.22, 0.30, liveCover) * (1 - nightPre * 0.45);
+            : THREE.MathUtils.lerp(0.21, 0.28, liveCover) * (1 - nightPre * 0.45);
 
     // Authentic ISA Lifting Condensation Level (LCL) clearance: fair-weather cumulus bases float
     // ~1.85-2.15 km above low-to-mid terrain/rooftops (e.g. Sao Paulo 0.76 km -> ~2.6 km MSL),
@@ -298,10 +300,11 @@ export class EarthClouds {
     // Himalayan giants like Mount Everest (8,849 m) pierce dramatically ABOVE the cloud sea!
     const liftT = manualClear ? 2.15 : storm ? 1.55 : rainy ? 1.75 : 1.85;
     const minMslKm = manualClear ? 2.2 : storm ? 1.65 : rainy ? 1.85 : 1.9;
-    const maxBaseMslKm = manualClear ? 3.85 : storm ? 4.8 : rainy ? 4.45 : 4.15;
-    const thickT = manualClear ? 1.65 : storm ? 4.5 : rainy ? 2.6 : 2.25 + 0.45 * coverT;
+    const maxBaseMslKm = manualClear ? 3.85 : storm ? 4.8 : rainy ? 4.45 : 4.05;
+    // Tall cohesive 3D cumulus towers (2.5-2.85 km vertical relief, capping cleanly below Everest's 8.85 km peak!)
+    const thickT = manualClear ? 1.95 : storm ? 4.5 : rainy ? 2.85 : 2.55 + 0.42 * coverT;
     const stratusT = overcastT && !storm ? THREE.MathUtils.smoothstep(coverT, 0.76, 0.96) : 0;
-    const densityT = manualClear ? 1.48 : storm ? 1.95 : rainy ? 1.65 : 1.68;
+    const densityT = manualClear ? 2.15 : storm ? 2.90 : rainy ? 2.55 : 2.65;
 
     const e = (this.eased ??= {
       cover: coverT,
@@ -374,11 +377,12 @@ export class EarthClouds {
     u.uPatchNorth.value.copy(this.patchNorth);
 
     u.uSunDir.value.copy(sunDirWorld).normalize();
-    // Temporal reprojection accumulates IGN-jittered samples smoothly for crisp sculptural cumulus.
-    u.uSteps.value = perf.tier === 'high' ? 58 : perf.tier === 'medium' ? 48 : 34;
+    // Temporal reprojection + 3x3 bilateral upsample for smooth, zero-pixelation volumetric clouds.
+    u.uSteps.value = perf.tier === 'high' ? 58 : perf.tier === 'medium' ? 46 : 36;
     u.uSunSteps.value = perf.tier === 'low' ? 3 : 4;
     u.uDetail.value = perf.tier === 'low' ? 0 : 1;
     u.uFlash.value = lightningFlash;
+    this.pass.syncGroundShadows();
 
     // Continuous solar elevation lighting matching CloudSea Day / Dawn-Dusk / Night palettes
     const up = this.v1.subVectors(camera.position, centre).normalize();
@@ -434,12 +438,12 @@ export class EarthClouds {
     //  - Live temperature/snow_depth slope-masked snow accumulation, PBR rain wetness & valley fog
     SKY_TIME.value = this.evolveS;
     const cirrusTarget = manualClear
-      ? 0.22
+      ? 0.28
       : storm
-        ? 0.65
+        ? 0.72
         : w
-          ? THREE.MathUtils.clamp(0.18 + w.coverHigh * 0.82, 0.16, 1.0)
-          : 0.34;
+          ? THREE.MathUtils.clamp(0.28 + w.coverHigh * 0.72, 0.26, 1.0)
+          : 0.44;
     const auroraTarget = this.spaceWeather.auroraAt(lat, lon, sunUp);
     const sunForRainbow = THREE.MathUtils.smoothstep(sunUp, 0.02, 0.12) * (1 - THREE.MathUtils.smoothstep(sunUp, 0.56, 0.72));
     const moistureForRainbow =

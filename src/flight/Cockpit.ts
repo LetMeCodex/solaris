@@ -3,14 +3,14 @@ import type { JetTelemetry } from './JetController';
 import { formatDistance, formatEta, formatSpeed } from './worlds';
 
 /**
- * The SX-1's cockpit: panel, glare shield, HUD combiner and three live displays.
+ * The SX-1 Kestrel's cockpit: panel, matte glare shield, dual-post HUD combiner frame,
+ * and three high-DPI live emerald tactical displays (`512x512`, zero `shadowBlur`).
  *
- *  - NAV: the Solar System from above (ecliptic), the real positions of the planets now, on a
- *    log-radius scale so Mercury and Neptune both fit, with the jet and the target marked.
- *  - TGT: the target, its range and closing speed, and an attitude ball.
- *  - ENG: throttle, boost energy, speed, drive state.
+ *  - NAV: Solar System ecliptic overview with log-radius planetary orbits, jet & target markers.
+ *  - TGT: Target telemetry, range, closing speed, ETA, and crisp artificial-horizon attitude ball.
+ *  - ENG: Throttle, boost/afterburner energy, IAS/Mach, G-load, altitude, FBW mode & GPWS warnings.
  *
- * Built in the jet frame (metres, nose -Z), shown only in the cockpit view.
+ * Built in the jet frame (metres, nose -Z), shown only in the fallback cockpit view.
  */
 
 export interface NavPoint {
@@ -21,21 +21,23 @@ export interface NavPoint {
   colour: string;
 }
 
-const S = 256;
+const LOGICAL = 256;
+const BACKING = 512;
+const DPR = BACKING / LOGICAL;
 
 function screen(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; tex: THREE.CanvasTexture } {
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = S;
+  canvas.width = canvas.height = BACKING;
   const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 16;
   return { canvas, ctx, tex };
 }
 
 const MONO = '"JetBrains Mono", ui-monospace, monospace';
-const MINT = '#6dfcc0';
-const AMBER = '#f4cd72';
+const MINT = '#5cffaa';
+const AMBER = '#ffc454';
 
 export class Cockpit {
   public readonly group = new THREE.Group();
@@ -49,7 +51,8 @@ export class Cockpit {
     const panelMat = new THREE.MeshStandardMaterial({ color: 0x14171b, roughness: 0.90, metalness: 0.16, envMapIntensity: 0.28 });
     const shieldMat = new THREE.MeshStandardMaterial({ color: 0x0a0b0e, roughness: 0.96, metalness: 0.05, envMapIntensity: 0.20 });
     const bezelMat = new THREE.MeshStandardMaterial({ color: 0x1d2128, roughness: 0.78, metalness: 0.30, envMapIntensity: 0.32 });
-    this.disposables.push(panelMat, shieldMat, bezelMat, this.nav.tex, this.tgt.tex, this.eng.tex);
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x15181c, roughness: 0.72, metalness: 0.55, envMapIntensity: 0.48 });
+    this.disposables.push(panelMat, shieldMat, bezelMat, postMat, this.nav.tex, this.tgt.tex, this.eng.tex);
 
     // Panel: tilted back towards the pilot, below the eye line
     const panelGeo = new THREE.BoxGeometry(1.0, 0.34, 0.08);
@@ -62,6 +65,16 @@ export class Cockpit {
     const shield = new THREE.Mesh(shieldGeo, shieldMat);
     shield.position.set(0, 0.875, -5.12);
     this.group.add(shield);
+
+    // Dual vertical HUD combiner stanchions rising from the glare shield
+    const postGeo = new THREE.BoxGeometry(0.014, 0.21, 0.032);
+    for (const side of [-1, 1]) {
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(side * 0.115, 0.98, -5.14);
+      post.rotation.z = side * 0.05;
+      this.group.add(post);
+    }
+
     // Side consoles
     const consoleGeo = new THREE.BoxGeometry(0.16, 0.12, 0.9);
     for (const side of [-1, 1]) {
@@ -69,7 +82,7 @@ export class Cockpit {
       c.position.set(side * 0.38, 0.68, -4.45);
       this.group.add(c);
     }
-    this.disposables.push(panelGeo, shieldGeo, consoleGeo);
+    this.disposables.push(panelGeo, shieldGeo, consoleGeo, postGeo);
 
     // Displays
     const faceGeo = new THREE.PlaneGeometry(0.25, 0.25);
@@ -108,25 +121,26 @@ export class Cockpit {
   }
 
   private frame(ctx: CanvasRenderingContext2D, title: string): void {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.shadowBlur = 0;
     ctx.fillStyle = '#040907';
-    ctx.fillRect(0, 0, S, S);
-    ctx.fillStyle = 'rgba(88, 255, 170, 0.09)';
-    ctx.fillRect(5, 5, S - 10, 22);
+    ctx.fillRect(0, 0, LOGICAL, LOGICAL);
+    ctx.fillStyle = 'rgba(88, 255, 170, 0.11)';
+    ctx.fillRect(5, 5, LOGICAL - 10, 22);
     ctx.font = `700 13px ${MONO}`;
     ctx.fillStyle = MINT;
     ctx.textAlign = 'left';
     ctx.fillText(title, 10, 20);
-    ctx.strokeStyle = 'rgba(88, 255, 170, 0.42)';
+    ctx.strokeStyle = 'rgba(88, 255, 170, 0.46)';
     ctx.lineWidth = 1.2;
-    ctx.strokeRect(4.5, 4.5, S - 9, S - 9);
+    ctx.strokeRect(4.5, 4.5, LOGICAL - 9, LOGICAL - 9);
   }
 
   private drawNav(planets: NavPoint[], jet: { x: number; z: number }, target: { x: number; z: number } | null, t: JetTelemetry): void {
     const ctx = this.nav.ctx;
     this.frame(ctx, 'NAV · SYSTEM');
-    const cx = S / 2;
-    const cy = S / 2 + 8;
-    // Log radius: 0.3 AU → 10 px, 40 AU → 110 px (1 AU = 56,355 units)
+    const cx = LOGICAL / 2;
+    const cy = LOGICAL / 2 + 8;
     const AU = 56355;
     const map = (x: number, z: number): [number, number] => {
       const r = Math.hypot(x, z) / AU;
@@ -134,7 +148,7 @@ export class Cockpit {
       const a = Math.atan2(z, x);
       return [cx + Math.cos(a) * rr, cy + Math.sin(a) * rr];
     };
-    ctx.strokeStyle = 'rgba(109,252,192,0.14)';
+    ctx.strokeStyle = 'rgba(109,252,192,0.16)';
     for (const p of planets) {
       const [px, py] = map(p.x, p.z);
       ctx.beginPath();
@@ -152,7 +166,7 @@ export class Cockpit {
       ctx.beginPath();
       ctx.arc(px, py, 2.6, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = 'rgba(238,233,222,0.55)';
+      ctx.fillStyle = 'rgba(238,233,222,0.62)';
       ctx.fillText(p.name.slice(0, 3).toUpperCase(), px + 4, py - 3);
     }
     if (target) {
@@ -168,9 +182,9 @@ export class Cockpit {
     ctx.lineTo(jx - 4, jy + 4);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = 'rgba(238,233,222,0.6)';
-    ctx.fillText(`${(Math.hypot(jet.x, jet.z) / AU).toFixed(3)} AU FROM SUN`, 10, S - 12);
-    ctx.fillText(t.anchor ? `FRAME ${t.anchor.toUpperCase()}` : 'FRAME SUN', 10, S - 26);
+    ctx.fillStyle = 'rgba(238,233,222,0.68)';
+    ctx.fillText(`${(Math.hypot(jet.x, jet.z) / AU).toFixed(3)} AU FROM SUN`, 10, LOGICAL - 12);
+    ctx.fillText(t.anchor ? `FRAME ${t.anchor.toUpperCase()}` : 'FRAME SUN', 10, LOGICAL - 26);
   }
 
   private drawTarget(t: JetTelemetry): void {
@@ -178,14 +192,14 @@ export class Cockpit {
     this.frame(ctx, 'TGT');
     ctx.font = `600 22px ${MONO}`;
     ctx.fillStyle = AMBER;
-    ctx.fillText(t.target.toUpperCase(), 12, 54);
+    ctx.fillText((t.target ?? '').toUpperCase(), 12, 54);
     ctx.font = `14px ${MONO}`;
-    ctx.fillStyle = 'rgba(238,233,222,0.8)';
+    ctx.fillStyle = 'rgba(238,233,222,0.85)';
     ctx.fillText(`RNG ${formatDistance(t.targetDistKm)}`, 12, 80);
     ctx.fillText(`CLS ${formatSpeed(Math.max(0, t.closingMps))}`, 12, 100);
     ctx.fillText(`ETA ${formatEta(t.targetEtaS)}`, 12, 120);
     // Attitude ball
-    const cx = S / 2;
+    const cx = LOGICAL / 2;
     const cy = 188;
     const r = 50;
     ctx.save();
@@ -205,7 +219,7 @@ export class Cockpit {
     ctx.moveTo(-r, off);
     ctx.lineTo(r, off);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(230,250,240,0.75)';
+    ctx.strokeStyle = 'rgba(230,250,240,0.8)';
     ctx.lineWidth = 1.2;
     for (const deg of [-20, -10, 10, 20]) {
       const py = off - (deg / 90) * r;
@@ -228,7 +242,7 @@ export class Cockpit {
     ctx.lineTo(cx + 8, cy);
     ctx.stroke();
     ctx.lineWidth = 1.4;
-    ctx.strokeStyle = 'rgba(88,255,170,0.55)';
+    ctx.strokeStyle = 'rgba(88,255,170,0.58)';
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.stroke();
@@ -242,7 +256,7 @@ export class Cockpit {
       ctx.strokeRect(x, 40, 34, 150);
       ctx.fillStyle = colour;
       ctx.fillRect(x + 3, 40 + 147 * (1 - v), 28, 147 * v);
-      ctx.fillStyle = 'rgba(232,244,238,0.82)';
+      ctx.fillStyle = 'rgba(232,244,238,0.85)';
       ctx.font = `600 11px ${MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(label, x + 17, 208);
@@ -256,9 +270,9 @@ export class Cockpit {
     ctx.fillStyle = MINT;
     ctx.fillText(formatSpeed(ias), 112, 58);
     ctx.font = `600 12px ${MONO}`;
-    ctx.fillStyle = 'rgba(232,244,238,0.82)';
+    ctx.fillStyle = 'rgba(232,244,238,0.85)';
     ctx.fillText(t.airWorld ? `IAS  ${Math.round(ias * 1.943844)} KT` : 'VACUUM', 112, 80);
-    ctx.fillText(t.airWorld ? `MACH ${t.mach.toFixed(2)}` : `DRV  ${t.speedTier.toUpperCase()}`, 112, 100);
+    ctx.fillText(t.airWorld ? `MACH ${t.mach.toFixed(2)}` : `DRV  ${(t.speedTier ?? 'aero').toUpperCase()}`, 112, 100);
     ctx.fillText(`G    ${t.gLoad.toFixed(1)}`, 112, 120);
     ctx.fillText(`ALT  ${formatDistance(t.altKm)}`, 112, 140);
     ctx.fillText(`FBW  ${(t.fbwMode ?? (t.assist ? 'norm' : 'raw')).toUpperCase()}`, 112, 160);

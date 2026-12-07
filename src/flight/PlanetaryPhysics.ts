@@ -688,3 +688,377 @@ export function computeThrustToWeight(thrustN: number, massKg: number, gEffMps2:
   if (weightN <= 1e-6) return thrustN > 0 ? Infinity : 0;
   return thrustN / weightN;
 }
+
+/** Stefan-Boltzmann constant sigma_SB, W / (m^2 * K^4). */
+export const STEFAN_BOLTZMANN = 5.670374419e-8;
+
+/**
+ * NASA Sutton-Graves convective stagnation-point heating constants k
+ * in W / (m^2 * sqrt(kg/m^3 / m) * (m/s)^3) = kg^(1/2) / m.
+ * Reference: Sutton & Graves (1971), NASA TR R-376.
+ */
+export const SUTTON_GRAVES_K: Record<string, number> = {
+  Earth: 1.7415e-4,
+  Mars: 1.9027e-4,
+  Venus: 1.896e-4,
+  Titan: 1.74e-4,
+  Jupiter: 0.6556e-4,
+  Saturn: 0.6556e-4,
+  Uranus: 0.6556e-4,
+  Neptune: 0.6556e-4,
+};
+
+export interface UpperAtmosphereState extends AtmosphericState {
+  /** Mean molecular weight M(z), g/mol (drops in thermosphere due to O2 dissociation & He/H). */
+  meanMolecularWeightGPerMol: number;
+  /** Local gravitational acceleration g(z) including inverse-square altitude attenuation, m/s^2. */
+  localGravityMps2: number;
+  /** Local pressure scale height H = R * T / g, km. */
+  scaleHeightKm: number;
+  /** Atmospheric regime tag for HUD / reentry telemetry. */
+  regime: 'homosphere' | 'thermosphere' | 'exosphere' | 'vacuum';
+}
+
+export interface SuttonGravesResult {
+  /** Stagnation-point convective heat flux q_dot = k * sqrt(rho / R_n) * v^3, W/m^2. */
+  convectiveHeatFluxWM2: number;
+  /** Sutton-Graves constant k used for the planet's gas composition. */
+  kConstant: number;
+  /** Radiation-equilibrium nose wall temperature (q_dot / (eps * sigma))^0.25, K. */
+  wallTempK: number;
+  /** Normalized visual bow-plasma intensity [0..1] for reentry glow shaders. */
+  plasmaHeatFactor: number;
+}
+
+const EARTH_RADIUS_KM = 6371.0;
+const EARTH_HOMOSPHERE_TOP_KM = 86.0;
+const EARTH_EXOSPHERE_TOP_KM = 1000.0;
+
+/**
+ * Smooth Earth NRLMSISE-00 / Jacchia-Roberts thermospheric molecular weight M(z) in g/mol.
+ * Exact 28.9644 g/mol at 86 km mesopause; transitions through atomic oxygen (~16 g/mol at 400 km)
+ * into helium/hydrogen exosphere (~4.8 g/mol at 1000 km).
+ */
+function earthThermosphereMolecularWeight(altKm: number): number {
+  const dz = Math.max(0, altKm - EARTH_HOMOSPHERE_TOP_KM);
+  // Two-stage diffusive separation: O2 dissociation (86..320 km) + He/H transition (450..1000 km)
+  const wDissoc = 1 - Math.exp(-Math.pow(dz / 135, 1.35));
+  const wExo = smoothstep(380, 960, altKm);
+  const mAtomic = 28.9644 - (28.9644 - 16.0) * wDissoc;
+  return mAtomic - (mAtomic - 4.6) * wExo;
+}
+
+/**
+ * Smooth Bates-Walker / NRLMSISE-00 Earth thermospheric kinetic temperature T(z), K.
+ * Exact C0/C1 continuity at 86 km (186.65 K) rising smoothly toward exospheric T_inf(F10.7).
+ */
+function earthThermosphereTempK(altKm: number, tBaseK: number, f107SolarFlux: number): number {
+  const dz = Math.max(0, altKm - EARTH_HOMOSPHERE_TOP_KM);
+  const tInf = clamp(620 + 2.65 * clamp(f107SolarFlux, 65, 300), 700, 1550);
+  // Smooth S-shaped transition (zero slope at 86 km matching isothermal mesopause, rapid rise 100..220 km)
+  const s = 0.0215;
+  const x = s * dz;
+  const rise = 1 - Math.exp(-(x * x) / (1 + 0.85 * x));
+  return tBaseK + (tInf - tBaseK) * rise;
+}
+
+/**
+ * Exact raw hydrostatic integration of a PlanetThermoProfile up to `altKm` without the Karman fade,
+ * used to anchor the 0–86 km US Standard Atmosphere 1976 homosphere seamlessly to the thermosphere.
+ */
+function integrateHomosphere(profile: PlanetThermoProfile, altKm: number): { p: number; t: number } {
+  const hKm = Math.max(-10, altKm);
+  const layers = profile.layers;
+  const R = profile.gasConstantJPerKgK;
+  const g = profile.hydroGravityMps2;
+
+  let p = profile.surfacePressurePa;
+  let t = profile.surfaceTempK;
+
+  if (hKm < 0) {
+    const l0 = layers[0];
+    const lapsePerM = l0.lapseKPerKm / 1000;
+    const dhM = hKm * 1000;
+    t = Math.max(20, l0.baseTempK + lapsePerM * dhM);
+    if (Math.abs(lapsePerM) > 1e-10) {
+      p = profile.surfacePressurePa * Math.pow(t / l0.baseTempK, -g / (R * lapsePerM));
+    } else {
+      p = profile.surfacePressurePa * Math.exp((-g * dhM) / (R * l0.baseTempK));
+    }
+    return { p, t };
+  }
+
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    const nextBaseKm = i + 1 < layers.length ? layers[i + 1].baseAltKm : Infinity;
+    const topOfSliceKm = Math.min(hKm, nextBaseKm);
+    const dhKm = topOfSliceKm - layer.baseAltKm;
+    if (dhKm < 0) break;
+
+    const dhM = dhKm * 1000;
+    const lapsePerM = layer.lapseKPerKm / 1000;
+    const baseT = Math.max(20, layer.baseTempK);
+    t = Math.max(20, baseT + lapsePerM * dhM);
+
+    if (dhM > 0) {
+      if (Math.abs(lapsePerM) > 1e-10) {
+        p *= Math.pow(t / baseT, -g / (R * lapsePerM));
+      } else {
+        p *= Math.exp((-g * dhM) / (R * baseT));
+      }
+    }
+    if (hKm <= nextBaseKm) break;
+  }
+
+  return { p, t };
+}
+
+/**
+ * Seamless upper-atmosphere model spanning US Standard Atmosphere 1976 (0–86 km) into a
+ * calibrated NRLMSISE-00 / Bates-Walker thermospheric & exospheric tail (86–1000 km on Earth,
+ * and scale-height thermospheric extensions on Mars/Venus/Titan/gas giants).
+ *
+ * Guarantees exact C0/C1 continuity across the 86 km mesopause with zero allocations and
+ * non-zero thermospheric density across 86–1000 km for realistic orbital drag and reentry heating.
+ *
+ * @param bodyName Celestial body name (e.g. 'Earth', 'Mars', 'Venus', 'Titan').
+ * @param altKm Geometric altitude above datum, km.
+ * @param f107SolarFlux Optional 10.7 cm solar radio flux index in SFU (default 150 = mean solar activity).
+ * @param out Optional pre-allocated output object for zero-GC per-frame queries.
+ */
+export function sampleUpperAtmosphere(
+  bodyName: string,
+  altKm: number,
+  f107SolarFlux = 150,
+  out?: UpperAtmosphereState,
+): UpperAtmosphereState {
+  const target: UpperAtmosphereState = out ?? {
+    bodyName,
+    altKm: 0,
+    tempK: 120,
+    pressurePa: 0,
+    densityKgM3: 0,
+    densityRel: 0,
+    gamma: 1.4,
+    gasConstantJPerKgK: 287.05287,
+    soundSpeedMps: 0,
+    surfacePressurePa: 0,
+    surfaceTempK: 120,
+    topKm: 0,
+    hasOxygen: false,
+    isVacuum: true,
+    meanMolecularWeightGPerMol: 28.9644,
+    localGravityMps2: G0,
+    scaleHeightKm: 0,
+    regime: 'vacuum',
+  };
+
+  const profile = getBodyAtmosphereProfile(bodyName);
+  const clampedAltKm = Number.isFinite(altKm) ? altKm : 0;
+
+  if (!profile) {
+    const body = findBodyDefinition(bodyName);
+    const meanT = body?.physical.meanTemperatureK ?? 120;
+    target.bodyName = bodyName;
+    target.altKm = clampedAltKm;
+    target.tempK = meanT;
+    target.pressurePa = 0;
+    target.densityKgM3 = 0;
+    target.densityRel = 0;
+    target.gamma = 1.4;
+    target.gasConstantJPerKgK = 287.05287;
+    target.soundSpeedMps = 0;
+    target.surfacePressurePa = 0;
+    target.surfaceTempK = meanT;
+    target.topKm = 0;
+    target.hasOxygen = false;
+    target.isVacuum = true;
+    target.meanMolecularWeightGPerMol = 28.9644;
+    target.localGravityMps2 = 0;
+    target.scaleHeightKm = 0;
+    target.regime = 'vacuum';
+    return target;
+  }
+
+  const isEarth = profile.name === 'Earth';
+  const homoTopKm = isEarth ? EARTH_HOMOSPHERE_TOP_KM : profile.topKm * 0.85;
+  const exoTopKm = isEarth ? EARTH_EXOSPHERE_TOP_KM : Math.min(1000, Math.max(profile.topKm * 3.5, 450));
+  const gravParams = resolveBodyGravityParams(profile.name);
+  const radiusKm = Math.max(100, gravParams.meanRadiusM * 0.001 || EARTH_RADIUS_KM);
+  const rRatio = radiusKm / (radiusKm + Math.max(0, clampedAltKm));
+  const gLocal = profile.hydroGravityMps2 * rRatio * rRatio;
+
+  if (clampedAltKm <= homoTopKm) {
+    const { p, t } = integrateHomosphere(profile, clampedAltKm);
+    const R = profile.gasConstantJPerKgK;
+    const Z = profile.compressibilityFn ? profile.compressibilityFn(Math.max(0, clampedAltKm), t) : 1;
+    const gamma = profile.gammaFn(t);
+    const rho = p / (Z * R * t);
+    target.bodyName = profile.name;
+    target.altKm = clampedAltKm;
+    target.tempK = t;
+    target.pressurePa = p;
+    target.densityKgM3 = rho;
+    target.densityRel = rho / RHO_SEA_EARTH;
+    target.gamma = gamma;
+    target.gasConstantJPerKgK = R;
+    target.soundSpeedMps = Math.sqrt(gamma * R * t * Z);
+    target.surfacePressurePa = profile.surfacePressurePa;
+    target.surfaceTempK = profile.surfaceTempK;
+    target.topKm = exoTopKm;
+    target.hasOxygen = profile.hasOxygen;
+    target.isVacuum = false;
+    target.meanMolecularWeightGPerMol = R_UNIVERSAL / R;
+    target.localGravityMps2 = gLocal;
+    target.scaleHeightKm = (R * t) / (Math.max(0.05, gLocal) * 1000);
+    target.regime = 'homosphere';
+    return target;
+  }
+
+  if (clampedAltKm >= exoTopKm) {
+    const tExo = isEarth
+      ? earthThermosphereTempK(exoTopKm, 186.65, f107SolarFlux)
+      : Math.max(80, profile.layers[profile.layers.length - 1].baseTempK * 1.8);
+    const mExo = isEarth ? earthThermosphereMolecularWeight(exoTopKm) : R_UNIVERSAL / profile.gasConstantJPerKgK;
+    const rExo = R_UNIVERSAL / mExo;
+    target.bodyName = profile.name;
+    target.altKm = clampedAltKm;
+    target.tempK = tExo;
+    target.pressurePa = 0;
+    target.densityKgM3 = 0;
+    target.densityRel = 0;
+    target.gamma = isEarth ? 1.667 : profile.gammaFn(tExo);
+    target.gasConstantJPerKgK = rExo;
+    target.soundSpeedMps = 0;
+    target.surfacePressurePa = profile.surfacePressurePa;
+    target.surfaceTempK = profile.surfaceTempK;
+    target.topKm = exoTopKm;
+    target.hasOxygen = profile.hasOxygen;
+    target.isVacuum = true;
+    target.meanMolecularWeightGPerMol = mExo;
+    target.localGravityMps2 = gLocal;
+    target.scaleHeightKm = (rExo * tExo) / (Math.max(0.05, gLocal) * 1000);
+    target.regime = 'vacuum';
+    return target;
+  }
+
+  // Hydrostatic integration from homoTopKm to clampedAltKm using composite midpoint rule
+  // so pressure & density remain strictly C1-continuous across homoTopKm and follow hydrostatic balance.
+  const base = integrateHomosphere(profile, homoTopKm);
+  const STEPS = 28;
+  const dzKm = (clampedAltKm - homoTopKm) / STEPS;
+  const dzM = dzKm * 1000;
+  let lnPRatio = 0;
+
+  for (let i = 0; i < STEPS; i++) {
+    const zMid = homoTopKm + (i + 0.5) * dzKm;
+    const rr = radiusKm / (radiusKm + zMid);
+    const gMid = profile.hydroGravityMps2 * rr * rr;
+    let tMid: number;
+    let rMid: number;
+    if (isEarth) {
+      tMid = earthThermosphereTempK(zMid, base.t, f107SolarFlux);
+      const mMid = earthThermosphereMolecularWeight(zMid);
+      rMid = R_UNIVERSAL / mMid;
+    } else {
+      const tInf = Math.max(base.t * 1.6, 180);
+      tMid = base.t + (tInf - base.t) * (1 - Math.exp(-0.015 * (zMid - homoTopKm)));
+      rMid = profile.gasConstantJPerKgK;
+    }
+    lnPRatio -= (gMid * dzM) / Math.max(1e-3, rMid * tMid);
+  }
+
+  const tNow = isEarth
+    ? earthThermosphereTempK(clampedAltKm, base.t, f107SolarFlux)
+    : base.t + (Math.max(base.t * 1.6, 180) - base.t) * (1 - Math.exp(-0.015 * (clampedAltKm - homoTopKm)));
+  const mNow = isEarth ? earthThermosphereMolecularWeight(clampedAltKm) : R_UNIVERSAL / profile.gasConstantJPerKgK;
+  const rNow = R_UNIVERSAL / mNow;
+
+  // Smooth C1 taper over top 8% of exosphere into vacuum
+  const fadeStart = exoTopKm * 0.92;
+  const fade = clampedAltKm > fadeStart ? 1 - smoothstep(fadeStart, exoTopKm, clampedAltKm) : 1;
+  const pNow = base.p * Math.exp(lnPRatio) * fade;
+  const rhoNow = pNow / Math.max(1e-3, rNow * tNow);
+  // Diatomic (1.4) transitions toward monatomic atomic O / He (1.667) in upper thermosphere
+  const monatomicBlend = isEarth ? clamp((28.9644 - mNow) / (28.9644 - 16.0), 0, 1) : 0;
+  const gammaNow = isEarth ? 1.4 + (1.667 - 1.4) * monatomicBlend : profile.gammaFn(tNow);
+
+  target.bodyName = profile.name;
+  target.altKm = clampedAltKm;
+  target.tempK = tNow;
+  target.pressurePa = pNow;
+  target.densityKgM3 = rhoNow;
+  target.densityRel = rhoNow / RHO_SEA_EARTH;
+  target.gamma = gammaNow;
+  target.gasConstantJPerKgK = rNow;
+  target.soundSpeedMps = rhoNow > 1e-18 ? Math.sqrt(gammaNow * rNow * tNow) : 0;
+  target.surfacePressurePa = profile.surfacePressurePa;
+  target.surfaceTempK = profile.surfaceTempK;
+  target.topKm = exoTopKm;
+  target.hasOxygen = profile.hasOxygen;
+  target.isVacuum = fade <= 0 || rhoNow <= 1e-18;
+  target.meanMolecularWeightGPerMol = mNow;
+  target.localGravityMps2 = gLocal;
+  target.scaleHeightKm = (rNow * tNow) / (Math.max(0.05, gLocal) * 1000);
+  target.regime = clampedAltKm > (isEarth ? 500 : exoTopKm * 0.65) ? 'exosphere' : 'thermosphere';
+  return target;
+}
+
+/**
+ * Exact NASA Sutton-Graves convective stagnation-point reentry heating equation:
+ *   q_dot = k * sqrt(rho / R_n) * v^3   [W/m^2]
+ *
+ * Also computes radiation-equilibrium nose wall temperature (T_wall = (q_dot / (eps * sigma))^0.25)
+ * and a normalized [0..1] bow-shock plasma glow factor suitable for ShockEffects.
+ *
+ * @param densityKgM3 Ambient atmospheric density rho, kg/m^3.
+ * @param speedMps Freestream relative velocity v, m/s.
+ * @param noseRadiusM Effective nose/leading-edge radius of curvature R_n, m (default 0.35 m).
+ * @param planetOrK Planet name ('Earth', 'Mars', 'Venus', 'Titan', 'Jupiter', ...) or explicit k constant.
+ * @param emissivity Surface thermal emissivity epsilon (default 0.85 for carbon-carbon / TPS tiles).
+ * @param out Optional pre-allocated output object for zero-GC per-frame updates.
+ */
+export function computeSuttonGravesHeatFlux(
+  densityKgM3: number,
+  speedMps: number,
+  noseRadiusM = 0.35,
+  planetOrK: string | number = 'Earth',
+  emissivity = 0.85,
+  out?: SuttonGravesResult,
+): SuttonGravesResult {
+  const target: SuttonGravesResult = out ?? {
+    convectiveHeatFluxWM2: 0,
+    kConstant: SUTTON_GRAVES_K.Earth,
+    wallTempK: 200,
+    plasmaHeatFactor: 0,
+  };
+
+  let k = SUTTON_GRAVES_K.Earth;
+  if (typeof planetOrK === 'number') {
+    k = Math.max(0, planetOrK);
+  } else if (planetOrK) {
+    const key = planetOrK.trim().toLowerCase();
+    for (const [name, val] of Object.entries(SUTTON_GRAVES_K)) {
+      if (name.toLowerCase() === key) {
+        k = val;
+        break;
+      }
+    }
+  }
+
+  const rho = Math.max(0, densityKgM3);
+  const v = Math.max(0, speedMps);
+  const rn = Math.max(0.01, noseRadiusM);
+  const eps = clamp(emissivity, 0.05, 1.0);
+
+  const qDot = rho > 0 && v > 0 ? k * Math.sqrt(rho / rn) * v * v * v : 0;
+  const tWall = qDot > 0 ? Math.max(200, Math.pow(qDot / (eps * STEFAN_BOLTZMANN), 0.25)) : 200;
+  // Visible incandescent plasma sheath onset around ~60 kW/m^2, saturating above ~2.2 MW/m^2
+  const plasma = smoothstep(60_000, 2_200_000, qDot);
+
+  target.convectiveHeatFluxWM2 = qDot;
+  target.kConstant = k;
+  target.wallTempK = tWall;
+  target.plasmaHeatFactor = plasma;
+  return target;
+}

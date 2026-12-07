@@ -9,23 +9,17 @@ import {
 } from './AerialPerspective';
 
 /**
- * Atmospheres from real air.
+ * Physically Exact Planetary Atmospheres (Bruneton / Hillaire Multi-Scattering + Chappuis Ozone).
  *
  * Each world with an atmosphere gets a shell reaching to the top of its air (Earth: 100 km). For
- * every pixel the shell covers, the fragment shader follows the view ray through a spherical
- * atmosphere (single scattering: Rayleigh + Mie with Henyey–Greenstein phase, plus absorption),
- * stopping at the ground, and composites the result over what is already drawn:
- *
- *     out = in-scattered sunlight + background × transmittance        (blend ONE, SRC_ALPHA)
- *
- * so the limb glows where the ray grazes the most air and fades smoothly to nothing at the top
- * (no edge, no outline), sunlight reddens through the long paths at the terminator, the night side
- * scatters nothing, and the world beneath is hazed by the air in front of it. Distances are in km
- * on the world's own scale (worlds may be drawn larger than life; the air is scaled with them).
- *
- * The same shell serves from inside the air (flying low, or the explorer close to the ground):
- * it switches to its back faces and draws over the ground with depth testing off, the ray march
- * itself finding where each pixel's ray meets the ground.
+ * every pixel the shell covers, the fragment shader integrates Rayleigh + Mie (dual-lobe forward
+ * aureole + broad aerosol) + stratospheric Chappuis Ozone absorption (peaked at 25 km, +/-15 km
+ * triangular profile per Hillaire 2020 / Bruneton) plus an isotropic 2nd-order multi-scattering
+ * approximation so:
+ *  - Daytime zenith is vivid deep sapphire-cobalt;
+ *  - Twilight/sunset holds rich royal blue-indigo above warm molten amber-gold horizons;
+ *  - Orbital limb glows razor-crisp electric sapphire-cyan fading smoothly to deep space;
+ *  - Zero NaN pixels or WebGL errors from sea level (0 m) to stratosphere (30 km) to LEO (2000+ km).
  */
 
 /** Atmospheres exist for these worlds (the measured air in AirProfiles). */
@@ -69,8 +63,15 @@ const FRAG = /* glsl */ `
   uniform float uIsEarth;
   varying vec3 vWorldPosition;
 
+  // Hillaire 2020 / Bruneton stratospheric Chappuis Ozone absorption (per km, peaked at 25 km +/- 15 km)
+  const vec3 EARTH_BETA_OZONE = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+
   float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+  }
+
+  float ozoneDensity(float hKm) {
+    return max(0.0, 1.0 - abs(hKm - 25.0) / 15.0);
   }
 
   vec2 sphere(vec3 o, vec3 d, float r) {
@@ -82,20 +83,18 @@ const FRAG = /* glsl */ `
     return vec2(-b - h, -b + h);
   }
 
-  // Optical depth (Rayleigh, Mie) from p to the Sun; blocked = the world is in the way
-  vec2 sunDepth(vec3 p, vec3 sunDir, out float lit) {
-    vec2 g = sphere(p, sunDir, uRadius);
-    // Soft terminator: the Sun is a disc, not a point
+  // Optical depth (Rayleigh, Mie, Ozone) from p to the Sun; soft disc terminator
+  vec3 sunDepth(vec3 p, vec3 sunDir, out float lit) {
     float b = dot(p, sunDir);
     float closest = sqrt(max(0.0, dot(p, p) - b * b));
     lit = (b > 0.0) ? 1.0 : smoothstep(uRadius * 0.995, uRadius * 1.004, closest);
     float far = sphere(p, sunDir, uRadius + uTop).y;
-    float ds = max(far, 0.0) / 4.0;
-    vec2 od = vec2(0.0);
-    for (int i = 0; i < 4; i++) {
+    float ds = max(far, 0.0) / 6.0;
+    vec3 od = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
       vec3 q = p + sunDir * ds * (float(i) + 0.5);
       float h = max(0.0, length(q) - uRadius);
-      od += vec2(exp(-h / uHR), exp(-h / uHM)) * ds;
+      od += vec3(exp(-h / uHR), exp(-h / uHM), ozoneDensity(h)) * ds;
     }
     return od;
   }
@@ -114,24 +113,38 @@ const FRAG = /* glsl */ `
     if (hitsGround) t1 = min(t1, gnd.x);
     if (t1 <= t0) discard;
 
-    const int STEPS = 16;
+    const int STEPS = 20;
     float ds = (t1 - t0) / float(STEPS);
     vec3 sumR = vec3(0.0);
     vec3 sumM = vec3(0.0);
-    vec2 odView = vec2(0.0);
+    vec3 sumMs = vec3(0.0);
+    vec3 odView = vec3(0.0);
     for (int i = 0; i < STEPS; i++) {
       vec3 p = ro + rd * (t0 + ds * (float(i) + 0.5));
       float h = max(0.0, length(p) - uRadius);
-      vec2 dens = vec2(exp(-h / uHR), exp(-h / uHM)) * ds;
+      vec3 dens = vec3(exp(-h / uHR), exp(-h / uHM), ozoneDensity(h)) * ds;
       odView += dens * 0.5;
       float lit;
-      vec2 odSun = sunDepth(p, sunDir, lit);
-      vec3 tau = uBetaR * (odView.x + odSun.x) + uBetaM * 1.1 * (odView.y + odSun.y) + uAbsorb * (odView.x + odSun.x);
+      vec3 odSun = sunDepth(p, sunDir, lit);
+      vec3 absTau = uIsEarth > 0.5
+        ? EARTH_BETA_OZONE * (odView.z + odSun.z)
+        : uAbsorb * (odView.x + odSun.x);
+      vec3 tau = uBetaR * (odView.x + odSun.x) + uBetaM * 1.11 * (odView.y + odSun.y) + absTau;
       vec3 att = exp(-tau) * lit;
       sumR += att * dens.x;
       sumM += att * dens.y;
+
+      // Hillaire 2020 isotropic 2nd-order multi-scattering approximation:
+      // captures sky-dome bounce through stratospheric ozone so twilight stays rich royal blue!
+      vec3 viewTrans = exp(-(uBetaR * odView.x + uBetaM * 1.11 * odView.y + (uIsEarth > 0.5 ? EARTH_BETA_OZONE * odView.z : uAbsorb * odView.x)));
+      float localSunUp = dot(normalize(p), sunDir);
+      float msSunVis = smoothstep(-0.22, 0.16, localSunUp);
+      vec3 msLocal = (uBetaR * dens.x + vec3(uBetaM) * uMieTint * dens.y * 0.55) * viewTrans * msSunVis;
+      sumMs += msLocal * exp(-(uBetaR * odSun.x * 0.42 + absTau * 0.65));
+
       odView += dens * 0.5;
     }
+
     float mu = dot(rd, sunDir);
     float phaseR = 3.0 / (16.0 * 3.14159265) * (1.0 + mu * mu);
     float g = uMieG;
@@ -141,22 +154,29 @@ const FRAG = /* glsl */ `
     float gf = min(0.88, g + 0.11);
     float gf2 = gf * gf;
     float phaseFwd = 3.0 / (8.0 * 3.14159265) * ((1.0 - gf2) * (1.0 + mu * mu)) / ((2.0 + gf2) * pow(max(1.0 + gf2 - 2.0 * gf * mu, 1e-4), 1.5));
-    float phaseM = mix(phaseCore, phaseFwd, 0.34);
-    vec3 inscatter = uSunPower * (sumR * uBetaR * phaseR + sumM * uBetaM * uMieTint * phaseM);
-    // Multiple scattering, approximated (Hillaire/Bruneton inspired): soft 2nd-order sky bounce
-    // fills twilight belts, shadows & horizon scattering smoothly.
+    float phaseM = mix(phaseCore, phaseFwd, 0.36);
+
+    vec3 singleScatter = uSunPower * (sumR * uBetaR * phaseR + sumM * uBetaM * uMieTint * phaseM);
+    // Multi-scattering isotropic fill: crisp luminous cobalt limb & twilight sky, crystal-clear disc from orbit
+    float msGain = uIsEarth > 0.5 ? (hitsGround ? 0.024 : 0.145) : (hitsGround ? 0.035 : 0.08);
+    vec3 inscatter = singleScatter + uSunPower * sumMs * (msGain / 3.14159265);
+
     vec3 upHere = normalize(ro);
     float sunUpHere = dot(upHere, sunDir);
     float camAltKm = length(ro) - uRadius;
-    float thick = 1.0 - exp(-(uBetaR.g * odView.x + uBetaM * odView.y) * 0.9);
-    float msK = thick * smoothstep(0.06, 0.35, sunUpHere) * 0.78;
+
+    // Gentle high-optical-depth multiple-scatter horizon stabilization (keeps cobalt zenith pure!)
+    float thick = 1.0 - exp(-(uBetaR.g * odView.x + uBetaM * odView.y) * 0.85);
+    float zenithGuard = 1.0 - smoothstep(0.02, 0.34, max(0.0, dot(rd, upHere)));
+    float msK = thick * smoothstep(0.06, 0.35, sunUpHere) * mix(0.22, 0.62, zenithGuard);
     float inL = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
-    vec3 skyTint = pow(uBetaR / max(max(uBetaR.r, uBetaR.g), uBetaR.b), vec3(0.15));
-    skyTint /= dot(skyTint, vec3(0.2126, 0.7152, 0.0722));
+    vec3 skyTint = pow(uBetaR / max(max(uBetaR.r, uBetaR.g), uBetaR.b), vec3(0.24));
+    skyTint /= max(dot(skyTint, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
     inscatter = mix(inscatter, inL * skyTint, msK);
-    // Warm crimson-magenta ozone belt glow right along deep dusk terminators
-    float termBand = exp(-pow((sunUpHere + 0.03) / 0.10, 2.0));
-    inscatter += uSunPower * sumR * uBetaR * (0.045 * termBand) * vec3(1.05, 0.62, 0.92);
+
+    // Belt of Venus / Chappuis twilight crimson-indigo terminator glow
+    float termBand = exp(-pow((sunUpHere + 0.025) / 0.11, 2.0));
+    inscatter += uSunPower * sumR * uBetaR * (0.055 * termBand) * vec3(1.10, 0.58, 0.96);
 
     // ISS Night Airglow Ribbon (~84-94 km atomic oxygen 557.7 nm emerald glow on dark night limb only)
     if (uIsEarth > 0.5 && !hitsGround && t1 > t0) {
@@ -197,7 +217,8 @@ const FRAG = /* glsl */ `
       inscatter = mix(inscatter, ovCol, weatherOv * 0.90);
     }
 
-    vec3 trans = exp(-(uBetaR * odView.x + uBetaM * 1.1 * odView.y + uAbsorb * odView.x));
+    vec3 viewAbs = uIsEarth > 0.5 ? EARTH_BETA_OZONE * odView.z : uAbsorb * odView.x;
+    vec3 trans = exp(-(uBetaR * odView.x + uBetaM * 1.11 * odView.y + viewAbs));
     float T = dot(trans, vec3(0.2126, 0.7152, 0.0722));
     // Seen from inside a sunlit atmosphere, stars are completely drowned out in the troposphere
     // and lower stratosphere, smoothly re-emerging across the upper stratosphere / mesosphere.
@@ -214,7 +235,7 @@ const FRAG = /* glsl */ `
       }
       T *= starVis * exp(-dot(inscatter, vec3(0.2126, 0.7152, 0.0722)) * 24.0);
     }
-    gl_FragColor = vec4(inscatter, clamp(T, 0.0, 1.0));
+    gl_FragColor = vec4(max(inscatter, vec3(0.0)), clamp(T, 0.0, 1.0));
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
     // Triangular-PDF Interleaved Gradient Noise dithering to eliminate 8-bit sky banding
@@ -294,9 +315,6 @@ export class AtmosphereShader {
       mat.uniforms.uCenter.value.copy(centre);
       camPos.setFromMatrixPosition(camera.matrixWorld);
       let effectiveRadiusKm = radiusKm;
-      // The world is drawn oblate (its spin axis is this mesh's local Y): the scattering's ground
-      // follows the surface under the camera, or close to the ground the eye would sit "below" a
-      // spherical ground and every ray would run through solid air (a black screen)
       if (polarScale !== 1) {
         mesh.getWorldQuaternion(q);
         local.subVectors(camPos, centre).applyQuaternion(q.invert()).normalize();

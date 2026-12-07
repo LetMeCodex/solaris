@@ -6,7 +6,7 @@ import { PhotorealEarth } from '../rendering/PhotorealEarth';
 import type { PlanetMeshBundle } from '../rendering/PlanetFactory';
 import { FlightModel, FlightInput, airDensity, gapKm, localKmPerUnit, resolveSurfaceContact, unitsPerMps, UNIVERSE_RADIUS_UNITS } from './FlightModel';
 import { AIRFRAMES, AIRFRAME_KEY, chosenAirframe, JetModel, JET_LENGTH_M, type AirframeAnchors, type AirframeId } from './JetModel';
-import { SpeedField, ShockEffects, ExhaustSmoke, VortexRig } from './SpeedEffects';
+import { SpeedField, ShockEffects, ExhaustSmoke, VortexRig, type VfxLightingState } from './SpeedEffects';
 import {
   AIRSHOW_SMOKE_BY_ID,
   chosenAirshowSmoke,
@@ -52,6 +52,9 @@ import { SPEED_TIERS, planTransit, transitAt, slerpUnit, greatCircleKm, type Tra
 import { KM_PER_UNIT, UNITS_PER_AU } from '../rendering/Scale';
 import { HudGlass } from './HudGlass';
 import { CockpitControls, DestinationRow } from './CockpitControls';
+import { CockpitCanopyArch } from './CockpitCanopyArch';
+import { ShadowRig } from '../rendering/ShadowRig';
+import { enhanceJetMaterials, type JetMaterialEnhancer } from '../rendering/JetMaterials';
 import { Landmark, landmarksFor } from '../explorer/Landmarks';
 import { EverestProceduralRegion, EVEREST_PROCEDURAL_ID, EVEREST_ACTIVE_RADIUS_KM } from '../explorer/EverestProceduralRegion';
 import { getLandmarkSolidElevationKm } from './LandmarkColliders';
@@ -271,6 +274,9 @@ export class JetController {
   private glints: CanopyGlints | null = null;
   private hudGlass: HudGlass | null = null;
   private controls: CockpitControls | null = null;
+  private canopyArch: CockpitCanopyArch | null = null;
+  private shadowRig: ShadowRig | null = null;
+  private materialEnhancer: JetMaterialEnhancer | null = null;
   /** Landing gear down (drag in air; the landing autopilot lowers it on final). */
   public gearDown = false;
   /** Afterburner armed (the guarded switch): boost only works armed. */
@@ -449,20 +455,39 @@ export class JetController {
   private q1 = new THREE.Quaternion();
   private q2 = new THREE.Quaternion();
   private m1 = new THREE.Matrix4();
+  private sunColorTmp = new THREE.Color(0xfff0cc);
+  private sunDayCol = new THREE.Color(0xfff0cc);
+  private sunGoldCol = new THREE.Color(0xffb854);
+  private sunSunsetCol = new THREE.Color(0xff7830);
+  private bellyColorTmp = new THREE.Color(0xc89a6c);
+  private rimColorTmp = new THREE.Color(0x9ec8ff);
+  private smokeSunDirTmp = new THREE.Vector3();
+  private smokeNozTmp = new THREE.Vector3();
+  private smokeLightTmp: VfxLightingState = {
+    sunDir: this.smokeSunDirTmp,
+    afterburnerIntensity: 0,
+    nozzlePos: this.smokeNozTmp,
+  };
 
   constructor() {
     this.overlayScene.add(this.jetGroup, this.field.mesh);
     this.jetGroup.add(this.shock.group);
-    this.overlayScene.add(this.sun, this.sun.target, this.orbitRim, this.orbitRim.target, this.planetShine, this.ambient);
-    // The jet's own shadows (on itself): tight frustum around the 40 m light distance to avoid wing shadow acne
-    this.sun.castShadow = perf.settings.shadowMap > 0;
-    this.sun.shadow.mapSize.set(Math.max(256, perf.settings.shadowMap), Math.max(256, perf.settings.shadowMap));
-    const sc = this.sun.shadow.camera;
-    sc.left = -9.5; sc.right = 9.5; sc.top = 9.5; sc.bottom = -9.5; sc.near = 24; sc.far = 58;
-    sc.updateProjectionMatrix();
-    this.sun.shadow.bias = -0.00012;
-    this.sun.shadow.normalBias = 0.042;
-    this.sun.shadow.radius = 2.5;
+    if (perf.settings.shadowMap > 0) {
+      this.shadowRig = new ShadowRig({
+        mode: 'flight',
+        color: 0xfff2d6,
+        intensity: 5.2,
+        shadowIntensity: 0.94,
+        resolutionScale: perf.tier === 'high' ? 1 : perf.tier === 'medium' ? 0.5 : 0.25,
+      });
+      this.shadowRig.attach(this.overlayScene);
+      this.sun.castShadow = false;
+      this.sun.intensity = 0;
+      this.overlayScene.add(this.orbitRim, this.orbitRim.target, this.planetShine, this.ambient);
+    } else {
+      this.overlayScene.add(this.sun, this.sun.target, this.orbitRim, this.orbitRim.target, this.planetShine, this.ambient);
+      this.sun.castShadow = false;
+    }
     this.overlayScene.environment = this.envTarget.texture;
     this.vortex.addTo(this.overlayScene);
     this.overlayScene.add(this.smoke.mesh, this.flare.group, this.asteroids.group, this.weather.group, this.sky.group);
@@ -488,6 +513,31 @@ export class JetController {
     this.skinId = id;
     setChosenJetSkin(id);
     this.model?.setSkin(id);
+    this.materialEnhancer?.syncSkin(id);
+  }
+
+  public getShadowRig(): ShadowRig | null {
+    return this.shadowRig;
+  }
+
+  /**
+   * Populate active nozzle positions in overlay-scene metres and backward jet exhaust axis
+   * (zero GC allocations) for `HeatHazePass.updateNozzles()`.
+   */
+  public fillNozzleOverlayPositions(
+    outPositions: [THREE.Vector3, THREE.Vector3],
+    outBackDir: THREE.Vector3,
+  ): number {
+    outBackDir.set(0, 0, 1).applyQuaternion(this.jetGroup.quaternion).normalize();
+    if (!this.model) return 0;
+    const count = this.airframe.anchors.nozzles.length === 1 ? 1 : Math.min(2, this.model.nozzles.length);
+    for (let i = 0; i < count; i++) {
+      outPositions[i]
+        .copy(this.model.nozzles[i])
+        .applyQuaternion(this.jetGroup.quaternion)
+        .add(this.jetGroup.position);
+    }
+    return count;
   }
 
   public getSkin(): JetSkinId {
@@ -586,6 +636,10 @@ export class JetController {
       this.hudGlass.dispose();
       this.hudGlass = null;
     }
+    if (this.canopyArch) {
+      this.canopyArch.dispose();
+      this.canopyArch = null;
+    }
     this.controls?.dispose();
     this.controls = null;
     model.setSkin(this.skinId);
@@ -605,23 +659,42 @@ export class JetController {
   private attachLoadedAirframe(model: JetModel, anchors: AirframeAnchors): void {
     this.fallbackAircraftReady = false;
     this.cockpitLight.position.copy(model.eye).add(new THREE.Vector3(0, -0.25, -0.5));
-    this.mirrorCount = this.mirror.attach(model.root, (m) => m.name.startsWith('dynamic_mirror'));
+    // Mount CockpitCanopyArch explicitly BEFORE HudGlass so HudGlass skips its fallback auto-mount
+    // and MirrorView binds all 3 live arch rear-view mirrors cleanly.
+    this.canopyArch?.dispose();
+    this.canopyArch = null;
+    if (this.airframeId === 'su30' || this.airframeId === 'gripen') {
+      this.canopyArch = new CockpitCanopyArch(this.airframeId);
+      model.root.add(this.canopyArch.group);
+      for (const mirrorMat of this.canopyArch.getMirrorMaterials()) {
+        this.mirror.patchMaterial(mirrorMat);
+      }
+    }
+    this.mirror.attach(model.root, (m) => m.name.startsWith('dynamic_mirror'));
+    this.mirrorCount = this.mirror.count;
     this.mfdCount = this.mfd.attach(model.root);
     // Preserve userChaseZoomScale (default 1.0) so chase framing auto-adapts to each airframe's real hull envelope
     this.shock.group.scale.setScalar(model.length / JET_LENGTH_M);
-    const half = model.length * 0.56;
-    const sc = this.sun.shadow.camera;
-    sc.left = -half;
-    sc.right = half;
-    sc.top = half;
-    sc.bottom = -half;
-    sc.near = 24;
-    sc.far = 58;
-    sc.updateProjectionMatrix();
+    if (!this.shadowRig) {
+      const half = model.length * 0.56;
+      const sc = this.sun.shadow.camera;
+      sc.left = -half;
+      sc.right = half;
+      sc.top = half;
+      sc.bottom = -half;
+      sc.near = 24;
+      sc.far = 58;
+      sc.updateProjectionMatrix();
+    }
     if (anchors.cockpit) this.controls = new CockpitControls(model, anchors.cockpit);
     if (model.hud) {
       this.hudGlass = new HudGlass(model.hud.centre, model.eye, model.hud.widthM);
       model.root.add(this.hudGlass.mesh);
+    }
+    if (this.materialEnhancer) {
+      this.materialEnhancer.syncAirframe(this.airframeId);
+      this.materialEnhancer.syncSkin(this.skinId);
+      this.materialEnhancer.refresh();
     }
   }
 
@@ -631,6 +704,12 @@ export class JetController {
       this.model.setSkin(this.skinId);
       this.model.setCanopyTint(this.canopyTint);
       this.model.setHoloAuraEnabled(this.holoAuraEnabled);
+      this.materialEnhancer = enhanceJetMaterials(this.model.root, {
+        skin: this.skinId,
+        airframe: this.airframeId,
+        shadowRig: this.shadowRig,
+        enableSelfShadows: !!this.shadowRig,
+      });
       this.jetGroup.add(this.model.root);
       this.cockpit = new Cockpit();
       this.model.root.add(this.cockpit.group);
@@ -1627,15 +1706,39 @@ export class JetController {
     const [nx, ny] = this.toSceneNdc(((cx - r.left) / r.width) * 2 - 1, -(((cy - r.top) / r.height) * 2 - 1));
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(nx, ny), this.overlayCamera);
-    const a = this.controls?.pick(ray);
+    const a = this.controls?.pickExtended(ray);
     if (a) {
-      if (a.kind === 'gear') this.gearDown = !this.gearDown;
-      else if (a.kind === 'arm') this.abArmed = !this.abArmed;
-      else {
-        const list = this.destinations();
-        const item = list.items[a.index + this.destScroll];
-        if (item?.landmark) this.startLanding(item.landmark);
-        else if (item?.world) this.setTarget(item.world);
+      switch (a.kind) {
+        case 'gear':
+          this.gearDown = !this.gearDown;
+          break;
+        case 'arm':
+          this.abArmed = !this.abArmed;
+          break;
+        case 'row': {
+          const list = this.destinations();
+          const item = list.items[a.index + this.destScroll];
+          if (item?.landmark) this.startLanding(item.landmark);
+          else if (item?.world) this.setTarget(item.world);
+          break;
+        }
+        case 'hud-brt':
+          this.hudGlass?.setBrightness(a.brightness);
+          break;
+        case 'hud-declutter':
+          this.hudGlass?.setDeclutter(a.declutter);
+          break;
+        case 'master-caution-reset':
+          this.mfd.acknowledgeMasterCaution();
+          break;
+        case 'fbw-toggle':
+          this.flight.setFbwMode(a.mode);
+          break;
+        case 'flap-toggle':
+          this.flight.setFlapMode(a.mode);
+          break;
+        case 'ufc-key':
+          break;
       }
       return true;
     }
@@ -3335,30 +3438,57 @@ export class JetController {
       this.lastLit = lit;
     }
     const solar = Math.min(2.2, Math.max(0.35, Math.pow(56355 / Math.max(sunDist, 1000), 0.5)));
-    this.sun.intensity = (lit > 0.1 ? Math.max(3.15, 3.85 * solar * lit) : 3.0 * solar * lit);
-    this.sun.position.copy(jetRel).addScaledVector(sunDir, 40);
-    this.sun.target.position.copy(jetRel);
-    this.sun.target.updateMatrixWorld();
+    // High-contrast 8:1 sunlit key ratio so curved spine blazes gold while twin-fin self-shadows read razor-crisp!
+    const sunIntensity = lit > 0.1 ? Math.max(4.4, 5.25 * solar * lit) : 3.2 * solar * lit;
     const bodyUp = this.v1.subVectors(f.position, nearest.center).normalize();
-    const phase = 0.5 + 0.5 * bodyUp.dot(sunDir);
+    const elevation = bodyUp.dot(sunDir);
+    const inAirW = density > 0 ? Math.min(1, density * 8) : 0;
+    const dayW = THREE.MathUtils.smoothstep(elevation, 0.08, 0.36);
+    const goldW = THREE.MathUtils.smoothstep(elevation, -0.05, 0.16);
+    this.sunColorTmp.copy(this.sunSunsetCol).lerp(this.sunGoldCol, goldW).lerp(this.sunDayCol, dayW);
+    this.sunColorTmp.lerp(this.sunDayCol, 1 - inAirW);
+    if (this.shadowRig) {
+      this.shadowRig.setLightStyle(this.sunColorTmp, sunIntensity);
+      this.shadowRig.update(this.overlayCamera, sunDir, jetRel);
+    } else {
+      this.sun.color.copy(this.sunColorTmp);
+      this.sun.intensity = sunIntensity;
+      this.sun.position.copy(jetRel).addScaledVector(sunDir, 40);
+      this.sun.target.position.copy(jetRel);
+      this.sun.target.updateMatrixWorld();
+    }
+    const phase = 0.5 + 0.5 * elevation;
     const solid = Math.min(1, Math.pow(nearest.radius / Math.max(nearest.radius + altUnits, 1e-9), 2));
     const col = nearest.bundle.definition.physical.colorHex ?? '#8899aa';
     this.planetShine.groundColor.set(col);
-    this.planetShine.color.set(0x8bb4e8);
+    // Neutral-cool high-altitude sky shadow fill (keeps shadowed side deep slate, NEVER washes black carbon blue!)
+    this.planetShine.color.set(0xb6c6dc);
     this.planetShine.position.copy(bodyUp);
-    this.planetShine.intensity = (isSun ? 0 : 0.92) * Math.max(0.40, solid * phase) * solar;
-    this.orbitRim.color.set(col).lerp(new THREE.Color(0xc8e0ff), 0.72);
-    this.orbitRim.intensity = (isSun ? 0.5 : 1.05) * Math.max(0.45, solid) * solar;
+    this.planetShine.intensity = (isSun ? 0 : THREE.MathUtils.lerp(0.62, 0.28, inAirW)) * Math.max(0.30, solid * phase) * solar;
+    this.bellyColorTmp.set(col).lerp(this.sunGoldCol, 0.26 * inAirW);
+    this.rimColorTmp.setHex(0xffe8c2);
+    this.materialEnhancer?.update({
+      sunDirWorld: sunDir,
+      sunColor: this.sunColorTmp,
+      sunIntensity: THREE.MathUtils.clamp(sunIntensity / 2.8, 0.15, 2.2),
+      bellyBounceColor: this.bellyColorTmp,
+      rimColor: this.rimColorTmp,
+      rimStrength: THREE.MathUtils.lerp(0.24, 0.16, inAirW),
+      skyReflStrength: inAirW * THREE.MathUtils.smoothstep(elevation, -0.05, 0.22) * lit,
+      timeSec,
+    });
+    // Suppress unshadowed dorsal orbitRim in daytime atmosphere so twin-fin shadows stay razor-crisp (keep full rim in orbit!)
+    this.orbitRim.color.set(col).lerp(new THREE.Color(0xe0e6ef), 0.78);
+    this.orbitRim.intensity = (isSun ? 0.35 : THREE.MathUtils.lerp(1.05, 0.06, inAirW)) * Math.max(0.40, solid) * solar;
     this.orbitRim.position.copy(jetRel).addScaledVector(bodyUp, 14).addScaledVector(this.v2.set(0, 0, 1).applyQuaternion(f.quaternion), 16);
     this.orbitRim.target.position.copy(jetRel);
     this.orbitRim.target.updateMatrixWorld();
     const inside = inCockpitView;
     // Inside: instrument flood and the light bouncing round the tub, smoothly ramped with interiorWeight
     this.cockpitLight.intensity = 1.5 * interiorW;
-    this.ambient.intensity = THREE.MathUtils.lerp(0.12, 0.28, interiorW);
+    this.ambient.intensity = THREE.MathUtils.lerp(0.05, 0.28, interiorW);
     // Sunlight on the optics: the flare in every view, the canopy scratches from inside.
     // A low Sun seen through air is warm (golden hour); in vacuum it stays white.
-    const elevation = bodyUp.dot(sunDir);
     this.flare.warmth = density > 0 ? Math.min(1, density * 8) * (1 - THREE.MathUtils.smoothstep(elevation, 0, 0.35)) : 0;
     this.flare.update(this.overlayCamera, sunDir, lit * (density > 0 ? 0.7 : 1) * THREE.MathUtils.lerp(0.75, 1, interiorW) * (1 + this.sky.flareBoost));
     if (!this.glints && this.model.canopyMesh) this.glints = new CanopyGlints(this.model.canopyMesh);
@@ -3394,7 +3524,27 @@ export class JetController {
       onGround: f.onGround,
       groundSpeedMs: speedMps,
     });
-    this.shock.update(dt, timeSec, this.heat * (isSun ? 0.6 : 1), mach, density, f.aoaDeg);
+    const baseRh =
+      this.weather.mode === 'rain' || this.weather.mode === 'storm'
+        ? 0.92
+        : this.weather.mode === 'snow'
+          ? 0.80
+          : this.weather.mode === 'clear'
+            ? 0.38
+            : 0.56;
+    const altHumidity = Math.max(0.22, baseRh * (1 - THREE.MathUtils.smoothstep(postAltMslKm, 2.5, 13.0)));
+    const relHumidity = THREE.MathUtils.clamp(Math.max(altHumidity, 0.55 + this.weather.cloudInside * 0.44), 0.15, 0.99);
+    this.shock.update(
+      dt,
+      timeSec,
+      this.heat * (isSun ? 0.6 : 1),
+      mach,
+      density,
+      f.aoaDeg,
+      relHumidity,
+      f.ambientTempK,
+      f.ambientPressurePa,
+    );
     if (f.abStage === 3 && this.prevAbStage < 3) {
       if (density > 0.05) this.shock.triggerShockCollar();
       this.model.triggerSkinPulse();
@@ -3406,7 +3556,16 @@ export class JetController {
     this.prevAbStage = f.abStage;
 
     // Motes stream past at the jet's speed relative to the air (or to the world it rides)
-    this.field.update(dt, this.v1.copy(f.velocity).multiplyScalar(mpu), Math.min(1, density * 3), 0.25 + 0.75 * lit, mach, f.boosting);
+    this.field.update(
+      dt,
+      this.v1.copy(f.velocity).multiplyScalar(mpu),
+      Math.min(1, density * 3),
+      0.25 + 0.75 * lit,
+      mach,
+      f.boosting,
+      this.weather.cloudInside,
+      sunDir,
+    );
     const camFwd = this.v2.set(0, 0, -1).applyQuaternion(camera.quaternion);
     const airVis = Math.min(1, density * 3);
     const wingtipStrength = density > 0.02
@@ -3421,6 +3580,7 @@ export class JetController {
     const emit = (local: THREE.Vector3): THREE.Vector3 => emitTo(local, this.v3);
     const noz0 = this.model.nozzles[0];
     const noz1 = this.model.nozzles.length > 1 ? this.model.nozzles[1] : noz0;
+    this.smokeSunDirTmp.copy(sunDir);
     this.vortex.update(
       dt,
       {
@@ -3430,6 +3590,8 @@ export class JetController {
         wingtipStrength,
         strakeStrength,
         contrailStrength,
+        boost: Math.max(boost, f.abStage / 3),
+        sunDir: this.smokeSunDirTmp,
       },
       camera.position,
       mpu,
@@ -3557,7 +3719,14 @@ export class JetController {
     }
     this.resolveSpacecraftCollisions(f);
     const pxScale = height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
-    this.smoke.update(dt, camera.position, mpu, pxScale, lit);
+    this.smokeNozTmp
+      .set(
+        (0.5 * (this.wNozL.x + this.wNozR.x) - camera.position.x) * mpu,
+        (0.5 * (this.wNozL.y + this.wNozR.y) - camera.position.y) * mpu,
+        (0.5 * (this.wNozL.z + this.wNozR.z) - camera.position.z) * mpu,
+      );
+    this.smokeLightTmp.afterburnerIntensity = Math.max(boost, f.abStage / 3);
+    this.smoke.update(dt, camera.position, mpu, pxScale, lit, this.smokeLightTmp);
 
     // Speed blur: how fast the ground sweeps through the view (speed over height), boost, and
     // the drive in deep space; centred where the jet is actually going
@@ -3615,6 +3784,31 @@ export class JetController {
     }
     const hudW = this.cutscene || this.landing ? 0 : this.flightCamera.state.hudGlassWeight;
     this.hudGlass?.update(this.telemetry, hudW > 0.02, hudW);
+    if (this.canopyArch) {
+      const showArch =
+        !this.cutscene &&
+        !this.landing &&
+        this.flightCamera.view === 'cockpit' &&
+        (this.telemetry.helmetWeight ?? 0) < 0.35 &&
+        interiorW > 0.45;
+      const archSunK = THREE.MathUtils.clamp(
+        Math.max(this.telemetry.sunNdc.k, this.telemetry.canopySun.k, this.telemetry.sunInView),
+        0,
+        1,
+      );
+      this.canopyArch.update({
+        visible: showArch,
+        headingDeg: this.telemetry.headingDeg,
+        sunNdcX: this.telemetry.sunNdc.x,
+        sunNdcY: this.telemetry.sunNdc.y,
+        sunStrength: archSunK,
+        cloudMoisture: this.weather.cloudInside,
+        aoaDeg: f.aoaDeg,
+        cautionActive: Boolean(this.warning || this.terrainWarning || f.overGWarning),
+        timeSec,
+        rollDeg: this.telemetry.rollDeg,
+      });
+    }
     if (this.controls) {
       const dest = this.destinations();
       const active = dest.items.findIndex((d) => d.row.active);
@@ -3626,6 +3820,10 @@ export class JetController {
         fbwMode: f.fbwMode,
         flapMode: f.flapMode,
         buffet: f.buffetFactor,
+        gLoad: f.gLoad,
+        abStage: f.abStage,
+        onGround: f.onGround,
+        speedMps,
       });
     }
     if (this.cockpit?.group.visible) {
@@ -3732,6 +3930,8 @@ export class JetController {
       chaseZoomScale: this.chaseZoomScale,
       airframeEnvelope: this.model?.getEnvelope(),
       gearDown: this.gearDown,
+      onGround: f.onGround,
+      cloudInside: this.weather.cloudInside,
       hudExclusions: this.activeHudExclusions(viewW, viewH),
       cutsceneActive: !!this.cutscene,
       landingActive: !!this.landing,
@@ -4276,7 +4476,10 @@ export class JetController {
     this.weather.dispose();
     this.glints?.dispose();
     this.hudGlass?.dispose();
+    this.canopyArch?.dispose();
     this.controls?.dispose();
+    this.materialEnhancer?.dispose();
+    this.shadowRig?.dispose();
     this.envTarget.dispose();
     this.envFaceTarget.dispose();
     this.envClean.dispose();

@@ -1,6 +1,23 @@
 import * as THREE from 'three';
 import { SUN_WORLD } from './RenderOrigin';
-import { AERIAL_PERSPECTIVE_GLSL, MOON_DIR, MOON_LIGHT, NIGHT_AIR, SKY_AURORA, VALLEY_FOG } from './AerialPerspective';
+import {
+  AERIAL_PERSPECTIVE_GLSL,
+  CLOUD_SHADOW_ALT,
+  CLOUD_SHADOW_DRIFT,
+  CLOUD_SHADOW_EAST,
+  CLOUD_SHADOW_NOISE,
+  CLOUD_SHADOW_NORTH,
+  CLOUD_SHADOW_ON,
+  CLOUD_SHADOW_PARAMS,
+  CLOUD_SHADOW_ROT,
+  CLOUD_SHADOW_SAMPLER_GLSL,
+  MOON_DIR,
+  MOON_LIGHT,
+  NIGHT_AIR,
+  SKY_AURORA,
+  SKY_TIME,
+  VALLEY_FOG,
+} from './AerialPerspective';
 
 /**
  * Photorealistic Earth Surface Shader Material
@@ -36,6 +53,15 @@ export class EarthMaterial {
         uMoonDir: MOON_DIR,
         uValleyFog: VALLEY_FOG,
         uAurora: SKY_AURORA,
+        uTime: SKY_TIME,
+        uVolCloudShadowOn: CLOUD_SHADOW_ON,
+        tVolCloudNoise: CLOUD_SHADOW_NOISE,
+        uVolCloudEast: CLOUD_SHADOW_EAST,
+        uVolCloudNorth: CLOUD_SHADOW_NORTH,
+        uVolCloudDrift: CLOUD_SHADOW_DRIFT,
+        uVolCloudParams: CLOUD_SHADOW_PARAMS,
+        uVolCloudAlt: CLOUD_SHADOW_ALT,
+        uVolCloudRot: CLOUD_SHADOW_ROT,
         dayMap: { value: dayMap },
         normalMap: { value: normalMap || null },
         nightMap: { value: nightMap || null },
@@ -48,6 +74,7 @@ export class EarthMaterial {
         varying vec2 vUv;
         varying vec3 vWorldNormal;
         varying vec3 vWorldPosition;
+        varying vec3 vEarthRel;
         uniform float uSink;
 
         void main() {
@@ -55,6 +82,7 @@ export class EarthMaterial {
           vWorldNormal = normalize(mat3(modelMatrix) * normal);
           vec4 worldPos = modelMatrix * vec4(position * (1.0 - uSink), 1.0);
           vWorldPosition = worldPos.xyz;
+          vEarthRel = worldPos.xyz - (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
           gl_Position = projectionMatrix * viewMatrix * worldPos;
         }
       `,
@@ -72,11 +100,44 @@ export class EarthMaterial {
         uniform float uAirCamAltKm;
         uniform float uAirHaze;
         uniform float uAurora;
+        uniform float uTime;
         ${AERIAL_PERSPECTIVE_GLSL}
+        ${CLOUD_SHADOW_SAMPLER_GLSL}
 
         varying vec2 vUv;
         varying vec3 vWorldNormal;
         varying vec3 vWorldPosition;
+        varying vec3 vEarthRel;
+
+        // 3-cascade JONSWAP/Gerstner ocean wave slope + crest height (swell 85m, wind chop 19m, capillary 3.5m)
+        vec3 oceanWaveSlope(vec2 pm, float t, float pxM) {
+          float fSwell = 1.0 - smoothstep(25.0, 160.0, pxM);
+          float fChop = 1.0 - smoothstep(5.0, 38.0, pxM);
+          float fCap = 1.0 - smoothstep(0.9, 7.5, pxM);
+          vec2 sl = vec2(0.0);
+          float crest = 0.0;
+          // Cascade 1: 85 m directional ocean swell
+          if (fSwell > 0.01) {
+            float p1 = dot(pm, vec2(0.068, 0.026)) + t * 0.95;
+            float p2 = dot(pm, vec2(-0.024, 0.074)) + t * 1.12;
+            sl += (vec2(0.068, 0.026) * cos(p1) * 0.55 + vec2(-0.024, 0.074) * cos(p2) * 0.45) * 0.65 * fSwell;
+            crest += (sin(p1) * 0.55 + sin(p2) * 0.45) * 0.5 * fSwell;
+          }
+          // Cascade 2: 19 m wind chop
+          if (fChop > 0.01) {
+            float p3 = dot(pm, vec2(0.24, -0.18)) + t * 1.85;
+            float p4 = dot(pm, vec2(-0.19, -0.26)) + t * 2.15;
+            sl += (vec2(0.24, -0.18) * cos(p3) * 0.55 + vec2(-0.19, -0.26) * cos(p4) * 0.45) * 0.19 * fChop;
+            crest += (sin(p3) + sin(p4)) * 0.25 * fChop;
+          }
+          // Cascade 3: 3.5 m capillary ripples
+          if (fCap > 0.01) {
+            float p5 = dot(pm, vec2(1.15, 0.85)) + t * 3.4;
+            float p6 = dot(pm, vec2(-0.92, 1.24)) + t * 3.9;
+            sl += (vec2(1.15, 0.85) * cos(p5) + vec2(-0.92, 1.24) * cos(p6)) * 0.032 * fCap;
+          }
+          return vec3(sl, clamp(crest * 0.5 + 0.5, 0.0, 1.0));
+        }
 
         void main() {
           vec3 geomNormal = dot(vWorldNormal, vWorldNormal) > 1e-10 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
@@ -172,20 +233,61 @@ export class EarthMaterial {
           surfaceColor += vec3(1.0, 0.96, 0.88) * oceanSpecular; // Luminous orbital sun-glint track
           surfaceColor += cityLights; // Night cities
 
-          // 8. Low over Earth: the tiles' water and aerial perspective (see PhotorealEarth)
+          // 8. Low over Earth: 3-cascade JONSWAP/Gerstner ocean waves, Schlick Fresnel, emerald SSS,
+          // blazing GGX sun glint, pixel-matched volumetric cloud shadows, and crisp aerial perspective
           if (uNearAir > 0.001) {
             vec3 toEye = cameraPosition - vWorldPosition;
             float distKm = length(toEye) * uAirKmPerUnit;
             float sunUp = dot(geomNormal, sunDir);
             float dayK = smoothstep(-0.10, 0.16, sunUp);
             vec3 skyCol = apSky(sunUp);
-            // The sea reflects the sky + polar aurora (Fresnel), matching PhotorealEarth's water
-            float nv = max(dot(geomNormal, viewDir), 0.0);
-            float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
-            vec3 auroraSea = vec3(0.03, 0.20, 0.11) * uAurora * (1.0 - dayK);
-            vec3 sea = mix(surfaceColor * 0.85, skyCol * (0.25 + 0.75 * dayK) + auroraSea, fres);
-            vec3 col = mix(surfaceColor, sea, waterMask);
-            col = aerialPerspective(col, distKm, max(0.0, uAirCamAltKm * 0.5), uAirHaze, viewDir, sunDir, sunUp);
+            vec3 col = surfaceColor;
+
+            // Project exact volumetric cloud shadows onto the fallback Earth globe (natural neutral-cool shadow)
+            if (uVolCloudShadowOn > 0.5 && dayK > 0.01) {
+              float cShad = volumetricCloudShadow(vEarthRel * uAirKmPerUnit, sunDir, 0.0);
+              float shade = cShad * mix(0.42, 0.58, uVolCloudAlt.z) * dayK;
+              vec3 coolShadow = mix(vec3(0.46, 0.50, 0.58), vec3(0.52, 0.56, 0.64), smoothstep(0.05, 0.35, sunUp));
+              col *= mix(vec3(1.0), coolShadow, shade);
+            }
+
+            if (waterMask > 0.01) {
+              vec3 tRef = abs(geomNormal.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+              vec3 wE = normalize(cross(tRef, geomNormal));
+              vec3 wN = cross(geomNormal, wE);
+              vec2 pm = vec2(dot(vEarthRel, wE), dot(vEarthRel, wN)) * uAirKmPerUnit * 1000.0;
+              float pxM = max(length(fwidth(pm)), 0.25);
+              vec3 wv = oceanWaveSlope(pm, uTime, pxM);
+              vec3 wNorm = normalize(geomNormal + (wE * wv.x + wN * wv.y) * 1.15);
+
+              float nv = clamp(dot(wNorm, viewDir), 0.0, 1.0);
+              float fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+              // Deep sapphire-teal ocean absorption + emerald backlit wave-crest subsurface scatter
+              vec3 deepSapphire = mix(vec3(0.016, 0.075, 0.185), vec3(0.022, 0.145, 0.265), coastEdge) * (0.16 + 0.88 * dayK);
+              float backLit = pow(max(dot(-viewDir, sunDir), 0.0), 3.0) * smoothstep(0.32, 0.94, wv.z) * dayK;
+              vec3 sssEmerald = vec3(0.025, 0.34, 0.32) * backLit * (1.0 - fres);
+
+              // Dual-lobe GGX sun glint (sharp sparkling specular core + wide shimmering sun track)
+              vec3 hSun = normalize(viewDir + sunDir);
+              float ndh = max(dot(wNorm, hSun), 0.0);
+              float foot = clamp(pxM * 0.0020, 0.0, 0.18);
+              float aSharp = clamp(0.038 + foot, 0.038, 0.22);
+              float aWide = clamp(0.14 + foot, 0.14, 0.34);
+              float aS2 = aSharp * aSharp;
+              float aW2 = aWide * aWide;
+              float dS = (ndh * ndh) * (aS2 - 1.0) + 1.0;
+              float dW = (ndh * ndh) * (aW2 - 1.0) + 1.0;
+              float glint = (aS2 / (3.14159265 * max(dS * dS, 1e-5))) * 0.34
+                          + (aW2 / (3.14159265 * max(dW * dW, 1e-5))) * 0.16
+                          + pow(ndh, 24.0) * 0.18;
+              vec3 sunGlintCol = mix(vec3(1.0, 0.56, 0.26), vec3(1.0, 0.96, 0.88), smoothstep(0.02, 0.30, sunUp));
+
+              vec3 auroraSea = vec3(0.03, 0.20, 0.11) * uAurora * (1.0 - dayK);
+              vec3 sea = mix(deepSapphire + sssEmerald, skyCol * (0.32 + 0.82 * dayK) + auroraSea, fres);
+              sea += sunGlintCol * glint * mix(0.32, 1.0, fres) * dayK;
+              col = mix(col, sea, waterMask);
+            }
+            col = aerialPerspectiveEx(col, distKm, max(0.0, uAirCamAltKm), 0.0, uAirHaze, viewDir, sunDir, sunUp);
             surfaceColor = mix(surfaceColor, col, uNearAir);
           }
 

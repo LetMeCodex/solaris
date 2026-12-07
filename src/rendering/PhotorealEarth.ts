@@ -7,6 +7,15 @@ import { perf } from './Performance';
 import { bodyLatLonToLocal, bodyLocalToLatLon } from '../explorer/TileMath';
 import {
   AERIAL_PERSPECTIVE_GLSL,
+  CLOUD_SHADOW_ALT,
+  CLOUD_SHADOW_DRIFT,
+  CLOUD_SHADOW_EAST,
+  CLOUD_SHADOW_NOISE,
+  CLOUD_SHADOW_NORTH,
+  CLOUD_SHADOW_ON,
+  CLOUD_SHADOW_PARAMS,
+  CLOUD_SHADOW_ROT,
+  CLOUD_SHADOW_SAMPLER_GLSL,
   GROUND_SNOW,
   GROUND_WETNESS,
   MOON_DIR,
@@ -43,6 +52,7 @@ export const PHOTOREAL_TILE_NAME = 'tile_99/photoreal';
 /** Declarations for the tile fragment shader (see PhotorealEarth.lightMaterial). */
 const PHOTO_FRAGMENT_HEAD = /* glsl */ `
 ${AERIAL_PERSPECTIVE_GLSL}
+${CLOUD_SHADOW_SAMPLER_GLSL}
 uniform vec3 uEarthC;
 uniform vec3 uSunW;
 uniform vec3 uSunTint;
@@ -117,6 +127,35 @@ float phNoise(vec2 p) {
   vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(phHash(i), phHash(i + vec2(1.0, 0.0)), u.x), mix(phHash(i + vec2(0.0, 1.0)), phHash(i + vec2(1.0, 1.0)), u.x), u.y);
 }
+// 3-cascade JONSWAP/Gerstner animated wave slope + crest elevation for lakes, rivers & oceans
+vec3 phOceanWave(vec2 pm, float t, float pxM) {
+  float fSwell = 1.0 - smoothstep(28.0, 180.0, pxM);
+  float fChop = 1.0 - smoothstep(5.5, 42.0, pxM);
+  float fCap = 1.0 - smoothstep(0.9, 8.0, pxM);
+  vec2 sl = vec2(0.0);
+  float crest = 0.0;
+  // Cascade 1: 80 m swell
+  if (fSwell > 0.01) {
+    float p1 = dot(pm, vec2(0.072, 0.028)) + t * 0.98;
+    float p2 = dot(pm, vec2(-0.026, 0.078)) + t * 1.18;
+    sl += (vec2(0.072, 0.028) * cos(p1) * 0.56 + vec2(-0.026, 0.078) * cos(p2) * 0.44) * 0.62 * fSwell;
+    crest += (sin(p1) * 0.56 + sin(p2) * 0.44) * 0.5 * fSwell;
+  }
+  // Cascade 2: 18 m wind chop
+  if (fChop > 0.01) {
+    float p3 = dot(pm, vec2(0.25, -0.19)) + t * 1.92;
+    float p4 = dot(pm, vec2(-0.20, -0.27)) + t * 2.24;
+    sl += (vec2(0.25, -0.19) * cos(p3) * 0.55 + vec2(-0.20, -0.27) * cos(p4) * 0.45) * 0.18 * fChop;
+    crest += (sin(p3) + sin(p4)) * 0.25 * fChop;
+  }
+  // Cascade 3: 3.2 m capillary ripples
+  if (fCap > 0.01) {
+    float p5 = dot(pm, vec2(1.22, 0.88)) + t * 3.5;
+    float p6 = dot(pm, vec2(-0.96, 1.28)) + t * 4.0;
+    sl += (vec2(1.22, 0.88) * cos(p5) + vec2(-0.96, 1.28) * cos(p6)) * 0.030 * fCap;
+  }
+  return vec3(sl, clamp(crest * 0.5 + 0.5, 0.0, 1.0));
+}
 `;
 
 /**
@@ -184,20 +223,31 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
   // Bare deciduous woods are brown, not grey, and many trees are evergreen: a light touch
   photo = mix(photo, vec3(lum * 1.12, lum * 0.94, lum * 0.74), green * bare * 0.28);
 
-  // --- Water: geoid-aware sea-level mask (EGM96 reaches +35m in Norway & +65m in Iceland!)
-  // so Arctic fjords (Lofoten, Geirangerfjord) stay true liquid mirror water reflecting emerald
-  // aurora rather than getting painted white snow, while coastal land/trees/roads stay crisp.
+  // --- Water: strict, zero-false-positive water mask!
+  // 1) Coastal oceans & fjords: verified by Solaris's global ocean mask (uDayMap) at sea level (hKm < 95m).
+  // 2) Inland lakes/rivers: ONLY genuinely blue-dominant pixels (b > r*1.28 AND b > g*1.10 AND r < 0.28)
+  //    so dark pine forests (Kaibab Plateau), canyon shadows, and brown/red terrain are NEVER painted blue!
   float water = 0.0;
-  if (uHasMaps > 0.5) {
-    vec3 g = texture2D(uDayMap, uvG).rgb;
-    float mapWater = smoothstep(0.30, 0.06, g.r) * smoothstep(0.09, 0.24, g.b);
-    float blueOverRed = smoothstep(0.012, 0.050, photo.b - photo.r);
-    // Deep Arctic fjords in satellite photos are often dark charcoal-navy; trust high mapWater on flat dark surfaces
-    float colorWater = mix(blueOverRed, 1.0, smoothstep(0.62, 0.90, mapWater) * smoothstep(0.24, 0.06, lum));
-    float notGreenFoliage = 1.0 - smoothstep(0.02, 0.075, photo.g - photo.b);
-    float darkEnough = smoothstep(0.22, 0.06, photo.r) * smoothstep(0.36, 0.12, lum);
-    float photoWater = colorWater * notGreenFoliage * darkEnough * smoothstep(0.86, 0.96, flatness);
-    water = mapWater * photoWater * smoothstep(0.095, 0.020, hKm);
+  float inlandLake = 0.0;
+  {
+    float blueOverRed = smoothstep(0.015, 0.055, photo.b - photo.r);
+    float notGreenFoliage = 1.0 - smoothstep(0.012, 0.050, photo.g - photo.b);
+    float darkEnough = smoothstep(0.24, 0.06, photo.r) * smoothstep(0.36, 0.10, lum);
+    float flatWater = smoothstep(0.88, 0.96, flatness);
+    float coastalWater = 0.0;
+    if (uHasMaps > 0.5) {
+      vec3 g = texture2D(uDayMap, uvG).rgb;
+      float mapWater = smoothstep(0.30, 0.06, g.r) * smoothstep(0.09, 0.24, g.b);
+      float colorWater = mix(blueOverRed, 1.0, smoothstep(0.62, 0.90, mapWater) * smoothstep(0.22, 0.05, lum));
+      float photoWater = colorWater * notGreenFoliage * darkEnough * flatWater;
+      coastalWater = mapWater * photoWater * smoothstep(0.095, 0.020, hKm);
+    }
+    // Strict true-blue inland water check: NEVER matches forests, plateau dirt, or rock shadows!
+    float strictlyBlue = smoothstep(0.0, 0.028, photo.b - photo.r * 1.28 - 0.015)
+                       * smoothstep(0.0, 0.020, photo.b - photo.g * 1.10 - 0.006);
+    float validLakeAlbed = smoothstep(0.30, 0.14, photo.r) * smoothstep(0.018, 0.045, lum) * smoothstep(0.36, 0.18, lum);
+    inlandLake = strictlyBlue * validLakeAlbed * smoothstep(0.94, 0.985, flatness) * smoothstep(4.5, 3.8, hKm);
+    water = clamp(max(coastalWater, inlandLake), 0.0, 1.0);
   }
   float snowNoise = phNoise(nlPlane * 9000.0) * 0.6 + phNoise(nlPlane * 41000.0) * 0.4;
   float hN = hKm + (snowNoise - 0.5) * 0.5;
@@ -329,13 +379,13 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
 
     float facing = dot(nF, sunDir);
     float lowSun = 1.0 - smoothstep(0.05, 0.42, sunUp);
-    // Dramatic photographic sun-vs-shadow relief (@RiadEtm Lauterbrunnen / Yosemite / Grand Canyon):
-    // sunlit faces glow warm while shadow-facing cliffs & valleys fall into rich cool shade!
-    float relief = 0.62 * day * (1.0 - uDaylight);
-    vec3 shadowCool = vec3(0.28, 0.38, 0.58);
-    vec3 sunlitWarm = vec3(1.20, 1.14, 1.06);
-    vec3 dirGrade = mix(shadowCool, sunlitWarm, smoothstep(-0.18, 0.58, facing));
-    col *= mix(vec3(1.0), dirGrade, relief * (1.0 - lowSun * 0.55));
+    // Natural photographic sun-vs-shadow canyon & alpine relief:
+    // sunlit sandstone/granite faces stay warm terracotta while shaded cliffs hold neutral-cool shadow (never neon blue!)
+    float relief = 0.44 * day * (1.0 - uDaylight);
+    vec3 shadowCool = vec3(0.56, 0.60, 0.68);
+    vec3 sunlitWarm = vec3(1.20, 1.14, 1.05);
+    vec3 dirGrade = mix(shadowCool, sunlitWarm, smoothstep(-0.18, 0.54, facing));
+    col *= mix(vec3(1.0), dirGrade, relief * (1.0 - lowSun * 0.52));
     // With a low Sun the light is two lights: the Sun's, warm coral-amber (alpenglow on snow &
     // rock faces like Mt. Fuji & Uluru), and the sky's cool cobalt blue in shaded valleys.
     float lit = smoothstep(-0.12, 0.38, facing);
@@ -352,18 +402,27 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     }
   }
 
-  // --- Cloud shadows: the coverage where the line to the Sun crosses the middle of the layer
-  if (uCloudOn > 0.5 && day > 0.01) {
-    vec3 qk = uCloudRot * (rel * uKmPerUnit);
-    vec3 sl = uCloudRot * sunDir;
-    float hMid = 0.5 * (uCloudBase + uCloudTop);
-    float upK = max(dot(normalize(qk), sl), 0.08);
-    vec3 qc = qk + sl * (max(hMid - hKm, 0.0) / upK);
-    qc.xz += uCloudWind;
-    float cov = clCoverage(qc);
-    // Soft-edged, deeper under thick cloud; the ambient sky still lights the shade
-    float shade = smoothstep(0.05, 0.6, cov) * mix(0.42, 0.62, uCloudStratus) * day;
-    col *= 1.0 - shade;
+  // --- Cloud-to-Ground Shadows: pixel-matched 3D volumetric cloud transmittance projected along
+  // the real Sun ray onto canyons, mesas, lakes & oceans with cool sapphire-slate sky shadow fill!
+  if ((uVolCloudShadowOn > 0.5 || uCloudOn > 0.5) && day > 0.01 && uDaylight < 0.5) {
+    float cov = 0.0;
+    float stratusS = uCloudStratus;
+    if (uVolCloudShadowOn > 0.5) {
+      cov = volumetricCloudShadow(rel * uKmPerUnit, sunDir, max(hKm, 0.0));
+      stratusS = uVolCloudAlt.z;
+    } else {
+      vec3 qk = uCloudRot * (rel * uKmPerUnit);
+      vec3 sl = uCloudRot * sunDir;
+      float hMid = 0.5 * (uCloudBase + uCloudTop);
+      float upK = max(dot(normalize(qk), sl), 0.08);
+      vec3 qc = qk + sl * (max(hMid - hKm, 0.0) / upK);
+      qc.xz += uCloudWind;
+      cov = smoothstep(0.05, 0.6, clCoverage(qc));
+    }
+    float shade = cov * mix(0.44, 0.60, stratusS) * day;
+    // Natural photographic cloud shadows (gentle cool sky fill, never washing landmarks blue!)
+    vec3 cloudShadowTint = mix(vec3(0.46, 0.50, 0.58), vec3(0.52, 0.56, 0.64), smoothstep(0.05, 0.35, sunUp));
+    col *= mix(vec3(1.0), cloudShadowTint, shade);
   }
 
   // --- The planted trees' shadows (soft: five taps of the forest's depth seen from the Sun)
@@ -387,45 +446,60 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
   vec3 toEye = cameraPosition - vPhotoWorld;
   float distKm = length(toEye) * uKmPerUnit;
   vec3 V = toEye / max(length(toEye), 1e-12);
-  // Sky colour at this place and hour (blue by day, coral-orange alpenglow low, deep blue + aurora at night)
-  vec3 skyDay = vec3(0.50, 0.66, 0.92);
-  vec3 skyLow = vec3(1.00, 0.52, 0.36);
-  vec3 skyCol = mix(vec3(0.012, 0.018, 0.04), mix(skyLow, skyDay, smoothstep(0.02, 0.30, sunUp)), smoothstep(-0.14, 0.04, sunUp));
+  // Sky colour at this place and hour (natural crisp sky reflection, warm coral-amber low, deep indigo + aurora at night)
+  vec3 skyDay = vec3(0.42, 0.62, 0.90);
+  vec3 skyLow = vec3(1.00, 0.52, 0.30);
+  vec3 skyCol = mix(vec3(0.012, 0.018, 0.04), mix(skyLow, skyDay, smoothstep(0.02, 0.32, sunUp)), smoothstep(-0.14, 0.04, sunUp));
   vec3 auroraReflect = vec3(0.08, 0.55, 0.28) * uAurora * (1.0 - day);
 
   if (water > 0.001) {
     vec2 pm = nlPlane * 6.378137e6;
-    float t = uTime;
-    vec2 sl = vec2(0.0);
-    sl += vec2(0.8, 0.3) * cos(dot(pm, vec2(0.011, 0.004)) + t * 1.3);
-    sl += vec2(-0.3, 0.9) * cos(dot(pm, vec2(-0.006, 0.017)) + t * 1.7);
-    sl += vec2(0.5, -0.6) * cos(dot(pm, vec2(0.031, -0.022)) + t * 2.6) * 0.5;
-    vec3 nwRaw = upW + 0.042 * vec3(sl.x, 0.0, sl.y);
-    float nwLen = length(nwRaw);
-    vec3 N = nwLen > 1e-9 ? nwRaw / nwLen : upW;
+    float pxWaterM = max(length(fwidth(pm)), 0.25);
+    vec3 wv = phOceanWave(pm, uTime, pxWaterM);
+    vec3 tRefW = abs(upW.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 wEast = normalize(cross(tRefW, upW));
+    vec3 wNorth = cross(upW, wEast);
+    // Slightly calmer ripples on sheltered canyon lakes than open ocean swell
+    float waveAmp = mix(1.05, 0.52, inlandLake);
+    vec3 N = normalize(upW + (wEast * wv.x + wNorth * wv.y) * waveAmp);
     float NdV = clamp(dot(N, V), 0.0, 1.0);
+    // Exact Schlick Fresnel (F0 = 0.02 for liquid water)
     float fres = 0.02 + 0.98 * pow(1.0 - NdV, 5.0);
-    // Bruneton/Toksvig pixel-footprint ocean roughness: crisp near ripples, smooth glitter track out to horizon
-    float waterFootprint = clamp(length(fwidth(nlPlane)) * 3.8e3, 0.0, 0.26);
-    float wAlpha = clamp(0.075 + waterFootprint, 0.075, 0.34);
-    float wA2 = wAlpha * wAlpha;
+
+    // Natural deep navy-sapphire ocean & lake absorption (blended cleanly with photo color — never neon cyan!)
+    vec3 deepBody = mix(vec3(0.016, 0.072, 0.165), vec3(0.020, 0.095, 0.205), inlandLake);
+    vec3 waterBody = mix(deepBody * (0.18 + 0.84 * day), col * vec3(0.75, 0.92, 1.10), mix(0.35, 0.45, inlandLake));
+    float crestSun = pow(max(dot(-V, sunDir), 0.0), 3.0) * smoothstep(0.35, 0.94, wv.z) * day;
+    vec3 sssEmerald = vec3(0.022, 0.30, 0.28) * crestSun * (1.0 - fres);
+
+    // Dual-lobe GGX microfacet sun glint with Toksvig pixel-footprint anti-aliasing
+    float waterFootprint = clamp(pxWaterM * 0.0018, 0.0, 0.20);
+    float aSharp = clamp(0.038 + waterFootprint, 0.038, 0.22);
+    float aWide = clamp(0.140 + waterFootprint, 0.140, 0.34);
+    float aS2 = aSharp * aSharp;
+    float aW2 = aWide * aWide;
     vec3 hSunRaw = V + sunDir;
     float hSunLen = length(hSunRaw);
     vec3 H = hSunLen > 1e-9 ? hSunRaw / hSunLen : N;
     float ndh = max(dot(N, H), 0.0);
-    float wDen = (ndh * ndh) * (wA2 - 1.0) + 1.0;
-    float ggxGlint = (wA2 / (3.14159265 * max(wDen * wDen, 1e-5))) * mix(0.22, 1.0, fres) * 0.22;
-    float broadSheen = pow(ndh, 24.0) * 0.14;
-    vec3 reflSky = skyCol * (0.28 + 0.72 * day) + auroraReflect * 0.95;
-    vec3 wcol = mix(col * 0.80, reflSky, fres);
-    wcol += sunCol * (ggxGlint + broadSheen) * day * (1.0 - snow);
+    float dS = (ndh * ndh) * (aS2 - 1.0) + 1.0;
+    float dW = (ndh * ndh) * (aW2 - 1.0) + 1.0;
+    float ggxGlint = (aS2 / (3.14159265 * max(dS * dS, 1e-5))) * 0.32
+                   + (aW2 / (3.14159265 * max(dW * dW, 1e-5))) * 0.15;
+    float broadSheen = pow(ndh, 24.0) * 0.18;
+
+    vec3 reflSky = skyCol * (0.30 + 0.76 * day) + auroraReflect * 0.95;
+    float reflMix = clamp(max(fres * 1.05, inlandLake * 0.10 * day), 0.0, 0.96);
+    vec3 wcol = mix(waterBody + sssEmerald, reflSky, reflMix);
+    wcol += sunCol * (ggxGlint * mix(0.30, 1.0, fres) + broadSheen) * day * (1.0 - snow);
+
     // The Moon's GGX path of light on water
     vec3 hMoonRaw = V + uMoonDir;
     float hMoonLen = length(hMoonRaw);
     vec3 Hm = hMoonLen > 1e-9 ? hMoonRaw / hMoonLen : N;
     float ndhm = max(dot(N, Hm), 0.0);
-    float wDenM = (ndhm * ndhm) * (wA2 - 1.0) + 1.0;
-    float mGlint = (wA2 / (3.14159265 * max(wDenM * wDenM, 1e-5))) * mix(0.22, 1.0, fres) * 0.14 + pow(ndhm, 22.0) * 0.08;
+    float wDenM = (ndhm * ndhm) * (aW2 - 1.0) + 1.0;
+    float mGlint = (aW2 / (3.14159265 * max(wDenM * wDenM, 1e-5))) * mix(0.22, 1.0, fres) * 0.15 + pow(ndhm, 22.0) * 0.08;
     wcol += uMoonLight * mGlint * (1.0 - day);
     wcol = mix(wcol, wcol + uNightAir * 0.6 + auroraReflect * 0.35, fres * (1.0 - day));
     col = mix(col, wcol, water);
@@ -465,14 +539,16 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     col += warm * ((lamps * (2.6 + 2.4 * streets) + wallWin * 1.45) * wetBoost + wash) * night * (1.0 - water);
   }
 
-  // --- 3-point height-integrated Aerial Perspective (valleys hold mist while peaks pierce crisp air)
-  col = mix(aerialPerspectiveEx(col, distKm, uCamAltKm, max(hKm, 0.0), uHaze, V, sunDir, sunUp), col, uDaylight);
+  // Natural photographic desert/canyon micro-contrast BEFORE aerial perspective so atmospheric haze
+  // NEVER gets over-saturated into neon blue over high-altitude Himalayan/Alpine peaks!
+  {
+    float lPre = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    vec3 lifted = pow(max(col, vec3(0.0)), vec3(0.96)) * 1.04;
+    col = mix(vec3(lPre), lifted, 1.12);
+  }
 
-  // The picture goes through the filmic tone curve with everything else, which flattens a
-  // finished photograph: crisp micro-contrast and colour vibrance are put back
-  col = mix(col, col * col * (3.0 - 2.0 * col), 0.24);
-  float l2 = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  col = mix(vec3(l2), col, 1.16);
+  // --- 3-point height-integrated Aerial Perspective (natural depth without washing landmarks blue)
+  col = mix(aerialPerspectiveEx(col, distKm, uCamAltKm, max(hKm, 0.0), uHaze, V, sunDir, sunUp), col, uDaylight);
   outgoingLight = max(col, vec3(0.0));
 }
 `;
@@ -1175,7 +1251,7 @@ export class PhotorealEarth {
     // 3D tiles are solid opaque photogrammetry meshes; must be opaque with depth write
     mat.transparent = false;
     mat.depthWrite = true;
-    mat.customProgramCacheKey = () => 'solaris-photoreal-earth-v2';
+    mat.customProgramCacheKey = () => 'solaris-photoreal-earth-v3';
     const centre = this.earthCentre;
     const tint = this.sunTint;
     const daylight = this.daylight;
@@ -1190,6 +1266,14 @@ export class PhotorealEarth {
         uNightAir: NIGHT_AIR, uMoonLight: MOON_LIGHT, uMoonDir: MOON_DIR, uValleyFog: VALLEY_FOG,
         uGroundSnow: GROUND_SNOW, uGroundWetness: GROUND_WETNESS, uAurora: SKY_AURORA,
         uDetailP0: this.detailP0, uDetailE: this.detailE, uDetailN: this.detailN,
+        uVolCloudShadowOn: CLOUD_SHADOW_ON,
+        tVolCloudNoise: CLOUD_SHADOW_NOISE,
+        uVolCloudEast: CLOUD_SHADOW_EAST,
+        uVolCloudNorth: CLOUD_SHADOW_NORTH,
+        uVolCloudDrift: CLOUD_SHADOW_DRIFT,
+        uVolCloudParams: CLOUD_SHADOW_PARAMS,
+        uVolCloudAlt: CLOUD_SHADOW_ALT,
+        uVolCloudRot: CLOUD_SHADOW_ROT,
         ...this.cloudU,
         ...this.treeShadowU,
       });

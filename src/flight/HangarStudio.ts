@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import { AIR } from '../rendering/AirProfiles';
+import { enhanceJetMaterials, type JetMaterialEnhancer } from '../rendering/JetMaterials';
 import { perf } from '../rendering/Performance';
+import { ShadowRig, VOGEL_PCSS_SHADOW_GLSL } from '../rendering/ShadowRig';
 import {
   AIRFRAMES,
   AIRFRAME_KEY,
@@ -88,113 +90,197 @@ interface CameraTargetPose {
   fov: number;
 }
 
-const EPOXY_REFLECTOR_SHADER = {
-  name: 'SolarisHangarEpoxyReflector',
-  uniforms: {
-    color: { value: new THREE.Color(0x7c8492) },
-    tDiffuse: { value: null as THREE.Texture | null },
-    textureMatrix: { value: new THREE.Matrix4() },
-    uFloorBase: { value: new THREE.Color(0x040508) },
-    uWorldTint: { value: new THREE.Color(0x4ea8ff) },
-    uSkinAccent: { value: new THREE.Color(0xff6218) },
-    uFresnelMin: { value: 0.24 },
-    uFresnelMax: { value: 0.70 },
-    uStudioBoost: { value: 0.0 },
-    uBlurRadius: { value: 0.0022 },
-    uTime: { value: 0 },
-    uAfterburner: { value: 0 },
-    uGLoad: { value: 1 },
-    uPulseAge: { value: 99 },
-    uPulseOriginXZ: { value: new THREE.Vector2(0, 0) },
-  },
-  vertexShader: /* glsl */ `
-    uniform mat4 textureMatrix;
-    varying vec4 vProjUv;
-    varying vec3 vWorldPos;
-    varying vec3 vLocalPos;
-    void main() {
-      vLocalPos = position;
-      vec4 wp = modelMatrix * vec4(position, 1.0);
-      vWorldPos = wp.xyz;
-      vProjUv = textureMatrix * vec4(position, 1.0);
-      gl_Position = projectionMatrix * viewMatrix * wp;
-    }
-  `,
-  fragmentShader: /* glsl */ `
-    uniform sampler2D tDiffuse;
-    uniform vec3 color;
-    uniform vec3 uFloorBase;
-    uniform vec3 uWorldTint;
-    uniform vec3 uSkinAccent;
-    uniform float uFresnelMin;
-    uniform float uFresnelMax;
-    uniform float uStudioBoost;
-    uniform float uBlurRadius;
-    uniform float uTime;
-    uniform float uAfterburner;
-    uniform float uGLoad;
-    uniform float uPulseAge;
-    uniform vec2 uPulseOriginXZ;
-    varying vec4 vProjUv;
-    varying vec3 vWorldPos;
-    varying vec3 vLocalPos;
+function createEpoxyReflectorShader(shadowUniforms: Record<string, THREE.IUniform>): {
+  name: string;
+  uniforms: Record<string, THREE.IUniform>;
+  vertexShader: string;
+  fragmentShader: string;
+} {
+  return {
+    name: 'SolarisHangarEpoxyReflector',
+    uniforms: {
+      ...shadowUniforms,
+      color: { value: new THREE.Color(0x8891a0) },
+      tDiffuse: { value: null as THREE.Texture | null },
+      textureMatrix: { value: new THREE.Matrix4() },
+      uFloorBase: { value: new THREE.Color(0x05060a) },
+      uWorldTint: { value: new THREE.Color(0x4ea8ff) },
+      uSkinAccent: { value: new THREE.Color(0xff6218) },
+      uFresnelMin: { value: 0.24 },
+      uFresnelMax: { value: 0.78 },
+      uStudioBoost: { value: 0.0 },
+      uBlurRadius: { value: 0.0024 },
+      uTime: { value: 0 },
+      uAfterburner: { value: 0 },
+      uGLoad: { value: 1 },
+      uPulseAge: { value: 99 },
+      uPulseOriginXZ: { value: new THREE.Vector2(0, 0) },
+      // World XZ footprints of nose & main tires for razor-sharp contact occlusion on concrete
+      uWheelNoseXZ: { value: new THREE.Vector2(0, -7.2) },
+      uWheelMainLXZ: { value: new THREE.Vector2(-2.16, 1.15) },
+      uWheelMainRXZ: { value: new THREE.Vector2(2.16, 1.15) },
+      uWheelRadii: { value: new THREE.Vector4(0.28, 0.42, 0.36, 0.56) },
+    },
+    vertexShader: /* glsl */ `
+      uniform mat4 textureMatrix;
+      varying vec4 vProjUv;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalPos;
+      varying float vViewDepth;
+      void main() {
+        vLocalPos = position;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vProjUv = textureMatrix * vec4(position, 1.0);
+        vec4 mvPos = viewMatrix * wp;
+        vViewDepth = max(-mvPos.z, 0.0);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D tDiffuse;
+      uniform vec3 color;
+      uniform vec3 uFloorBase;
+      uniform vec3 uWorldTint;
+      uniform vec3 uSkinAccent;
+      uniform float uFresnelMin;
+      uniform float uFresnelMax;
+      uniform float uStudioBoost;
+      uniform float uBlurRadius;
+      uniform float uTime;
+      uniform float uAfterburner;
+      uniform float uGLoad;
+      uniform float uPulseAge;
+      uniform vec2 uPulseOriginXZ;
+      uniform vec2 uWheelNoseXZ;
+      uniform vec2 uWheelMainLXZ;
+      uniform vec2 uWheelMainRXZ;
+      uniform vec4 uWheelRadii;
+      varying vec4 vProjUv;
+      varying vec3 vWorldPos;
+      varying vec3 vLocalPos;
+      varying float vViewDepth;
 
-    vec3 sampleClean(vec4 pUv, vec2 offset) {
-      vec4 q = pUv;
-      q.xy += offset * pUv.w;
-      vec3 c = texture2DProj(tDiffuse, q).rgb;
-      return clamp(vec3(
-        c.r >= 0.0 ? c.r : 0.0,
-        c.g >= 0.0 ? c.g : 0.0,
-        c.b >= 0.0 ? c.b : 0.0
-      ), 0.0, 24.0);
-    }
+      ${VOGEL_PCSS_SHADOW_GLSL}
 
-    void main() {
-      vec3 refl = sampleClean(vProjUv, vec2(0.0)) * 0.36;
-      refl += sampleClean(vProjUv, vec2( uBlurRadius,  uBlurRadius * 0.6)) * 0.16;
-      refl += sampleClean(vProjUv, vec2(-uBlurRadius,  uBlurRadius * 0.6)) * 0.16;
-      refl += sampleClean(vProjUv, vec2( uBlurRadius * 0.6, -uBlurRadius)) * 0.16;
-      refl += sampleClean(vProjUv, vec2(-uBlurRadius * 0.6, -uBlurRadius)) * 0.16;
+      float floorHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
 
-      vec3 V = normalize(cameraPosition - vWorldPos);
-      float ndv = clamp(abs(V.y), 0.0, 1.0);
-      float fresnel = mix(uFresnelMin, uFresnelMax, pow(1.0 - ndv, 2.0));
+      float floorNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(floorHash(i), floorHash(i + vec2(1.0, 0.0)), u.x),
+          mix(floorHash(i + vec2(0.0, 1.0)), floorHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
 
-      float r = length(vLocalPos.xy);
-      float poolGlow = exp(-(r * r) / (11.5 * 11.5));
-      float turntableBand = smoothstep(11.35, 11.0, r);
-      float outerFade = 1.0 - smoothstep(15.2, 18.0, r);
+      float floorFbm(vec2 p) {
+        return floorNoise(p) * 0.56 + floorNoise(p * 2.17 + vec2(4.1, 2.7)) * 0.29 + floorNoise(p * 4.53 + vec2(1.3, 8.2)) * 0.15;
+      }
 
-      // Subtle turntable hairline ring harmonic + aft afterburner shimmer + clean radial shockwave
-      float gNorm = clamp((uGLoad - 1.0) / 8.0, 0.0, 1.0);
-      float ringHarmonic = exp(-pow((r - 11.12) / 0.28, 2.0)) * (0.14 + 0.14 * sin(uTime * 1.8 - atan(vLocalPos.y, vLocalPos.x) * 2.0) + 0.55 * uAfterburner + 0.35 * gNorm);
-      float jetBlastWave = smoothstep(4.5, 13.5, vWorldPos.z) * exp(-(vWorldPos.x * vWorldPos.x) / 9.5) * uAfterburner * (0.65 + 0.35 * sin(vWorldPos.z * 2.2 - uTime * 14.0));
-      float dPulse = length(vWorldPos.xz - uPulseOriginXZ) - uPulseAge * 20.0;
-      float pulseRing = exp(-dPulse * dPulse * 1.6) * exp(-uPulseAge * 1.35) * step(uPulseAge, 3.0);
+      vec3 sampleClean(vec4 pUv, vec2 offset) {
+        vec4 q = pUv;
+        q.xy += offset * pUv.w;
+        vec3 c = texture2DProj(tDiffuse, q).rgb;
+        return clamp(vec3(
+          c.r >= 0.0 ? c.r : 0.0,
+          c.g >= 0.0 ? c.g : 0.0,
+          c.b >= 0.0 ? c.b : 0.0
+        ), 0.0, 24.0);
+      }
 
-      // Wet concrete slab expansion seams, industrial micro-grain & subtle amber nose-taxi guideline (frame_1.5s / frame_8.6s)
-      float apronNoise = fract(sin(dot(floor(vWorldPos.xz * 26.0), vec2(12.9898, 78.233))) * 43758.5453);
-      float concreteMicro = 0.88 + 0.12 * apronNoise;
-      vec2 slabGrid = abs(fract((vWorldPos.xz + vec2(2.4, 2.0)) / 4.8) - 0.5);
-      float slabSeam = smoothstep(0.492, 0.498, max(slabGrid.x, slabGrid.y));
-      float underJetPool = exp(-(vWorldPos.x * vWorldPos.x) / 9.5 - ((vWorldPos.z - 2.2) * (vWorldPos.z - 2.2)) / 24.0);
-      float centerLine = smoothstep(0.085, 0.032, abs(vWorldPos.x)) * smoothstep(13.5, 5.0, abs(vWorldPos.z)) * (1.0 - smoothstep(0.015, 0.032, abs(vWorldPos.x)) * 0.15);
+      // Razor-sharp elliptical tire + fore/aft wheel-chock contact occlusion on the concrete deck
+      float tireContactOcc(vec2 xz, vec2 center, float rx, float rz) {
+        vec2 d = (xz - center) / vec2(max(rx, 0.05), max(rz, 0.05));
+        float dist2 = dot(d, d);
+        float tightCore = exp(-dist2 * 3.8);
+        float penumbra = exp(-dist2 * 1.15) * 0.54;
+        // Fore/aft rubber chock pads flush against the tire contact patch
+        vec2 dFore = (xz - (center + vec2(0.0, -rz * 0.85))) / vec2(rx * 0.95, rz * 0.34);
+        vec2 dAft = (xz - (center + vec2(0.0, rz * 0.85))) / vec2(rx * 0.95, rz * 0.34);
+        float chockOcc = (exp(-dot(dFore, dFore) * 3.2) + exp(-dot(dAft, dAft) * 3.2)) * 0.72;
+        return clamp(max(tightCore, penumbra) + chockOcc * 0.45, 0.0, 0.96);
+      }
 
-      vec3 base = uFloorBase * (0.72 + 0.58 * poolGlow + 0.34 * uStudioBoost) * concreteMicro;
-      base *= 1.0 - slabSeam * 0.28;
-      base += vec3(0.018, 0.020, 0.025) * poolGlow * turntableBand * concreteMicro;
-      base += vec3(0.075, 0.048, 0.012) * centerLine * (0.42 + 0.35 * turntableBand);
-      base += uWorldTint * (0.002 + 0.006 * poolGlow) * turntableBand;
-      base += uSkinAccent * underJetPool * (0.022 + 0.065 * uAfterburner);
-      base += mix(uWorldTint, uSkinAccent, 0.85) * (ringHarmonic * 0.035 + jetBlastWave * 0.28 + pulseRing * 0.42);
+      void main() {
+        // Wet-concrete slab grid (4.8m poured panels) + expansion-joint roughness & damp puddle variation
+        vec2 slabCell = floor((vWorldPos.xz + vec2(2.4, 2.0)) / 4.8);
+        float slabTone = 0.91 + 0.14 * floorHash(slabCell * 3.17);
+        vec2 slabGrid = abs(fract((vWorldPos.xz + vec2(2.4, 2.0)) / 4.8) - 0.5);
+        float slabEdge = max(slabGrid.x, slabGrid.y);
+        float slabSeam = smoothstep(0.491, 0.4975, slabEdge);
+        float slabBevel = smoothstep(0.484, 0.491, slabEdge) * (1.0 - slabSeam);
 
-      vec3 col = base + refl * fresnel * color * mix(0.96, 1.12, uStudioBoost);
-      col *= mix(0.76, 1.0, outerFade);
-      gl_FragColor = vec4(col, 1.0);
-    }
-  `,
-};
+        float microGrain = floorFbm(vWorldPos.xz * 7.5);
+        float trowelSweep = floorFbm(vec2(vWorldPos.x * 1.35, vWorldPos.z * 0.55) + slabCell * 1.9);
+        float puddleField = floorFbm(vWorldPos.xz * 0.28 + vec2(2.4, -1.3));
+        // Expansion joints trap moisture while slab centers vary cleanly from damp-gloss to satin troweled concrete
+        float wetMask = clamp(smoothstep(0.36, 0.72, puddleField) * 0.78 + slabBevel * 0.35 + (trowelSweep - 0.5) * 0.24, 0.08, 1.0);
+        wetMask *= (1.0 - slabSeam * 0.85);
+
+        // Variable-roughness multi-tap planar reflection (razor-crisp in wet puddles, softly diffused on dry concrete)
+        float effBlur = mix(uBlurRadius * 1.95, uBlurRadius * 0.32, wetMask);
+        vec2 normalJitter = vec2(microGrain - 0.5, trowelSweep - 0.5) * mix(0.0022, 0.00035, wetMask);
+        vec4 jitterUv = vProjUv;
+        jitterUv.xy += normalJitter * vProjUv.w;
+
+        vec3 refl = sampleClean(jitterUv, vec2(0.0)) * 0.34;
+        refl += sampleClean(jitterUv, vec2( effBlur,  effBlur * 0.62)) * 0.165;
+        refl += sampleClean(jitterUv, vec2(-effBlur,  effBlur * 0.62)) * 0.165;
+        refl += sampleClean(jitterUv, vec2( effBlur * 0.62, -effBlur)) * 0.165;
+        refl += sampleClean(jitterUv, vec2(-effBlur * 0.62, -effBlur)) * 0.165;
+
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        float ndv = clamp(abs(V.y), 0.0, 1.0);
+        // Physical Schlick Fresnel modulated by concrete wetness & expansion-joint micro-roughness
+        float fresnel = mix(uFresnelMin, uFresnelMax, pow(1.0 - ndv, 2.35)) * mix(0.62, 1.22, wetMask);
+
+        // Real 3-cascade Vogel-disk PCSS directional shadow from the aircraft + razor-sharp tire contact AO
+        float csmVis = solarisSampleCSM(vWorldPos, vec3(0.0, 1.0, 0.0), vViewDepth);
+        float occNose = tireContactOcc(vWorldPos.xz, uWheelNoseXZ, uWheelRadii.x, uWheelRadii.y);
+        float occMainL = tireContactOcc(vWorldPos.xz, uWheelMainLXZ, uWheelRadii.z, uWheelRadii.w);
+        float occMainR = tireContactOcc(vWorldPos.xz, uWheelMainRXZ, uWheelRadii.z, uWheelRadii.w);
+        float tireContact = clamp(max(occNose, max(occMainL, occMainR)), 0.0, 0.96);
+
+        float r = length(vLocalPos.xy);
+        float poolGlow = exp(-(r * r) / (11.5 * 11.5));
+        float turntableBand = smoothstep(11.35, 11.0, r);
+        float outerFade = 1.0 - smoothstep(15.2, 18.0, r);
+
+        float gNorm = clamp((uGLoad - 1.0) / 8.0, 0.0, 1.0);
+        float ringHarmonic = exp(-pow((r - 11.12) / 0.28, 2.0)) * (0.14 + 0.14 * sin(uTime * 1.8 - atan(vLocalPos.y, vLocalPos.x) * 2.0) + 0.55 * uAfterburner + 0.35 * gNorm);
+        float jetBlastWave = smoothstep(4.5, 13.5, vWorldPos.z) * exp(-(vWorldPos.x * vWorldPos.x) / 9.5) * uAfterburner * (0.65 + 0.35 * sin(vWorldPos.z * 2.2 - uTime * 14.0));
+        float dPulse = length(vWorldPos.xz - uPulseOriginXZ) - uPulseAge * 20.0;
+        float pulseRing = exp(-dPulse * dPulse * 1.6) * exp(-uPulseAge * 1.35) * step(uPulseAge, 3.0);
+
+        float concreteMicro = (0.86 + 0.16 * microGrain) * slabTone;
+        float underJetPool = exp(-(vWorldPos.x * vWorldPos.x) / 9.5 - ((vWorldPos.z - 2.2) * (vWorldPos.z - 2.2)) / 24.0);
+        float centerLine = smoothstep(0.085, 0.032, abs(vWorldPos.x)) * smoothstep(13.5, 5.0, abs(vWorldPos.z)) * (1.0 - smoothstep(0.015, 0.032, abs(vWorldPos.x)) * 0.15);
+
+        vec3 base = uFloorBase * (0.72 + 0.62 * poolGlow + 0.36 * uStudioBoost) * concreteMicro;
+        base *= 1.0 - slabSeam * 0.52;
+        base += vec3(0.022, 0.024, 0.028) * poolGlow * turntableBand * concreteMicro * mix(0.45, 1.0, csmVis);
+        // Subtle warm key specular sheen along expansion-joint bevels
+        base += vec3(0.032, 0.029, 0.024) * slabBevel * poolGlow * csmVis;
+        base += vec3(0.075, 0.048, 0.012) * centerLine * (0.42 + 0.35 * turntableBand) * mix(0.48, 1.0, csmVis);
+        base += uWorldTint * (0.002 + 0.006 * poolGlow) * turntableBand;
+        base += uSkinAccent * underJetPool * (0.022 + 0.065 * uAfterburner);
+        base += mix(uWorldTint, uSkinAccent, 0.85) * (ringHarmonic * 0.035 + jetBlastWave * 0.28 + pulseRing * 0.42);
+
+        // Shadow & razor-sharp tire contact grounding darken both diffuse concrete & occluded sky bounce cleanly
+        float floorShadowVis = mix(0.22, 1.0, csmVis) * (1.0 - tireContact * 0.92);
+        vec3 reflContrib = refl * fresnel * color * mix(1.04, 1.18, uStudioBoost) * mix(0.46, 1.0, csmVis) * (1.0 - tireContact * 0.84);
+        vec3 col = base * floorShadowVis + reflContrib;
+        col *= mix(0.76, 1.0, outerFade);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  };
+}
 
 const WORLD_PALETTE_ACCENT: Record<string, { hex: number; mist: number; mistOp: number; rim: number }> = {
   Earth: { hex: 0x62b6ff, mist: 0x263242, mistOp: 0.055, rim: 2.3 },
@@ -284,7 +370,9 @@ export class HangarStudio {
   private jetMount = new THREE.Group();
   private chockRigGroup = new THREE.Group();
   private modelCache: Partial<Record<'su30' | 'gripen', JetModel>> = {};
+  private enhancerCache: Partial<Record<'su30' | 'gripen', JetMaterialEnhancer>> = {};
   private activeModel: JetModel | null = null;
+  private activeEnhancer: JetMaterialEnhancer | null = null;
   private loadToken = 0;
   private snapGearOnNextUpdate = false;
   private groundShadowMat!: THREE.MeshBasicMaterial;
@@ -302,15 +390,22 @@ export class HangarStudio {
   private deckMistMat!: THREE.MeshBasicMaterial;
   private airlockGlassMat!: THREE.MeshPhysicalMaterial;
 
-  // Studio Lights & Per-World PMREM Reflections
+  // Studio Lights, 3-Cascade CSM ShadowRig & Per-World PMREM Reflections
+  private shadowRig!: ShadowRig;
   private keyLight!: THREE.DirectionalLight;
   private rimLight!: THREE.DirectionalLight;
+  private warmEdgeRimL!: THREE.DirectionalLight;
+  private warmEdgeRimR!: THREE.DirectionalLight;
   private fillHemi!: THREE.HemisphereLight;
   private underFillL!: THREE.PointLight;
   private underFillR!: THREE.PointLight;
   private abGlowLight!: THREE.PointLight;
   private worldEnvCache = new Map<string, THREE.WebGLRenderTarget>();
   private floorPulseAge = 99;
+  private readonly keyDirScratch = new THREE.Vector3(-0.34, 0.86, -0.38).normalize();
+  private readonly focusOriginScratch = new THREE.Vector3(0, 1.6, -0.6);
+  private readonly bellyBounceScratch = new THREE.Color(0x3a4352);
+  private readonly warmRimScratch = new THREE.Color(0xffdfa8);
   private readonly raycaster = new THREE.Raycaster();
   private readonly ptrNdc = new THREE.Vector2();
   private pointerDownClient = new Map<number, { x: number; y: number }>();
@@ -516,6 +611,7 @@ export class HangarStudio {
     this.state.skin = skin;
     setChosenJetSkin(skin);
     this.activeModel?.setSkin(skin);
+    this.activeEnhancer?.syncSkin(skin);
     this.syncReflectorAccent();
     this.triggerPulse();
     this.emit();
@@ -633,13 +729,19 @@ export class HangarStudio {
     // Hide overhead ceiling baffles and side roof haunches during high-angle or top-planform inspection
     this.overheadRoofGroup.visible = camY < 9.2;
 
-    // Subtle specular gallery key sweep + balanced softbox pulse (positioned high-center to prevent wing-root glare)
+    // Sculpted gallery key angle + 3-cascade texel-snapped ShadowRig update (casts crisp angled twin-fin & floor shadows!)
     const sweepWave = Math.sin(timeSec * 0.42);
-    const baseKeyX = this.state.lighting === 'hero' ? -5.5 : -2.5;
-    this.keyLight.position.x = baseKeyX + sweepWave * (this.state.lighting === 'hero' ? 1.8 : 0.6);
+    const isHero = this.state.lighting === 'hero';
+    const keyX = (isHero ? -10.4 : -4.2) + sweepWave * (isHero ? 1.2 : 0.5);
+    const keyY = isHero ? 13.8 : 18.2;
+    const keyZ = isHero ? -6.8 : -4.8;
+    this.keyDirScratch.set(keyX, keyY, keyZ).normalize();
+    this.focusOriginScratch.set(0, this.state.airframe === 'su30' ? 1.8 : 1.4, -0.5);
+    this.shadowRig.update(this.camera, this.keyDirScratch, this.focusOriginScratch);
+
     for (let i = 0; i < this.softboxMats.length; i++) {
       const stripPulse = 0.94 + 0.06 * Math.sin(timeSec * 0.9 - i * 0.85);
-      const baseMul = this.state.lighting === 'hero' ? 1.30 : 1.38;
+      const baseMul = isHero ? 1.32 : 1.40;
       this.softboxMats[i].color.setRGB(baseMul * stripPulse, baseMul * 0.98 * stripPulse, baseMul * 0.95 * stripPulse);
     }
 
@@ -653,6 +755,21 @@ export class HangarStudio {
       reflMat.uniforms.uAfterburner.value = ab;
       reflMat.uniforms.uGLoad.value = g;
       reflMat.uniforms.uPulseAge.value = this.floorPulseAge;
+    }
+
+    if (this.activeEnhancer) {
+      this.bellyBounceScratch.copy(mood.floorTint).multiplyScalar(isHero ? 0.38 : 0.58);
+      this.warmRimScratch.setHex(this.state.world === 'Observatory' ? 0xd2e6ff : 0xffe8c6);
+      this.activeEnhancer.update({
+        sunDirWorld: this.keyDirScratch,
+        sunColor: isHero ? 0xfff0cc : 0xfff8eb,
+        sunIntensity: isHero ? 1.28 : 1.05,
+        bellyBounceColor: this.bellyBounceScratch,
+        rimColor: this.warmRimScratch,
+        rimStrength: isHero ? 0.22 : 0.16,
+        skyReflStrength: 0.12,
+        timeSec,
+      });
     }
 
     const isMyth = this.state.skin === 'myth_sovereign';
@@ -773,7 +890,7 @@ export class HangarStudio {
     this.jetMount.position.set(0, -wheelY - 0.06, 0);
     this.jetMount.updateMatrixWorld(true);
 
-    // Fit ambient grounding shadow footprint to the airframe
+    // Fit ambient grounding shadow footprint to the airframe & sync razor-sharp tire contact coordinates to reflector
     if (id === 'su30') {
       this.groundShadowMesh.scale.set(16.2, 22.8, 1);
       this.groundShadowMesh.position.set(0, 0.006, 0.3);
@@ -781,6 +898,43 @@ export class HangarStudio {
       this.groundShadowMesh.scale.set(9.4, 15.0, 1);
       this.groundShadowMesh.position.set(0, 0.006, 0.5);
     }
+    const reflMat = this.reflector.material as THREE.ShaderMaterial;
+    if (anchors.wheelAnchors && reflMat.uniforms) {
+      const wa = anchors.wheelAnchors;
+      reflMat.uniforms.uWheelNoseXZ?.value.set(wa.nose.x, wa.nose.z);
+      reflMat.uniforms.uWheelMainLXZ?.value.set(wa.mainL.x, wa.mainL.z);
+      reflMat.uniforms.uWheelMainRXZ?.value.set(wa.mainR.x, wa.mainR.z);
+      reflMat.uniforms.uWheelRadii?.value.set(
+        id === 'su30' ? 0.32 : 0.25,
+        id === 'su30' ? 0.48 : 0.38,
+        id === 'su30' ? 0.38 : 0.30,
+        id === 'su30' ? 0.62 : 0.48,
+      );
+    }
+
+    // Enhance aircraft PBR materials & wire 3-cascade ShadowRig self-shadowing directly onto the airframe
+    let enhancer = this.enhancerCache[id];
+    if (!enhancer) {
+      enhancer = enhanceJetMaterials(model.root, {
+        skin: this.state.skin,
+        airframe: id,
+        shadowRig: this.shadowRig,
+        sunDirWorld: this.keyDirScratch,
+        sunColor: this.keyLight.color,
+        sunIntensity: this.state.lighting === 'hero' ? 1.18 : 1.04,
+        bellyBounceColor: this.bellyBounceScratch,
+        rimColor: this.warmRimScratch,
+        rimStrength: this.state.lighting === 'hero' ? 0.36 : 0.24,
+        skyReflStrength: 0.12,
+        enableSelfShadows: perf.settings.shadowMap > 0,
+      });
+      this.enhancerCache[id] = enhancer;
+    } else {
+      enhancer.refresh();
+      enhancer.syncAirframe(id);
+      enhancer.syncSkin(this.state.skin);
+    }
+    this.activeEnhancer = enhancer;
 
     this.rebuildGroundEquipment(anchors);
     this.activeModel = model;
@@ -847,44 +1001,39 @@ export class HangarStudio {
   // ------------------------------------------------------------------ 3D Hangar architecture
 
   private buildLights(): void {
-    this.keyLight = new THREE.DirectionalLight(0xf6f9ff, 2.7);
-    this.keyLight.position.set(-11, 16, -12);
-    this.keyLight.castShadow = perf.settings.shadowMap > 0;
-    const sm = Math.max(2048, perf.settings.shadowMap || 2048);
-    this.keyLight.shadow.mapSize.set(sm, sm);
-    const sc = this.keyLight.shadow.camera;
-    sc.left = -12;
-    sc.right = 12;
-    sc.top = 12;
-    sc.bottom = -12;
-    sc.near = 3;
-    sc.far = 42;
-    sc.updateProjectionMatrix();
-    this.keyLight.shadow.bias = -0.0014;
-    this.keyLight.shadow.normalBias = 0.14;
-    this.keyLight.shadow.radius = 4.2;
-    this.scene.add(this.keyLight);
+    const resScale = perf.tier === 'high' ? 1.0 : perf.tier === 'medium' ? 0.5 : 0.5;
+    this.shadowRig = new ShadowRig({
+      mode: 'hangar',
+      color: 0xfff8eb,
+      intensity: 1.88,
+      shadowIntensity: 0.88,
+      resolutionScale: resScale,
+    });
+    this.shadowRig.attach(this.scene);
+    this.shadowRig.setEnabled(perf.settings.shadowMap > 0);
+    this.keyLight = this.shadowRig.getPrimaryLight();
+    this.shadowRig.update(this.camera, this.keyDirScratch, this.focusOriginScratch);
 
-    this.rimLight = new THREE.DirectionalLight(0x62b6ff, 1.6);
+    this.rimLight = new THREE.DirectionalLight(0x62b6ff, 0.52);
     this.rimLight.position.set(10, 12, 24);
     this.scene.add(this.rimLight);
 
-    // Dual balanced warm-neutral gallery aft rims + center-port nozzle kicker so BOTH bronze AL-31FP nozzles gleam clearly
-    const aftStudioRim = new THREE.DirectionalLight(0xf6efe4, 1.24);
-    aftStudioRim.position.set(-13, 11, 17);
-    const tailPortRim = new THREE.DirectionalLight(0xf6efe4, 1.12);
-    tailPortRim.position.set(12, 8.5, 19);
-    const lowNozzleRim = new THREE.DirectionalLight(0xfff0dd, 1.02);
-    lowNozzleRim.position.set(-3.8, 2.2, 22.0);
-    this.scene.add(aftStudioRim, tailPortRim, lowNozzleRim);
+    // Crisp champagne-gold aft silhouette rims + nozzle kicker (high key-to-fill cinema contrast keeps obsidian ink-black!)
+    this.warmEdgeRimL = new THREE.DirectionalLight(0xffe8c6, 0.68);
+    this.warmEdgeRimL.position.set(-15.5, 9.2, 20.5);
+    this.warmEdgeRimR = new THREE.DirectionalLight(0xffebd0, 0.58);
+    this.warmEdgeRimR.position.set(14.5, 8.0, 21.0);
+    const lowNozzleRim = new THREE.DirectionalLight(0xffeed6, 0.78);
+    lowNozzleRim.position.set(-3.4, 2.4, 22.5);
+    this.scene.add(this.warmEdgeRimL, this.warmEdgeRimR, lowNozzleRim);
 
-    this.fillHemi = new THREE.HemisphereLight(0xf2ede4, 0x262523, 0.9);
+    this.fillHemi = new THREE.HemisphereLight(0xd4e2f8, 0x161a22, 0.42);
     this.scene.add(this.fillHemi);
 
-    // Move bounce fill lights slightly forward outboard to wash lower nose cheek cleanly in warm neutral tones
-    this.underFillL = new THREE.PointLight(0xf6f3ee, 0.82, 42, 1.55);
+    // Restrained cool-neutral under-intake bounce lights (preserves deep directional shadow contrast)
+    this.underFillL = new THREE.PointLight(0xdbe4f2, 0.44, 42, 1.65);
     this.underFillL.position.set(-11.5, 1.6, -3.8);
-    this.underFillR = new THREE.PointLight(0xf6f3ee, 0.82, 42, 1.55);
+    this.underFillR = new THREE.PointLight(0xdbe4f2, 0.44, 42, 1.65);
     this.underFillR.position.set(11.5, 1.6, -3.8);
     this.abGlowLight = new THREE.PointLight(0xff7a2a, 0.20, 22, 1.5);
     this.abGlowLight.position.set(0, 1.7, 8.2);
@@ -892,7 +1041,7 @@ export class HangarStudio {
   }
 
   private buildArchitecture(): void {
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x12151c, roughness: 0.64, metalness: 0.58 });
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x0b0e14, roughness: 0.72, metalness: 0.48 });
     const ribMat = new THREE.MeshStandardMaterial({ color: 0x1a1f29, roughness: 0.46, metalness: 0.76 });
     const trimMat = new THREE.MeshStandardMaterial({ color: 0x252c38, roughness: 0.42, metalness: 0.74 });
     // Muted architectural anodized bronze trim (no loud yellow stripes bleeding behind right HUD dock)
@@ -924,22 +1073,29 @@ export class HangarStudio {
       return obj;
     };
 
-    // 1. Outer structural deck floor (below reflector outer perimeter)
-    const outerDeck = new THREE.Mesh(track(new THREE.BoxGeometry(52, 0.2, 54)), wallMat);
+    // 1. Outer structural deck floor (below reflector outer perimeter — deep matte slate apron catching CSM shadows)
+    const apronMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x07090f, roughness: 0.90, metalness: 0.12 }),
+    );
+    this.shadowRig.patchMaterial(apronMat);
+    const outerDeck = new THREE.Mesh(track(new THREE.BoxGeometry(52, 0.2, 54)), apronMat);
     outerDeck.position.set(0, -0.125, 0);
     outerDeck.receiveShadow = true;
     this.scene.add(outerDeck);
 
-    // 2. Wet-Epoxy Reflective Circular Turntable
+    // 2. Wet-Concrete & Epoxy Reflective Circular Turntable (with live 3-cascade ShadowRig + tire contact grounding)
     const reflRes = perf.tier === 'high' ? 1024 : perf.tier === 'medium' ? 768 : 512;
     const reflGeo = track(new THREE.CircleGeometry(18.0, 96));
+    const reflShader = createEpoxyReflectorShader(
+      this.shadowRig.getUniforms() as unknown as Record<string, THREE.IUniform>,
+    );
     this.reflector = new Reflector(reflGeo, {
       textureWidth: reflRes,
       textureHeight: reflRes,
       clipBias: 0.003,
-      color: 0x7c8492,
+      color: 0x8891a0,
       multisample: 0,
-      shader: EPOXY_REFLECTOR_SHADER,
+      shader: reflShader,
     });
     this.reflector.rotation.x = -Math.PI / 2;
     this.reflector.position.set(0, 0, -0.5);
@@ -1375,35 +1531,41 @@ export class HangarStudio {
     const isMars = this.state.world === 'mars';
     const reflMat = this.reflector.material as THREE.ShaderMaterial;
     if (preset === 'hero') {
-      // Soft high-center gallery key prevents port LERX white clip while illuminating nose & canopy cleanly
-      this.keyLight.position.set(-5.5, 18.0, -9.0);
-      this.keyLight.color.setHex(0xfffaf2);
-      this.keyLight.intensity = isMars ? 0.84 : isObs ? 0.78 : 0.86;
-      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xf4ede4), 0.78);
-      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.24 : isMars ? 0.10 : 0.14);
-      this.fillHemi.color.copy(mood.rimColor).lerp(new THREE.Color(0xf2ede4), 0.95);
-      this.fillHemi.groundColor.setHex(0x282725);
-      this.fillHemi.intensity = 0.80;
-      this.underFillL.color.setHex(0xf6f3ee);
-      this.underFillR.color.setHex(0xf6f3ee);
-      this.underFillL.intensity = 0.68;
-      this.underFillR.intensity = 0.68;
-      for (const sm of this.softboxMats) sm.color.setRGB(1.04, 1.02, 0.99);
+      // High-contrast sunlit museum key + crisp ShadowRig self-shadowing + cool sky fill & restrained gold rim separation
+      this.shadowRig.setLightStyle(0xfff8eb, isMars ? 1.76 : isObs ? 1.68 : 1.88);
+      this.shadowRig.setShadowIntensity(0.88);
+      this.warmEdgeRimL.color.setHex(isObs ? 0xcce0ff : 0xffe8c6);
+      this.warmEdgeRimR.color.setHex(isObs ? 0xc8deff : 0xffebd0);
+      this.warmEdgeRimL.intensity = isObs ? 0.62 : 0.68;
+      this.warmEdgeRimR.intensity = isObs ? 0.54 : 0.58;
+      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xdfe9f8), 0.72);
+      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.20 : isMars ? 0.10 : 0.14);
+      this.fillHemi.color.copy(mood.rimColor).lerp(new THREE.Color(0xd4e2f8), 0.88);
+      this.fillHemi.groundColor.setHex(0x161a22);
+      this.fillHemi.intensity = 0.42;
+      this.underFillL.color.setHex(0xdbe4f2);
+      this.underFillR.color.setHex(0xdbe4f2);
+      this.underFillL.intensity = 0.44;
+      this.underFillR.intensity = 0.44;
+      for (const sm of this.softboxMats) sm.color.setRGB(1.06, 1.04, 1.01);
       if (reflMat.uniforms?.uStudioBoost) reflMat.uniforms.uStudioBoost.value = 0.0;
     } else {
       // Centered overhead Studio lighting keeps TOP PLANFORM evenly lit left-to-right & alabaster never clips
-      this.keyLight.position.set(-2.5, 19.0, -4.5);
-      this.keyLight.color.setHex(0xfffcf8);
-      this.keyLight.intensity = 0.94;
-      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xf4ede4), 0.78);
-      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.20 : 0.12);
-      this.fillHemi.color.setHex(0xf4f1eb);
-      this.fillHemi.groundColor.setHex(0x3a3936);
-      this.fillHemi.intensity = 0.76;
-      this.underFillL.color.setHex(0xf8f6f2);
-      this.underFillR.color.setHex(0xf8f6f2);
-      this.underFillL.intensity = 0.78;
-      this.underFillR.intensity = 0.78;
+      this.shadowRig.setLightStyle(0xfffcf5, 1.54);
+      this.shadowRig.setShadowIntensity(0.70);
+      this.warmEdgeRimL.color.setHex(0xfff2dc);
+      this.warmEdgeRimR.color.setHex(0xfff4e2);
+      this.warmEdgeRimL.intensity = 0.60;
+      this.warmEdgeRimR.intensity = 0.54;
+      this.rimLight.color.copy(mood.rimColor).lerp(new THREE.Color(isObs ? 0xcce2ff : 0xe4edf8), 0.78);
+      this.rimLight.intensity = mood.rimIntensity * (isObs ? 0.18 : 0.12);
+      this.fillHemi.color.setHex(0xe8eef8);
+      this.fillHemi.groundColor.setHex(0x242830);
+      this.fillHemi.intensity = 0.54;
+      this.underFillL.color.setHex(0xeef2f8);
+      this.underFillR.color.setHex(0xeef2f8);
+      this.underFillL.intensity = 0.56;
+      this.underFillR.intensity = 0.56;
       for (const sm of this.softboxMats) sm.color.setRGB(1.12, 1.10, 1.06);
       if (reflMat.uniforms?.uStudioBoost) reflMat.uniforms.uStudioBoost.value = 1.0;
     }
@@ -1590,6 +1752,12 @@ export class HangarStudio {
   public dispose(): void {
     this.disposed = true;
     this.detachDom();
+    this.shadowRig?.dispose();
+    for (const enh of Object.values(this.enhancerCache)) {
+      enh?.dispose();
+    }
+    this.enhancerCache = {};
+    this.activeEnhancer = null;
     this.reflector.dispose();
     for (const m of Object.values(this.modelCache)) {
       m?.dispose();

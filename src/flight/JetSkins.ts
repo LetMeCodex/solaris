@@ -15,6 +15,35 @@ export type CanopyTintId = 'clear' | 'smoked' | 'gold';
 
 export type AirshowSmokeId = 'off' | 'crimson' | 'cobalt' | 'gold' | 'ember';
 
+export interface JetSkinPbrProfile {
+  /** Clearcoat layer strength [0..1] (Filament F0 = 0.04 dielectric coat). */
+  clearcoat: number;
+  /** Clearcoat micro-roughness [0.06..0.38]. */
+  clearcoatRoughness: number;
+  /** Target satin paint micro-roughness range [min, max]. */
+  microRoughnessRange: readonly [number, number];
+  /** Micro-detail procedural rivet/panel tiling frequency (tiles per airframe span, 10..20). */
+  microDetailScale: number;
+  /** Micro-detail tangent normal strength [0..1]. */
+  microNormalStrength: number;
+  /** Directional sunlit GGX specular streak boost along curved spine/chine/LERX. */
+  sunSpecularBoost: number;
+  /** Warm sunlight specular tint hex (sRGB). */
+  sunSpecularTintHex: number;
+  /** Crevice ambient darkening strength at wing roots, engine valley & tail bases [0..1]. */
+  creviceAoStrength: number;
+  /** Indirect upward terrain/cloud/floor hemisphere bounce strength on belly [0..1]. */
+  bellyBounceStrength: number;
+  /** Thin-film titanium heat iridescence strength on exhaust shrouds & nozzle petals [0..1]. */
+  nozzleIridescence: number;
+  /** Emissive core boost for luminous veins/flames (white-hot core + adjacent panel scatter). */
+  emissiveCoreBoost: number;
+  /** Carved bas-relief / panel micro-contrast multiplier. */
+  reliefContrast: number;
+  /** Calibrated environment IBL reflection intensity. */
+  envMapIntensity: number;
+}
+
 export interface JetSkinSpec {
   id: JetSkinId;
   name: string;
@@ -30,6 +59,8 @@ export interface JetSkinSpec {
   /** CSS gradient swatch shown in the Hangar customization dock. */
   swatchCss: string;
   airframes: ReadonlyArray<'su30' | 'gripen' | 'kestrel'>;
+  /** Physically-based micro-surface, clearcoat, iridescence & crevice calibration for this livery. */
+  pbr: JetSkinPbrProfile;
 }
 
 export const JET_SKIN_KEY = 'solaris.jetSkin';
@@ -50,6 +81,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0xffcf54,
     swatchCss: 'linear-gradient(125deg, #f0efeb 0%, #ef4618 42%, #ffcb52 58%, #07080b 74%, #12141a 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.88,
+      clearcoatRoughness: 0.10,
+      microRoughnessRange: [0.11, 0.22],
+      microDetailScale: 14.0,
+      microNormalStrength: 0.22,
+      sunSpecularBoost: 1.92,
+      sunSpecularTintHex: 0xffe8a8,
+      creviceAoStrength: 0.28,
+      bellyBounceStrength: 0.22,
+      nozzleIridescence: 0.88,
+      emissiveCoreBoost: 1.52,
+      reliefContrast: 1.18,
+      envMapIntensity: 0.44,
+    },
   },
   {
     id: 'plasma_ion',
@@ -63,6 +109,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0x9cf7ff,
     swatchCss: 'linear-gradient(125deg, #e8eef4 0%, #2b64ff 42%, #47f0ff 56%, #060a14 74%, #0f1628 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.90,
+      clearcoatRoughness: 0.09,
+      microRoughnessRange: [0.10, 0.21],
+      microDetailScale: 15.0,
+      microNormalStrength: 0.22,
+      sunSpecularBoost: 1.94,
+      sunSpecularTintHex: 0xfff0cc,
+      creviceAoStrength: 0.28,
+      bellyBounceStrength: 0.22,
+      nozzleIridescence: 0.90,
+      emissiveCoreBoost: 1.56,
+      reliefContrast: 1.18,
+      envMapIntensity: 0.46,
+    },
   },
   {
     id: 'nebula_prism',
@@ -76,6 +137,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0xffc6f6,
     swatchCss: 'linear-gradient(125deg, #efeaf5 0%, #b829d6 42%, #ff99d8 58%, #080512 74%, #160c26 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.09,
+      microRoughnessRange: [0.10, 0.20],
+      microDetailScale: 14.5,
+      microNormalStrength: 0.20,
+      sunSpecularBoost: 1.96,
+      sunSpecularTintHex: 0xffebc0,
+      creviceAoStrength: 0.28,
+      bellyBounceStrength: 0.22,
+      nozzleIridescence: 0.90,
+      emissiveCoreBoost: 1.58,
+      reliefContrast: 1.20,
+      envMapIntensity: 0.48,
+    },
   },
   {
     id: 'aurora_jade',
@@ -89,6 +165,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0xffe488,
     swatchCss: 'linear-gradient(125deg, #eaece9 0%, #10b981 42%, #f4d36e 58%, #061010 74%, #0d2022 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.90,
+      clearcoatRoughness: 0.10,
+      microRoughnessRange: [0.11, 0.22],
+      microDetailScale: 14.5,
+      microNormalStrength: 0.22,
+      sunSpecularBoost: 1.92,
+      sunSpecularTintHex: 0xffecb4,
+      creviceAoStrength: 0.28,
+      bellyBounceStrength: 0.22,
+      nozzleIridescence: 0.88,
+      emissiveCoreBoost: 1.52,
+      reliefContrast: 1.18,
+      envMapIntensity: 0.45,
+    },
   },
   {
     id: 'myth_sovereign',
@@ -103,6 +194,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     swatchCss:
       'linear-gradient(125deg, #ebe6dc 0%, #cfc7ba 34%, #9333ea 56%, #f3e8ff 68%, #090612 85%, #160c28 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.90,
+      clearcoatRoughness: 0.10,
+      microRoughnessRange: [0.10, 0.22],
+      microDetailScale: 16.0,
+      microNormalStrength: 0.24,
+      sunSpecularBoost: 2.15,
+      sunSpecularTintHex: 0xffe49e,
+      creviceAoStrength: 0.30,
+      bellyBounceStrength: 0.20,
+      nozzleIridescence: 0.92,
+      emissiveCoreBoost: 2.05,
+      reliefContrast: 1.26,
+      envMapIntensity: 0.44,
+    },
   },
   {
     id: 'stock',
@@ -116,6 +222,21 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0xe6edf5,
     swatchCss: 'linear-gradient(135deg, #748091 0%, #4b5563 52%, #2b323d 100%)',
     airframes: ['su30', 'gripen', 'kestrel'],
+    pbr: {
+      clearcoat: 0.52,
+      clearcoatRoughness: 0.18,
+      microRoughnessRange: [0.16, 0.30],
+      microDetailScale: 15.0,
+      microNormalStrength: 0.26,
+      sunSpecularBoost: 1.55,
+      sunSpecularTintHex: 0xffecc0,
+      creviceAoStrength: 0.30,
+      bellyBounceStrength: 0.22,
+      nozzleIridescence: 0.86,
+      emissiveCoreBoost: 1.0,
+      reliefContrast: 1.12,
+      envMapIntensity: 0.46,
+    },
   },
 ];
 
@@ -127,6 +248,19 @@ export const JET_SKIN_BY_ID: Readonly<Record<JetSkinId, JetSkinSpec>> = {
   myth_sovereign: JET_SKINS[4],
   stock: JET_SKINS[5],
 };
+
+export const JET_SKIN_PBR_BY_ID: Readonly<Record<JetSkinId, JetSkinPbrProfile>> = {
+  flame_phantom: JET_SKINS[0].pbr,
+  plasma_ion: JET_SKINS[1].pbr,
+  nebula_prism: JET_SKINS[2].pbr,
+  aurora_jade: JET_SKINS[3].pbr,
+  myth_sovereign: JET_SKINS[4].pbr,
+  stock: JET_SKINS[5].pbr,
+};
+
+export function getJetSkinPbrProfile(id: JetSkinId): JetSkinPbrProfile {
+  return JET_SKIN_PBR_BY_ID[id] ?? JET_SKIN_PBR_BY_ID.flame_phantom;
+}
 
 export interface CanopyTintSpec {
   id: CanopyTintId;

@@ -575,6 +575,19 @@ export const SU30_ANCHORS: AirframeAnchors = {
   // Right behind the front pilot's helmet, a little high and to the right, as in helmet-cam footage
   goproMount: new THREE.Vector3(0.04, 1.27, -7.74),
   canopyMaterial: 'e961',
+  // Hide the built-in bright-white GLB inner canopy bow (Object_3) in first-person cockpit/GoPro
+  // so CockpitCanopyArch is the single crisp physical arch (keeps chase/flyby canopy 100% intact).
+  insideHideMeshes: ['Object_3'],
+  insideClip: [
+    // Outer fuselage canopy bow & forward windscreen rim down to canopy sill (Object_21 & Object_27)
+    { material: '0c5b99d1-5032-409d-bd33-20070e019df1', min: [-0.52, 0.74, -8.66], max: [0.52, 1.78, -7.15] },
+    // Inner windscreen bow (Object_36) — 3 symmetric surgical boxes keep HUD housing (|x|<=0.12, y<=1.202) & dashboard 100% intact
+    { material: '3305ca56-f56e-4f85-ad2d-32863f146ae0', min: [-0.50, 1.205, -8.62], max: [0.50, 1.75, -7.75] },
+    { material: '3305ca56-f56e-4f85-ad2d-32863f146ae0', min: [-0.50, 0.80, -8.62], max: [-0.14, 1.21, -8.20] },
+    { material: '3305ca56-f56e-4f85-ad2d-32863f146ae0', min: [0.14, 0.80, -8.62], max: [0.50, 1.21, -8.20] },
+    // Front windscreen glass seam inside cockpit (CanopyShader + CockpitCanopyArch render interior glass)
+    { material: 'e96155e4-6c04-46e2-b76d-57196fddf5ee', min: [-0.50, 0.72, -8.70], max: [0.50, 1.75, -7.15] },
+  ],
   hudCentre: new THREE.Vector3(0, 1.13, -8.44),
   hudWidthM: 0.24,
   // Measured by ray scans: the centre stick rises to 0.64 m at z -8.30; the throttle grip stands

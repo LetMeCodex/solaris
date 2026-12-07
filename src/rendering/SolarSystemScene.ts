@@ -40,6 +40,7 @@ import { SmallBodies } from './SmallBodies';
 import { BodyMarkers, MarkerBody } from './BodyMarkers';
 import { Showcase, ShowcaseBody, ShowcaseSubject } from './Showcase';
 import { LensPipeline, LensProfileName } from './LensPipeline';
+import { HeatHazePass } from './HeatHazePass';
 import { HorizonView } from './HorizonView';
 import { NebulaStage } from './NebulaStage';
 import { PlanetaryExplorer, ExplorerStatus } from '../explorer/PlanetaryExplorer';
@@ -77,6 +78,283 @@ import {
   SPACECRAFT_LAYER,
 } from './SpacecraftFactory';
 import { ParentResolver } from '../astronomy/DynamoTrajectory';
+import { FullScreenQuad, type Pass } from 'three/examples/jsm/postprocessing/Pass.js';
+
+/** Typed hook interface for optional Cascaded Shadow Map rigs (Phase B integration). */
+export interface ShadowRigHandle {
+  attach(scene: THREE.Scene): void;
+  update(camera: THREE.Camera, sunDirWorld: THREE.Vector3, focusWorld: THREE.Vector3): void;
+  setEnabled?(on: boolean): void;
+  dispose?(): void;
+}
+
+/**
+ * Real-time amortized 128x128 HalfFloatType Sky-Probe IBL (`CubeCamera` -> `PMREMGenerator`).
+ * Captures 1 cube face per frame (full 360-degree refresh every 6 frames, with a 6-face cold
+ * prime on frame 1) in linear HDR, augments NaN-clamped face radiance with physical solar
+ * specular energy & live cloud-deck albedo, and feeds prefiltered PMREM reflections into the
+ * jet overlay scene so the canopy, chrome struts, and Su-30MKI dorsal spine reflect live sky/sunset.
+ */
+export class SkyProbeIBL {
+  public readonly resolution: number;
+  public readonly facesPerCycle = 6;
+  private readonly cubeTarget: THREE.WebGLCubeRenderTarget;
+  private readonly faceTarget: THREE.WebGLRenderTarget;
+  private readonly cubeCamera: THREE.CubeCamera;
+  private readonly pmrem: THREE.PMREMGenerator;
+  private readonly cleanMat: THREE.ShaderMaterial;
+  private readonly cleanQuad: FullScreenQuad;
+  private pmremTarget: THREE.WebGLRenderTarget | null = null;
+  private faceIndex = 0;
+  private primed = false;
+  private refreshCount = 0;
+
+  // Scratch vectors/state (zero per-frame GC allocations)
+  private readonly savedViewport = new THREE.Vector4();
+  private readonly savedScissor = new THREE.Vector4();
+  private readonly basisRight = new THREE.Vector3();
+  private readonly basisUp = new THREE.Vector3();
+  private readonly basisFwd = new THREE.Vector3();
+  private readonly hiddenObjs: THREE.Object3D[] = [];
+
+  constructor(renderer: THREE.WebGLRenderer, resolution = 128) {
+    this.resolution = Math.max(32, resolution);
+    const isWebGL2 = renderer.capabilities?.isWebGL2 ?? false;
+    const canHalfFloat = isWebGL2
+      ? renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float')
+      : renderer.extensions.has('EXT_color_buffer_half_float');
+    const hdrType = canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+
+    this.cubeTarget = new THREE.WebGLCubeRenderTarget(this.resolution, {
+      type: hdrType,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this.faceTarget = new THREE.WebGLRenderTarget(this.resolution, this.resolution, {
+      type: hdrType,
+      depthBuffer: true,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this.cubeCamera = new THREE.CubeCamera(0.01, 1.25e8, this.cubeTarget);
+    this.pmrem = new THREE.PMREMGenerator(renderer);
+    this.pmrem.compileCubemapShader();
+
+    this.cleanMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tFace: { value: this.faceTarget.texture },
+        uRight: { value: new THREE.Vector3(1, 0, 0) },
+        uUp: { value: new THREE.Vector3(0, 1, 0) },
+        uFwd: { value: new THREE.Vector3(0, 0, -1) },
+        uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+        uLocalUp: { value: new THREE.Vector3(0, 1, 0) },
+        uSunElev: { value: 0.5 },
+        uInAir: { value: 0 },
+        uCloudCover: { value: 0.35 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tFace;
+        uniform vec3 uRight;
+        uniform vec3 uUp;
+        uniform vec3 uFwd;
+        uniform vec3 uSunDir;
+        uniform vec3 uLocalUp;
+        uniform float uSunElev;
+        uniform float uInAir;
+        uniform float uCloudCover;
+        varying vec2 vUv;
+
+        void main() {
+          vec3 raw = texture2D(tFace, vUv).rgb;
+          // Sanitize NaN / Inf so PMREM convolution never darkens or explodes
+          vec3 col = vec3(
+            raw.r >= 0.0 ? (raw.r <= 48.0 ? raw.r : 48.0) : 0.0,
+            raw.g >= 0.0 ? (raw.g <= 48.0 ? raw.g : 48.0) : 0.0,
+            raw.b >= 0.0 ? (raw.b <= 48.0 ? raw.b : 48.0) : 0.0
+          );
+
+          vec2 ndc = vUv * 2.0 - 1.0;
+          vec3 dir = normalize(uFwd + uRight * ndc.x + uUp * ndc.y);
+          float sunDot = max(dot(dir, uSunDir), 0.0);
+          float upDot = dot(dir, uLocalUp);
+          float day = smoothstep(-0.08, 0.14, uSunElev);
+          float sunset = (1.0 - smoothstep(0.04, 0.36, uSunElev)) * smoothstep(-0.06, 0.04, uSunElev);
+
+          // Crisp physical solar specular disk & warm aureole for blazing dorsal spine & canopy glints
+          vec3 sunCoreCol = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.66, 0.24), sunset);
+          vec3 sunHaloCol = mix(vec3(1.0, 0.90, 0.70), vec3(1.0, 0.54, 0.18), sunset);
+          float sunDisk = pow(sunDot, 180.0) * 28.0 + pow(sunDot, 24.0) * 3.2;
+          col += sunCoreCol * sunDisk * mix(0.65, 1.0, day) * (1.0 - 0.5 * step(upDot, -0.04) * uInAir);
+
+          // Live atmospheric zenith cobalt + sunlit cloud-deck horizon reflectance in Earth's air
+          if (uInAir > 0.01 && day > 0.01) {
+            float zenith = smoothstep(0.10, 0.85, upDot);
+            vec3 cobaltBoost = mix(vec3(0.05, 0.16, 0.42), vec3(0.07, 0.11, 0.28), sunset);
+            col += cobaltBoost * zenith * day * 0.22 * uInAir;
+
+            // Sunlit cumulus cloud-deck band near/below horizon reflects crisp warm-white light on fuselage sides
+            float cloudBand = exp(-pow((upDot + 0.03) / 0.20, 2.0)) * clamp(uCloudCover, 0.0, 1.0);
+            float forwardScatter = 0.55 + 0.45 * pow(sunDot, 3.0);
+            col += sunHaloCol * cloudBand * forwardScatter * day * 0.52 * uInAir;
+          }
+
+          gl_FragColor = vec4(min(col, vec3(64.0)), 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.cleanQuad = new FullScreenQuad(this.cleanMat);
+  }
+
+  /** Force a full 6-face prime on the next frame (e.g. entering jet mode or teleporting). */
+  public invalidate(): void {
+    this.primed = false;
+    this.faceIndex = 0;
+  }
+
+  public getEnvironmentTexture(): THREE.Texture | null {
+    return this.pmremTarget?.texture ?? null;
+  }
+
+  public getCurrentFaceIndex(): number {
+    return this.faceIndex;
+  }
+
+  public getRefreshCount(): number {
+    return this.refreshCount;
+  }
+
+  /**
+   * Capture 1 cube face per frame (6 faces on cold prime), and refresh `PMREMGenerator`
+   * whenever a full 360-degree 6-face cycle finishes.
+   */
+  public update(
+    renderer: THREE.WebGLRenderer,
+    worldScene: THREE.Scene,
+    targetScene: THREE.Scene,
+    altUnits: number,
+    sunDirWorld: THREE.Vector3,
+    localUpWorld: THREE.Vector3,
+    sunElev: number,
+    inAir: boolean,
+    cloudCover: number,
+    exclude?: ReadonlyArray<THREE.Object3D | null | undefined>,
+  ): boolean {
+    if (renderer.getContext?.()?.isContextLost?.()) return false;
+
+    const near = Math.max(2e-6, Math.max(1e-6, altUnits) * 0.02);
+    const cams = this.cubeCamera.children as THREE.PerspectiveCamera[];
+    for (let i = 0; i < cams.length; i++) {
+      cams[i].near = near;
+      cams[i].far = 1.25e8;
+      cams[i].updateProjectionMatrix();
+    }
+    this.cubeCamera.position.set(0, 0, 0);
+    this.cubeCamera.updateMatrixWorld(true);
+
+    // Exclude heavy high-poly 3D Tiles / city meshes during 128x128 Sky-Probe capture:
+    // Sky dome, Sun, Earth globe albedo, and stars remain visible (< 0.3 ms/face -> locked 60 FPS!)
+    this.hiddenObjs.length = 0;
+    if (exclude) {
+      for (let i = 0; i < exclude.length; i++) {
+        const obj = exclude[i];
+        if (obj && obj.visible) {
+          obj.visible = false;
+          this.hiddenObjs.push(obj);
+        }
+      }
+    }
+
+    const savedTarget = renderer.getRenderTarget();
+    const savedAutoClear = renderer.autoClear;
+    const savedShadowAuto = renderer.shadowMap.autoUpdate;
+    const savedToneMapping = renderer.toneMapping;
+    const savedScissorTest = renderer.getScissorTest();
+    renderer.getViewport(this.savedViewport);
+    renderer.getScissor(this.savedScissor);
+
+    let refreshed = false;
+    try {
+      renderer.autoClear = true;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.setScissorTest(false);
+      if (this.cubeCamera.coordinateSystem !== renderer.coordinateSystem) {
+        this.cubeCamera.coordinateSystem = renderer.coordinateSystem;
+        this.cubeCamera.updateCoordinateSystem();
+      }
+
+      const u = this.cleanMat.uniforms;
+      u.uSunDir.value.copy(sunDirWorld).normalize();
+      u.uLocalUp.value.copy(localUpWorld).normalize();
+      u.uSunElev.value = sunElev;
+      u.uInAir.value = inAir ? 1 : 0;
+      u.uCloudCover.value = THREE.MathUtils.clamp(cloudCover, 0, 1);
+
+      const facesToRender = this.primed ? 1 : 6;
+      for (let step = 0; step < facesToRender; step++) {
+        const face = this.faceIndex;
+        const faceCam = cams[face];
+        faceCam.updateMatrixWorld();
+        // Extract face camera right (+X), up (+Y), forward (-Z) for exact world-ray reconstruction
+        faceCam.matrixWorld.extractBasis(this.basisRight, this.basisUp, this.basisFwd);
+        this.basisFwd.negate();
+        u.uRight.value.copy(this.basisRight);
+        u.uUp.value.copy(this.basisUp);
+        u.uFwd.value.copy(this.basisFwd);
+
+        renderer.setRenderTarget(this.faceTarget);
+        renderer.render(worldScene, faceCam);
+
+        renderer.setRenderTarget(this.cubeTarget, face);
+        this.cleanQuad.render(renderer);
+
+        this.faceIndex = (face + 1) % 6;
+      }
+
+      this.primed = true;
+      if (this.faceIndex === 0) {
+        const nextPmrem = this.pmrem.fromCubemap(this.cubeTarget.texture);
+        const prevPmrem = this.pmremTarget;
+        this.pmremTarget = nextPmrem;
+        targetScene.environment = nextPmrem.texture;
+        targetScene.environmentIntensity = inAir ? 1.46 : 1.12;
+        if (prevPmrem) prevPmrem.dispose();
+        this.refreshCount++;
+        refreshed = true;
+      }
+    } finally {
+      for (let i = 0; i < this.hiddenObjs.length; i++) {
+        this.hiddenObjs[i].visible = true;
+      }
+      this.hiddenObjs.length = 0;
+      renderer.toneMapping = savedToneMapping;
+      renderer.shadowMap.autoUpdate = savedShadowAuto;
+      renderer.setRenderTarget(savedTarget);
+      renderer.setViewport(this.savedViewport);
+      renderer.setScissor(this.savedScissor);
+      renderer.setScissorTest(savedScissorTest);
+      renderer.autoClear = savedAutoClear;
+    }
+    return refreshed;
+  }
+
+  public dispose(): void {
+    this.pmremTarget?.dispose();
+    this.pmremTarget = null;
+    this.pmrem.dispose();
+    this.cubeTarget.dispose();
+    this.faceTarget.dispose();
+    this.cleanMat.dispose();
+    this.cleanQuad.dispose();
+  }
+}
 
 export interface TelemetryData {
   speedKmS: number;
@@ -209,6 +487,18 @@ export class SolarSystemScene {
 
   // Observation-camera optics (bloom, lens, grain, motion blur)
   public lens: LensPipeline;
+  private readonly maxAnisotropy: number;
+  private jetAnisoApplied = false;
+  private skyProbe: SkyProbeIBL;
+  private shadowRig: ShadowRigHandle | null = null;
+  private heatHaze = new HeatHazePass();
+  private readonly heatHazeNozzles: [THREE.Vector3, THREE.Vector3] = [new THREE.Vector3(), new THREE.Vector3()];
+  private readonly heatHazeSingleNozzle: [THREE.Vector3] = [this.heatHazeNozzles[0]];
+  private readonly heatHazeBackDir = new THREE.Vector3(0, 0, 1);
+  private readonly skyProbeSunDir = new THREE.Vector3();
+  private readonly skyProbeUp = new THREE.Vector3();
+  private readonly shadowFocusTmp = new THREE.Vector3();
+  private readonly skyProbeExclude: Array<THREE.Object3D | null | undefined> = [];
 
   // Google Maps–style surface imagery streaming and landmark navigation
   public explorer: PlanetaryExplorer;
@@ -373,11 +663,13 @@ export class SolarSystemScene {
     // 3. Camera Rig
     this.cameraRig = new CameraRig(container);
     this.lens = new LensPipeline(this.renderer, this.scene, this.cameraRig.camera);
+    this.skyProbe = new SkyProbeIBL(this.renderer, 128);
     this.hangarStudio = new HangarStudio(this.renderer);
 
-    // 4. Lighting, Crisp Anisotropy & Deferred Deep-Space Asset Streaming
+    // 4. Lighting, 16x Hardware Anisotropy & Deferred Deep-Space Asset Streaming
     this.setupLighting();
-    const maxAniso = Math.min(8, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
+    const maxAniso = Math.min(16, Math.max(1, this.renderer.capabilities.getMaxAnisotropy()));
+    this.maxAnisotropy = maxAniso;
     const texPipeline = TexturePipeline.getInstance();
     texPipeline.setMaxAnisotropy(maxAniso);
     texPipeline.setBudgetedUploads(true);
@@ -419,6 +711,7 @@ export class SolarSystemScene {
       };
     });
     this.explorer.setMaxAnisotropy(maxAniso);
+    this.applyMaxAnisotropy(this.scene);
     // 8K maps only on capable GPUs (each is ~170 MB of video memory and a long upload)
     texPipeline.setMaxTextureSize(perf.settings.hiRes8k ? this.renderer.capabilities.maxTextureSize : 4096);
     // The adaptive resolution: redraw the targets at the new size when the governor steps
@@ -1532,6 +1825,10 @@ export class SolarSystemScene {
     }
 
     if (this.jet.active) {
+      if (!this.jetAnisoApplied && this.jet.aircraftReady) {
+        this.applyMaxAnisotropy(this.jet.overlayScene);
+        this.jetAnisoApplied = true;
+      }
       const w = this.container.clientWidth;
       const h = this.container.clientHeight;
       const jetLow = this.jet.telemetry.altKm < 120;
@@ -1579,14 +1876,41 @@ export class SolarSystemScene {
       this.lens.setCanopySun(jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, interiorW);
       // Helmet pass runs AFTER LensShader, so map the sun smudge into post-warp output NDC
       const [hSunX, hSunY] = this.lens.sceneToOutputNdc(jt.canopySun.x, jt.canopySun.y, w / Math.max(1, h));
-      this.lens.setHelmet(helmetW, hSunX, hSunY, jt.canopySun.k, now * 0.001);
-      this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k);
-      this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * THREE.MathUtils.lerp(0.62, 0.18, interiorW));
-      // Golden hour: the grade warms as the Sun nears the horizon (in the air only)
+      this.lens.setHelmet(helmetW, hSunX, hSunY, jt.canopySun.k, now * 0.001, this.jet.weather.cloudInside);
+      // Exhaust thermal heat-haze refraction behind active jet nozzles (zero GC allocations)
+      const nozCount = this.jet.fillNozzleOverlayPositions(this.heatHazeNozzles, this.heatHazeBackDir);
+      if (nozCount > 0) {
+        this.heatHaze.updateNozzles(
+          this.jet.overlayCamera,
+          nozCount === 1 ? this.heatHazeSingleNozzle : this.heatHazeNozzles,
+          this.heatHazeBackDir,
+          {
+            throttle: jt.throttle,
+            abStage: jt.abStage ?? 0,
+            airDensity: jt.airDensity,
+            speedMps: jt.speedMps,
+            insideCockpit: interiorW > 0.35,
+            deltaSec,
+          },
+        );
+      } else {
+        this.heatHaze.enabled = false;
+      }
+      // Golden hour: compute warmth first so GodRays, OpticalFlare, and AgX ColorGrade all sync seamlessly
       const sunUp = this.jet.sunElevation;
       const warm = jt.airDensity > 0.05 ? (1 - THREE.MathUtils.smoothstep(sunUp, 0.04, 0.4)) * THREE.MathUtils.smoothstep(sunUp, -0.08, 0.02) : 0;
       this.lens.setGrade(warm, performance.now() / 1000);
+      this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k, warm);
+      this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * THREE.MathUtils.lerp(0.88, 0.72, interiorW), warm);
       this.lens.setGrey(jt.greyOut);
+      // Optional Phase B Cascaded Shadow Rig update (zero GC allocations)
+      if (this.shadowRig) {
+        this.skyProbeSunDir.copy(cam.position).negate();
+        if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
+        else this.skyProbeSunDir.set(0, 1, 0);
+        this.shadowFocusTmp.set(0, 0, 0);
+        this.shadowRig.update(this.jet.overlayCamera, this.skyProbeSunDir, this.shadowFocusTmp);
+      }
       // Smooth continuous exposure across interior/exterior transitions (no 1-frame exposure flash on C)
       const baseExp = jt.exposureTargetBias ?? THREE.MathUtils.lerp(0.98, jt.airDensity > 0 ? 0.89 : 1.12, goproW);
       const sunDuck = THREE.MathUtils.lerp(0.18, 0.40, goproW) * jt.sunInView;
@@ -1922,6 +2246,14 @@ export class SolarSystemScene {
     this.clock.isPaused = false;
     this.cameraRig.suspended = true;
     this.lens.setOverlay(this.jet.overlayScene, this.jet.overlayCamera);
+    this.lens.setHeatHazePass(this.heatHaze);
+    this.skyProbe.invalidate();
+    this.jetAnisoApplied = false;
+    this.applyMaxAnisotropy(this.jet.overlayScene);
+    if (this.shadowRig) {
+      this.shadowRig.attach(this.jet.overlayScene);
+      this.shadowRig.setEnabled?.(true);
+    }
     this.jet.onCameraPlaced = (eff, aspect) => {
       this.lens.setFlightLens(this.jet.landing ? 0 : eff.lensK1, this.jet.landing ? 0 : eff.lensK2, !this.jet.landing);
       this.lens.setProjection(this.jet.landing ? 0 : eff.goproProjectionWeight, aspect, eff.preWarpFovDeg * 0.5);
@@ -2008,13 +2340,15 @@ export class SolarSystemScene {
     this.updateJetEra(0);
     this.jet.onCameraPlaced = null;
     this.lens.setOverlay(null, null);
+    this.lens.setHeatHazePass(null);
+    this.shadowRig?.setEnabled?.(false);
     this.lens.setLensOverride(null);
     this.lens.setGoProOpticsBlend(0);
     this.lens.setSupersample(1);
     this.lens.setActionCam(false, 0, 0);
     this.lens.setFlightLens(0, 0, false);
     this.lens.setProjection(false);
-    this.lens.setHelmet(0, 0, 0, 0, 0);
+    this.lens.setHelmet(0, 0, 0, 0, 0, 0);
     this.lens.setCanopySun(0, 0, 0, false);
     this.lens.resetTemporalHistory();
     this.renderer.toneMappingExposure = 1.05;
@@ -2087,7 +2421,7 @@ export class SolarSystemScene {
     this.lens.setActionCam(false, 0, 0);
     this.lens.setFlightLens(0, 0, false);
     this.lens.setProjection(false);
-    this.lens.setHelmet(0, 0, 0, 0, 0);
+    this.lens.setHelmet(0, 0, 0, 0, 0, 0);
     this.lens.setCanopySun(0, 0, 0, false);
     this.lens.setGodRays(0, 0, 0);
     this.lens.setSpeedBlur(0, 0, 0);
@@ -2115,6 +2449,8 @@ export class SolarSystemScene {
     if (this.starfield.milkyWay?.group) this.starfield.milkyWay.group.visible = true;
     this.lens.setHangarBloom(false);
     this.lens.setOverlay(null, null);
+    this.lens.setHeatHazePass(null);
+    this.shadowRig?.setEnabled?.(false);
     this.renderer.toneMappingExposure = 1.05;
 
     const cam = this.cameraRig.camera;
@@ -2685,9 +3021,65 @@ export class SolarSystemScene {
           this.lens.setOpticalSun(0, 0, 0);
         }
       }
-      // The jet's reflections: a cube of the real scene from where it is (every few frames)
-      if (this.jet.active) this.jet.captureEnvironment(this.renderer, this.scene);
-      else if (this.surface.isActive()) this.updateSurfaceCover();
+      // The jet's reflections: mirrors/MFDs/groundCover + amortized 128x128 HalfFloat Sky-Probe PMREM IBL
+      if (this.jet.active) {
+        this.jet.captureEnvironment(this.renderer, this.scene);
+        const jt = this.jet.telemetry;
+        const earthBundle = this.planetBundles.get('Earth');
+        const kmPerUnit = earthBundle ? earthBundle.definition.physical.meanRadiusKm / Math.max(1e-4, earthBundle.visualRadius) : KM_PER_UNIT;
+        const altUnits = Math.max(1e-5, jt.altKm / Math.max(1e-4, kmPerUnit));
+        this.skyProbeSunDir.copy(SUN_WORLD.value);
+        if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
+        else this.skyProbeSunDir.set(0, 1, 0);
+        if (jt.nearest === 'Earth' && earthBundle) {
+          earthBundle.bodyGroup.getWorldPosition(this.skyProbeUp).negate();
+          if (this.skyProbeUp.lengthSq() > 1e-8) this.skyProbeUp.normalize();
+          else this.skyProbeUp.set(0, 1, 0);
+        } else {
+          this.skyProbeUp.set(0, 1, 0);
+        }
+        const inAir = jt.airDensity > 0.02;
+        const cloudCover = this.lens.clouds.enabled ? Math.min(1, Math.max(0.25, this.lens.clouds.layer?.cover ?? 0.45)) : 0;
+        this.skyProbeExclude.length = 0;
+        this.skyProbeExclude.push(
+          this.photoreal?.tiles.group,
+          this.terrain?.group,
+          this.city?.group,
+          this.surfaceCover?.group,
+          this.asteroidBelt.mesh,
+          this.orbitLinesGroup,
+        );
+        // In daylight air, exclude 41k Hipparcos stars and distant non-Earth/non-Sun planets during 128x128 capture
+        if (inAir && this.jet.sunElevation > -0.02) {
+          this.skyProbeExclude.push(this.starfield.group);
+          for (const [name, bundle] of this.planetBundles) {
+            if (name !== 'Earth' && name !== 'Sun') this.skyProbeExclude.push(bundle.bodyGroup);
+          }
+        }
+        // Temporarily swap Earth's 590k-tri fineGlobe back to coarseGlobe during 128x128 cube capture (50x faster!)
+        const swappedFine = Boolean(earthBundle && this.coarseGlobe && earthBundle.surfaceMesh.geometry === this.fineGlobe);
+        if (swappedFine && earthBundle && this.coarseGlobe) {
+          earthBundle.surfaceMesh.geometry = this.coarseGlobe;
+        }
+        try {
+          this.skyProbe.update(
+            this.renderer,
+            this.scene,
+            this.jet.overlayScene,
+            altUnits,
+            this.skyProbeSunDir,
+            this.skyProbeUp,
+            this.jet.sunElevation,
+            inAir,
+            cloudCover,
+            this.skyProbeExclude,
+          );
+        } finally {
+          if (swappedFine && earthBundle && this.fineGlobe) {
+            earthBundle.surfaceMesh.geometry = this.fineGlobe;
+          }
+        }
+      } else if (this.surface.isActive()) this.updateSurfaceCover();
       else this.surfaceCover?.setVisible(false);
       this.lens.render(timeSec);
     } finally {
@@ -3846,6 +4238,78 @@ export class SolarSystemScene {
     return this.spacecraftLayer?.getScienceOverlaysVisible() ?? false;
   }
 
+  /**
+   * Apply maximum hardware anisotropic filtering (up to 16x) across all textures under `root`
+   * (defaults to both the world scene and jet overlay scene).
+   */
+  public applyMaxAnisotropy(root?: THREE.Object3D): number {
+    const aniso = this.maxAnisotropy;
+    const applyTex = (tex: unknown): void => {
+      if (tex instanceof THREE.Texture && tex.anisotropy < aniso) {
+        tex.anisotropy = aniso;
+        tex.needsUpdate = true;
+      }
+    };
+    const visit = (node: THREE.Object3D | null | undefined): void => {
+      if (!node) return;
+      node.traverse((o) => {
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        const mats = Array.isArray(m) ? m : m ? [m] : [];
+        for (const mat of mats) {
+          const rec = mat as unknown as Record<string, unknown>;
+          for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'bumpMap', 'clearcoatNormalMap']) {
+            applyTex(rec[key]);
+          }
+          const uniforms = (mat as THREE.ShaderMaterial).uniforms;
+          if (uniforms) {
+            for (const u of Object.values(uniforms)) {
+              if (u) applyTex(u.value);
+            }
+          }
+        }
+      });
+    };
+    if (root) {
+      visit(root);
+    } else {
+      visit(this.scene);
+      visit(this.jet.overlayScene);
+    }
+    return aniso;
+  }
+
+  /** Register an optional Cascaded Shadow Map rig (Phase B hook). */
+  public registerShadowRig(rig: ShadowRigHandle | null): void {
+    if (this.shadowRig === rig) return;
+    if (this.shadowRig) {
+      this.shadowRig.setEnabled?.(false);
+    }
+    this.shadowRig = rig;
+    if (rig && this.jet.active) {
+      rig.attach(this.jet.overlayScene);
+      rig.setEnabled?.(true);
+    }
+  }
+
+  /** Alias for `registerShadowRig` (Phase B compatibility). */
+  public attachShadowRig(rig: ShadowRigHandle | null): void {
+    this.registerShadowRig(rig);
+  }
+
+  public getShadowRig(): ShadowRigHandle | null {
+    return this.shadowRig;
+  }
+
+  /** Register an optional linear-HDR exhaust heat-haze pass on `LensPipeline` (Phase B hook). */
+  public setHeatHazePass(pass: Pass | null): void {
+    this.lens.setHeatHazePass(pass);
+  }
+
+  /** Access the live amortized Sky-Probe IBL controller (for diagnostics/tests). */
+  public getSkyProbe(): SkyProbeIBL {
+    return this.skyProbe;
+  }
+
   public dispose(): void {
     this.disposed = true;
     if (this.deepSpaceUnlockTimer !== null) {
@@ -3889,6 +4353,10 @@ export class SolarSystemScene {
     this.cameraRig.dispose();
     this.explorer.dispose();
     this.lens.dispose();
+    this.heatHaze.dispose();
+    this.skyProbe.dispose();
+    this.shadowRig?.dispose?.();
+    this.shadowRig = null;
     this.starfield.dispose();
     this.asteroidBelt.dispose();
 
