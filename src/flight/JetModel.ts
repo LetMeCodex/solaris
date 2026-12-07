@@ -536,10 +536,23 @@ export interface AirframeAnchors {
   cockpit?: CockpitLayout;
   /** Airframe archetype identifier driving articulated surface & vapor geometry. */
   airframeId?: JetAirframeId;
+  /** Optional bounding box in jet-local metres; any stray exported GLB triangle extending outside is pruned. */
+  pruneOutlierBounds?: THREE.Box3;
   /** Canard/LERX strake vortex shedding anchor points, port then starboard (jet frame). */
   strakeVortex?: [THREE.Vector3, THREE.Vector3];
-  /** Extended landing gear contact centres (nose, port main, stbd main) and strut stroke. */
-  wheelAnchors?: { nose: THREE.Vector3; mainL: THREE.Vector3; mainR: THREE.Vector3; bayY: number };
+  /** Extended landing gear contact centres (nose, port main, stbd main) and per-leg flush bay heights. */
+  wheelAnchors?: {
+    nose: THREE.Vector3;
+    mainL: THREE.Vector3;
+    mainR: THREE.Vector3;
+    bayY: number;
+    noseBayY?: number;
+    mainBayY?: number;
+    mainMountX?: number;
+    mainMountZ?: number;
+    noseDual?: boolean;
+    mainDual?: boolean;
+  };
 }
 
 /**
@@ -585,10 +598,16 @@ export const SU30_ANCHORS: AirframeAnchors = {
   },
   strakeVortex: [new THREE.Vector3(-2.05, 0.22, -2.55), new THREE.Vector3(2.05, 0.22, -2.55)],
   wheelAnchors: {
-    nose: new THREE.Vector3(0, -2.25, -7.65),
-    mainL: new THREE.Vector3(-2.05, -2.25, 0.85),
-    mainR: new THREE.Vector3(2.05, -2.25, 0.85),
-    bayY: -1.18,
+    nose: new THREE.Vector3(0, -2.18, -7.2),
+    mainL: new THREE.Vector3(-2.16, -2.18, 1.15),
+    mainR: new THREE.Vector3(2.16, -2.18, 1.15),
+    bayY: -0.78,
+    noseBayY: -0.44,
+    mainBayY: -0.78,
+    mainMountX: 2.02,
+    mainMountZ: 1.15,
+    noseDual: true,
+    mainDual: false,
   },
 };
 
@@ -685,12 +704,20 @@ export const GRIPEN_ANCHORS: AirframeAnchors = {
     consoleScale: 0.78,
   },
   airframeId: 'gripen',
+  // Strip stray exported cockpit triangles hanging at y = -4.04 m / z = -11.35 m inside Object_70
+  pruneOutlierBounds: new THREE.Box3(new THREE.Vector3(-4.5, -1.38, -8.85), new THREE.Vector3(4.5, 2.75, 5.75)),
   strakeVortex: [new THREE.Vector3(-2.14, 0.2, -1.68), new THREE.Vector3(2.14, 0.2, -1.68)],
   wheelAnchors: {
-    nose: new THREE.Vector3(0, -1.55, -4.35),
-    mainL: new THREE.Vector3(-1.15, -1.55, 0.85),
-    mainR: new THREE.Vector3(1.15, -1.55, 0.85),
-    bayY: -0.62,
+    nose: new THREE.Vector3(0, -1.62, -4.38),
+    mainL: new THREE.Vector3(-1.22, -1.62, 0.88),
+    mainR: new THREE.Vector3(1.22, -1.62, 0.88),
+    bayY: -0.56,
+    noseBayY: -0.52,
+    mainBayY: -0.56,
+    mainMountX: 0.72,
+    mainMountZ: 0.86,
+    noseDual: true,
+    mainDual: false,
   },
 };
 
@@ -937,12 +964,21 @@ interface AirbrakeUnit {
 }
 
 interface GearLegRig {
+  mount: THREE.Group;
   strut: THREE.Group;
   doors: THREE.Group[];
   doorAxis: THREE.Vector3;
   doorSigns: number[];
   piston: THREE.Group;
   pistonBaseY: number;
+  torqueUpper: THREE.Group | null;
+  torqueLower: THREE.Group | null;
+  dragBrace: THREE.Group | null;
+  wheelSpinGroup: THREE.Group;
+  wheelR: number;
+  wheelSpinRad: number;
+  wheelSpinVel: number;
+  deployCantZ: number;
   wheelAnchor: THREE.Vector3;
   retractAxis: THREE.Vector3;
   retractRad: number;
@@ -3387,8 +3423,17 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       nose: new THREE.Vector3(0, -1.62, -4.4),
       mainL: new THREE.Vector3(-1.55, -1.62, 1.35),
       mainR: new THREE.Vector3(1.55, -1.62, 1.35),
-      bayY: -0.58,
+      bayY: -0.52,
+      noseBayY: -0.44,
+      mainBayY: -0.50,
+      mainMountX: 1.28,
+      mainMountZ: 1.32,
+      noseDual: true,
+      mainDual: false,
     });
+    // Kestrel twin front intake compressor fans
+    this.buildIntakeFan(this.kestrelRig, this.kestrelExtras, new THREE.Vector3(-0.72, -0.08, -1.85), 0.24, 'kestrel_fan_0');
+    this.buildIntakeFan(this.kestrelRig, this.kestrelExtras, new THREE.Vector3(0.72, -0.08, -1.85), 0.24, 'kestrel_fan_1');
     this.kestrelRig.vaporMat = this.buildWingVapor(this.kestrelExtras, [
       new THREE.Vector3(1.05, 0.08, -2.2),
       new THREE.Vector3(5.25, -0.1, 3.85),
@@ -3655,6 +3700,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     });
     this.root.add(model);
     this.airframe = model;
+    if (anchors.pruneOutlierBounds) {
+      this.pruneOutlierTriangles(model, anchors.pruneOutlierBounds);
+    }
     // Stamp jet-local rest-pose coords BEFORE carveAirframeParts splits & shifts pivots
     this.stampRestPose(model);
     if (anchors.canopyProfile) {
@@ -4017,7 +4065,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.disposables.push(voidGeo);
     const voidMesh = new THREE.Mesh(voidGeo, voidMat);
     voidMesh.position.z = innerR * 0.16;
-    voidMesh.visible = this.skinId === 'myth_sovereign';
+    voidMesh.visible = false;
     host.add(voidMesh);
     rig.mythVoidMeshes.push(voidMesh);
 
@@ -4047,7 +4095,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       pivot.add(blade);
       rotor.add(pivot);
     }
-    rotor.visible = this.skinId !== 'myth_sovereign';
+    rotor.visible = true;
     host.add(rotor);
     rig.turbineRotors.push(rotor);
 
@@ -4241,93 +4289,537 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     }
   }
 
-  /** Build 3-strut retractable oleo-pneumatic landing gear with articulated doors and nose taxi light. */
+    // Strip stray exported GLB triangles outside nominal airframe bounds (fixes Gripen Object_70 black lines at y=-4.04m)
+  private pruneOutlierTriangles(model: THREE.Object3D, bounds: THREE.Box3): void {
+    this.root.updateMatrixWorld(true);
+    const invRoot = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
+    const toLocal = new THREE.Matrix4();
+    const va = new THREE.Vector3();
+    const vb = new THREE.Vector3();
+    const vc = new THREE.Vector3();
+
+    model.traverse((node) => {
+      const mesh = node as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      const geo = mesh.geometry;
+      const pos = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+      if (!pos || pos.count < 3) return;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      toLocal.multiplyMatrices(invRoot, mesh.matrixWorld);
+      if (geo.boundingBox) {
+        const localBox = geo.boundingBox.clone().applyMatrix4(toLocal);
+        if (bounds.containsBox(localBox)) return;
+      }
+
+      const collapseUnreferenced = (kept: number[]): void => {
+        const used = new Uint8Array(pos.count);
+        for (let i = 0; i < kept.length; i++) used[kept[i]] = 1;
+        const refIdx = kept.length > 0 ? kept[0] : -1;
+        const rx = refIdx >= 0 ? pos.getX(refIdx) : 0;
+        const ry = refIdx >= 0 ? pos.getY(refIdx) : 0;
+        const rz = refIdx >= 0 ? pos.getZ(refIdx) : 0;
+        let touched = false;
+        for (let vi = 0; vi < pos.count; vi++) {
+          if (!used[vi]) {
+            pos.setXYZ(vi, rx, ry, rz);
+            touched = true;
+          }
+        }
+        if (touched) pos.needsUpdate = true;
+      };
+
+      const idxAttr = geo.getIndex();
+      if (idxAttr) {
+        const src = idxAttr.array;
+        const kept: number[] = [];
+        for (let i = 0; i + 2 < src.length; i += 3) {
+          const i0 = src[i];
+          const i1 = src[i + 1];
+          const i2 = src[i + 2];
+          va.fromBufferAttribute(pos, i0).applyMatrix4(toLocal);
+          vb.fromBufferAttribute(pos, i1).applyMatrix4(toLocal);
+          vc.fromBufferAttribute(pos, i2).applyMatrix4(toLocal);
+          if (bounds.containsPoint(va) && bounds.containsPoint(vb) && bounds.containsPoint(vc)) {
+            kept.push(i0, i1, i2);
+          }
+        }
+        if (kept.length !== src.length) {
+          collapseUnreferenced(kept);
+          geo.setIndex(kept);
+          geo.clearGroups();
+          geo.computeBoundingBox();
+          geo.computeBoundingSphere();
+        }
+      } else {
+        const keepIndices: number[] = [];
+        for (let i = 0; i + 2 < pos.count; i += 3) {
+          va.fromBufferAttribute(pos, i).applyMatrix4(toLocal);
+          vb.fromBufferAttribute(pos, i + 1).applyMatrix4(toLocal);
+          vc.fromBufferAttribute(pos, i + 2).applyMatrix4(toLocal);
+          if (bounds.containsPoint(va) && bounds.containsPoint(vb) && bounds.containsPoint(vc)) {
+            keepIndices.push(i, i + 1, i + 2);
+          }
+        }
+        if (keepIndices.length !== pos.count) {
+          collapseUnreferenced(keepIndices);
+          geo.setIndex(keepIndices);
+          geo.clearGroups();
+          geo.computeBoundingBox();
+          geo.computeBoundingSphere();
+        }
+      }
+    });
+  }
+
+  /** Measure the actual solid fuselage belly minimum Y at `(mountX, mountZ)` so gear struts never float detached. */
+  private sampleHullBellyY(mountX: number, mountZ: number): number | null {
+    if (!this.airframe) return null;
+    this.root.updateMatrixWorld(true);
+    const invRoot = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
+    const toLocal = new THREE.Matrix4();
+    const v = new THREE.Vector3();
+    let minY = Infinity;
+    let hits = 0;
+
+    this.airframe.traverse((node) => {
+      const mesh = node as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.visible || !mesh.geometry) return;
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      const nm = `${mesh.name} ${mat?.name ?? ''}`;
+      if (/pylon|missile|lau_7|bol_451|lavett|litening|fada9c87|5b3d0ca9|glass|chrome/i.test(nm)) return;
+      const pos = mesh.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+      if (!pos) return;
+      toLocal.multiplyMatrices(invRoot, mesh.matrixWorld);
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(toLocal);
+        if (Math.abs(v.x - mountX) <= 0.42 && Math.abs(v.z - mountZ) <= 0.55) {
+          if (v.y < minY && v.y > -1.45) {
+            minY = v.y;
+            hits++;
+          }
+        }
+      }
+    });
+    return hits >= 12 && Number.isFinite(minY) ? minY : null;
+  }
+
+  /** Procedural vulcanized aircraft tire tread + sidewall bump/albedo canvas texture. */
+  private createTireTreadTexture(): THREE.CanvasTexture | null {
+    if (typeof document === 'undefined') return null;
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 128;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#1d2026';
+    ctx.fillRect(0, 0, 256, 128);
+    // Circumferential main aircraft drainage grooves (5 crisp dark channels)
+    const grooves = [26, 44, 64, 84, 102];
+    for (const gy of grooves) {
+      ctx.fillStyle = '#090a0d';
+      ctx.fillRect(0, gy - 3, 256, 6);
+      ctx.fillStyle = '#2d313a';
+      ctx.fillRect(0, gy - 4, 256, 1);
+      ctx.fillRect(0, gy + 3, 256, 1);
+    }
+    // Fine diagonal shoulder siping ribs for realistic spinning motion cue
+    ctx.strokeStyle = '#101217';
+    ctx.lineWidth = 2;
+    for (let x = -16; x < 272; x += 16) {
+      ctx.beginPath();
+      ctx.moveTo(x, 6);
+      ctx.lineTo(x + 8, 22);
+      ctx.moveTo(x, 122);
+      ctx.lineTo(x + 8, 106);
+      ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.repeat.set(3, 1);
+    tex.anisotropy = 8;
+    tex.needsUpdate = true;
+    this.disposables.push(tex);
+    return tex;
+  }
+
+  /** Build a spinning 16-blade titanium front engine intake compressor fan + spinner cone inside an air duct. */
+  private buildIntakeFan(
+    rig: ArticulatedRig,
+    parent: THREE.Group,
+    pos: THREE.Vector3,
+    radius: number,
+    name: string,
+  ): void {
+    const ductMat = new THREE.MeshStandardMaterial({ color: 0x101318, roughness: 0.78, metalness: 0.55, side: THREE.DoubleSide });
+    const fanMat = new THREE.MeshStandardMaterial({ color: 0x9aa4b2, roughness: 0.28, metalness: 0.92, side: THREE.DoubleSide });
+    const spinnerMat = new THREE.MeshStandardMaterial({ color: 0xcbd2dc, roughness: 0.22, metalness: 0.94 });
+    this.disposables.push(ductMat, fanMat, spinnerMat);
+
+    const host = new THREE.Group();
+    host.name = name;
+    host.position.copy(pos);
+    parent.add(host);
+
+    // Dark recessed circular compressor shroud
+    const ductGeo = new THREE.CylinderGeometry(radius * 1.02, radius * 1.02, radius * 0.85, 22, 1, true);
+    ductGeo.rotateX(Math.PI / 2);
+    const backGeo = new THREE.CircleGeometry(radius * 0.98, 20);
+    backGeo.rotateY(Math.PI);
+    backGeo.translate(0, 0, radius * 0.34);
+    this.disposables.push(ductGeo, backGeo);
+    host.add(new THREE.Mesh(ductGeo, ductMat), new THREE.Mesh(backGeo, ductMat));
+
+    // Spinning 16-blade titanium compressor rotor + bullet nose cone facing forward (-Z)
+    const rotor = new THREE.Group();
+    const hubR = radius * 0.26;
+    const coneGeo = new THREE.ConeGeometry(hubR, radius * 0.58, 16);
+    coneGeo.rotateX(-Math.PI / 2);
+    coneGeo.translate(0, 0, -radius * 0.22);
+    this.disposables.push(coneGeo);
+    rotor.add(new THREE.Mesh(coneGeo, spinnerMat));
+
+    const bladeCount = 16;
+    const bladeLen = radius * 0.72;
+    const bladeW = ((Math.PI * 2 * radius * 0.6) / bladeCount) * 0.92;
+    const bladeGeo = new THREE.BoxGeometry(bladeW, bladeLen, 0.014);
+    bladeGeo.translate(0, hubR + bladeLen * 0.44, 0);
+    this.disposables.push(bladeGeo);
+
+    for (let k = 0; k < bladeCount; k++) {
+      const ang = (k / bladeCount) * Math.PI * 2;
+      const pv = new THREE.Group();
+      pv.rotation.z = ang;
+      const bl = new THREE.Mesh(bladeGeo, fanMat);
+      bl.rotation.y = -0.48;
+      pv.add(bl);
+      rotor.add(pv);
+    }
+
+    host.add(rotor);
+    rig.turbineRotors.push(rotor);
+  }
+
+  /** Build 3-strut retractable oleo-pneumatic landing gear with articulated doors, torque links, brakes & nose taxi lamps. */
   private buildGearRig(
     rig: ArticulatedRig,
     parent: THREE.Group,
-    cfg: { nose: THREE.Vector3; mainL: THREE.Vector3; mainR: THREE.Vector3; bayY: number },
+    cfg: {
+      nose: THREE.Vector3;
+      mainL: THREE.Vector3;
+      mainR: THREE.Vector3;
+      bayY: number;
+      noseBayY?: number;
+      mainBayY?: number;
+      mainMountX?: number;
+      mainMountZ?: number;
+      noseDual?: boolean;
+      mainDual?: boolean;
+    },
   ): void {
-    const legMat = new THREE.MeshStandardMaterial({ color: 0xc2c8ce, roughness: 0.48, metalness: 0.55 });
-    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe6ecf2, roughness: 0.14, metalness: 0.95 });
-    const tireMat = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.92, metalness: 0.05 });
-    const hubMat = new THREE.MeshStandardMaterial({ color: 0xd0d4da, roughness: 0.42, metalness: 0.65 });
-    const bayMat = new THREE.MeshStandardMaterial({ color: 0x12151a, roughness: 0.85, metalness: 0.25 });
-    const doorMat = new THREE.MeshStandardMaterial({ color: 0x626b75, roughness: 0.6, metalness: 0.35 });
-    const noseDoorMat = new THREE.MeshStandardMaterial({ color: 0x5c1116, roughness: 0.44, metalness: 0.25 });
-    this.disposables.push(legMat, chromeMat, tireMat, hubMat, bayMat, doorMat, noseDoorMat);
+    const legMat = new THREE.MeshStandardMaterial({ color: 0xc8cfd6, roughness: 0.42, metalness: 0.62 });
+    const darkForgedMat = new THREE.MeshStandardMaterial({ color: 0x3b424c, roughness: 0.52, metalness: 0.72 });
+    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xedf2f7, roughness: 0.10, metalness: 0.98 });
+    const tireTex = this.createTireTreadTexture();
+    const tireMat = new THREE.MeshStandardMaterial({
+      color: 0x20232a,
+      map: tireTex ?? undefined,
+      bumpMap: tireTex ?? undefined,
+      bumpScale: 0.012,
+      roughness: 0.88,
+      metalness: 0.06,
+    });
+    const hubMat = new THREE.MeshStandardMaterial({ color: 0xd4dae2, roughness: 0.34, metalness: 0.78 });
+    const rotorMat = new THREE.MeshStandardMaterial({ color: 0x565c66, roughness: 0.45, metalness: 0.86 });
+    const caliperMat = new THREE.MeshStandardMaterial({ color: 0x8b2420, roughness: 0.38, metalness: 0.55 });
+    const bayMat = new THREE.MeshStandardMaterial({ color: 0x161a20, roughness: 0.82, metalness: 0.3 });
+    const doorMat = new THREE.MeshStandardMaterial({ color: 0x626b75, roughness: 0.55, metalness: 0.38 });
+    const noseDoorMat = new THREE.MeshStandardMaterial({ color: 0x6c171c, roughness: 0.42, metalness: 0.28 });
+    const lampLensMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: new THREE.Color(0xfff4d6),
+      emissiveIntensity: 2.2,
+      roughness: 0.1,
+      metalness: 0.1,
+    });
+    this.disposables.push(
+      legMat,
+      darkForgedMat,
+      chromeMat,
+      tireMat,
+      hubMat,
+      rotorMat,
+      caliperMat,
+      bayMat,
+      doorMat,
+      noseDoorMat,
+      lampLensMat,
+    );
+
+    const isSu30 = this.airframeId === 'su30';
+    const isGripen = this.airframeId === 'gripen';
 
     const legs = [
-      { pos: cfg.nose, isNose: true, retractAxis: new THREE.Vector3(1, 0, 0), retractRad: 1.52 },
-      { pos: cfg.mainL, isNose: false, retractAxis: new THREE.Vector3(0, 0, 1), retractRad: 1.48 },
-      { pos: cfg.mainR, isNose: false, retractAxis: new THREE.Vector3(0, 0, 1), retractRad: -1.48 },
+      {
+        pos: cfg.nose,
+        isNose: true,
+        sideSign: 0,
+        mountX: cfg.nose.x,
+        mountZ: cfg.nose.z,
+        nominalBayY: cfg.noseBayY ?? cfg.bayY,
+        retractAxis: new THREE.Vector3(1, 0, 0),
+        retractRad: isSu30 ? -1.52 : 1.52,
+        dual: cfg.noseDual ?? true,
+      },
+      {
+        pos: cfg.mainL,
+        isNose: false,
+        sideSign: -1,
+        mountX: -(cfg.mainMountX ?? Math.abs(cfg.mainL.x)),
+        mountZ: cfg.mainMountZ ?? cfg.mainL.z,
+        nominalBayY: cfg.mainBayY ?? cfg.bayY,
+        retractAxis: new THREE.Vector3(0, 0, 1),
+        retractRad: 1.50,
+        dual: cfg.mainDual ?? false,
+      },
+      {
+        pos: cfg.mainR,
+        isNose: false,
+        sideSign: 1,
+        mountX: cfg.mainMountX ?? Math.abs(cfg.mainR.x),
+        mountZ: cfg.mainMountZ ?? cfg.mainR.z,
+        nominalBayY: cfg.mainBayY ?? cfg.bayY,
+        retractAxis: new THREE.Vector3(0, 0, 1),
+        retractRad: -1.50,
+        dual: cfg.mainDual ?? false,
+      },
     ];
 
-    const isSu30 = this.airframeId !== 'gripen';
+    // Helper: create realistic beveled aircraft tire geometry (LatheGeometry rotated around axle X)
+    const makeTireGeo = (r: number, w: number): THREE.BufferGeometry => {
+      const rimR = r * 0.54;
+      const hw = w * 0.5;
+      const sh = r * 0.14;
+      const pts = [
+        new THREE.Vector2(rimR, -hw * 0.86),
+        new THREE.Vector2(r - sh, -hw),
+        new THREE.Vector2(r, -hw * 0.72),
+        new THREE.Vector2(r, hw * 0.72),
+        new THREE.Vector2(r - sh, hw),
+        new THREE.Vector2(rimR, hw * 0.86),
+        new THREE.Vector2(rimR, -hw * 0.86),
+      ];
+      const g = new THREE.LatheGeometry(pts, 28);
+      g.rotateZ(Math.PI / 2);
+      return g;
+    };
+
     for (const lg of legs) {
-      const lengthM = Math.max(0.55, cfg.bayY - lg.pos.y);
-      const wheelR = lg.isNose ? 0.22 : 0.34;
-      const wheelW = lg.isNose ? 0.13 : 0.22;
+      // Automated hull-belly fit validation: seat trunnion cleanly >= 6 cm inside solid belly skin (ZERO floating gap!)
+      const measuredBellyY = this.sampleHullBellyY(lg.mountX, lg.mountZ);
+      let mountY = lg.nominalBayY;
+      if (measuredBellyY !== null && mountY < measuredBellyY + 0.05) {
+        mountY = measuredBellyY + 0.07;
+      }
+
+      const wheelR = lg.isNose ? (isSu30 ? 0.29 : 0.21) : (isSu30 ? 0.43 : 0.33);
+      const wheelW = lg.isNose ? (isSu30 ? 0.16 : 0.12) : (isSu30 ? 0.26 : 0.21);
+      const dx = lg.pos.x - lg.mountX;
+      const dyAxle = Math.max(0.45, mountY - (lg.pos.y + wheelR));
+      const strutAxleLen = Math.hypot(dx, dyAxle);
+      const lengthM = strutAxleLen + wheelR;
+      const deployCantZ = lg.isNose ? 0 : Math.atan2(dx, dyAxle);
+
       const mount = new THREE.Group();
-      mount.position.set(lg.pos.x, cfg.bayY, lg.pos.z);
+      mount.name = lg.isNose ? 'gear_mount_nose' : lg.sideSign < 0 ? 'gear_mount_mainL' : 'gear_mount_mainR';
+      mount.position.set(lg.mountX, mountY, lg.mountZ);
       parent.add(mount);
 
-      const bayGeo = new THREE.BoxGeometry(lg.isNose ? 0.44 : 0.56, 0.04, lg.isNose ? 0.95 : 1.05);
+      // Recessed hydraulic wheel well box tucked cleanly into belly skin
+      const bayW = lg.isNose ? (isSu30 ? 0.52 : 0.40) : (isSu30 ? 0.64 : 0.46);
+      const bayL = lg.isNose ? (isSu30 ? 1.15 : 0.86) : (isSu30 ? 1.25 : 0.95);
+      const bayGeo = new THREE.BoxGeometry(bayW, 0.08, bayL);
       this.disposables.push(bayGeo);
       const bay = new THREE.Mesh(bayGeo, bayMat);
-      bay.position.y = 0.01;
+      bay.position.y = 0.02;
       mount.add(bay);
 
-      const doorGeo = new THREE.BoxGeometry(lg.isNose ? 0.19 : 0.27, 0.016, lg.isNose ? 0.92 : 1.02);
-      this.disposables.push(doorGeo);
+      // Articulated split bay doors with inner hydraulic door-actuator struts
+      const doorW = bayW * 0.46;
+      const doorGeo = new THREE.BoxGeometry(doorW, 0.02, bayL * 0.96);
+      const doorActGeo = new THREE.CylinderGeometry(0.012, 0.012, bayW * 0.34, 6);
+      this.disposables.push(doorGeo, doorActGeo);
       const doors: THREE.Group[] = [];
       const doorSigns = [-1, 1];
       for (const s of doorSigns) {
         const dp = new THREE.Group();
-        dp.position.set(s * (lg.isNose ? 0.21 : 0.27), -0.01, lg.isNose && isSu30 ? 0.10 : 0);
-        const useCrimsonNose = lg.isNose && isSu30 && s < 0;
-        const dm = new THREE.Mesh(doorGeo, useCrimsonNose ? noseDoorMat : doorMat);
-        dm.position.x = -s * (lg.isNose ? 0.095 : 0.135);
+        dp.position.set(s * (bayW * 0.48), -0.02, 0);
+        const useCrimson = isSu30 && s < 0;
+        const dm = new THREE.Mesh(doorGeo, useCrimson ? noseDoorMat : doorMat);
+        dm.position.x = -s * (doorW * 0.5);
         dp.add(dm);
+        const act = new THREE.Mesh(doorActGeo, chromeMat);
+        act.position.set(-s * (doorW * 0.35), 0.04, bayL * 0.25);
+        act.rotation.z = s * 0.65;
+        dp.add(act);
         mount.add(dp);
         doors.push(dp);
       }
 
+      // Main forged trunnion strut assembly
       const strut = new THREE.Group();
       mount.add(strut);
-      const upperLen = Math.max(0.28, lengthM - wheelR - 0.24);
-      const upperGeo = new THREE.CylinderGeometry(lg.isNose ? 0.045 : 0.06, lg.isNose ? 0.05 : 0.065, upperLen, 10);
-      upperGeo.translate(0, -upperLen * 0.5, 0);
-      const braceGeo = new THREE.CylinderGeometry(0.022, 0.022, upperLen * 0.9, 8);
-      braceGeo.translate(0, -upperLen * 0.45, 0);
-      const brace = new THREE.Mesh(braceGeo, legMat);
-      brace.position.set(0, -0.02, lg.isNose ? -0.18 : 0.18);
-      brace.rotation.x = lg.isNose ? -0.42 : 0.42;
-      strut.add(new THREE.Mesh(upperGeo, legMat), brace);
-      this.disposables.push(upperGeo, braceGeo);
+      const oleoStrokeLen = Math.min(0.42, Math.max(0.24, lengthM * 0.26));
+      const upperLen = Math.max(0.32, lengthM - wheelR - oleoStrokeLen);
 
+      // Upper trunnion yoke + outer forged shock cylinder + collar rings
+      const trunnionGeo = new THREE.CylinderGeometry(lg.isNose ? 0.065 : 0.085, lg.isNose ? 0.065 : 0.085, bayW * 0.72, 12);
+      trunnionGeo.rotateZ(Math.PI / 2);
+      const upperGeo = new THREE.CylinderGeometry(lg.isNose ? 0.056 : 0.076, lg.isNose ? 0.050 : 0.068, upperLen, 14);
+      upperGeo.translate(0, -upperLen * 0.5, 0);
+      const collarGeo = new THREE.CylinderGeometry(lg.isNose ? 0.068 : 0.092, lg.isNose ? 0.068 : 0.092, 0.09, 14);
+      collarGeo.translate(0, -upperLen + 0.045, 0);
+      this.disposables.push(trunnionGeo, upperGeo, collarGeo);
+      strut.add(
+        new THREE.Mesh(trunnionGeo, darkForgedMat),
+        new THREE.Mesh(upperGeo, legMat),
+        new THREE.Mesh(collarGeo, darkForgedMat),
+      );
+
+      // Articulated folding drag-brace / side-stay strut bracing the main cylinder
+      const dragBrace = new THREE.Group();
+      dragBrace.position.set(0, -upperLen * 0.62, 0);
+      const braceLen = Math.hypot(upperLen * 0.62, lg.isNose ? 0.42 : 0.38);
+      const braceGeo = new THREE.CylinderGeometry(0.024, 0.028, braceLen, 8);
+      braceGeo.translate(0, braceLen * 0.5, 0);
+      this.disposables.push(braceGeo);
+      const braceMesh = new THREE.Mesh(braceGeo, darkForgedMat);
+      if (lg.isNose) {
+        braceMesh.rotation.x = Math.atan2(0.42, upperLen * 0.62) * (isSu30 ? 1 : -1);
+      } else {
+        braceMesh.rotation.z = -lg.sideSign * Math.atan2(0.38, upperLen * 0.62);
+      }
+      dragBrace.add(braceMesh);
+      strut.add(dragBrace);
+
+      // Telescoping mirror-chrome oleo piston (steers on nose gear!)
       const piston = new THREE.Group();
       piston.position.y = -upperLen;
       strut.add(piston);
-      const oleoGeo = new THREE.CylinderGeometry(lg.isNose ? 0.032 : 0.044, lg.isNose ? 0.032 : 0.044, 0.34, 10);
-      oleoGeo.translate(0, -0.12, 0);
-      const tireGeo = new THREE.CylinderGeometry(wheelR, wheelR, wheelW, 18);
-      tireGeo.rotateZ(Math.PI / 2);
-      const hubGeo = new THREE.CylinderGeometry(wheelR * 0.56, wheelR * 0.56, wheelW * 1.04, 12);
-      hubGeo.rotateZ(Math.PI / 2);
-      this.disposables.push(oleoGeo, tireGeo, hubGeo);
+      const axleDropY = -(lengthM - upperLen - wheelR);
+      const oleoGeo = new THREE.CylinderGeometry(lg.isNose ? 0.038 : 0.052, lg.isNose ? 0.038 : 0.052, oleoStrokeLen + 0.14, 14);
+      oleoGeo.translate(0, -(oleoStrokeLen * 0.5 - 0.04), 0);
+      this.disposables.push(oleoGeo);
       piston.add(new THREE.Mesh(oleoGeo, chromeMat));
 
-      const offsets = lg.isNose ? [-0.1, 0.1] : [0];
+      // Articulated 2-piece V-shaped scissor torque links behind the oleo strut
+      const linkLen = Math.max(0.14, oleoStrokeLen * 0.58);
+      const linkGeo = new THREE.BoxGeometry(0.036, 0.022, linkLen);
+      linkGeo.translate(0, 0, linkLen * 0.5);
+      this.disposables.push(linkGeo);
+      const torqueUpper = new THREE.Group();
+      torqueUpper.position.set(0, -upperLen + 0.04, 0.055);
+      torqueUpper.add(new THREE.Mesh(linkGeo, legMat));
+      strut.add(torqueUpper);
+
+      const torqueLower = new THREE.Group();
+      torqueLower.position.set(0, axleDropY + 0.06, 0.055);
+      torqueLower.add(new THREE.Mesh(linkGeo, legMat));
+      piston.add(torqueLower);
+
+      // Horizontal ground-level axle yoke (cancels main-leg splay cant so tires sit 100% flat on tarmac!)
+      const axleYoke = new THREE.Group();
+      axleYoke.position.set(0, axleDropY, 0);
+      axleYoke.rotation.z = -deployCantZ;
+      piston.add(axleYoke);
+
+      const offsets = lg.dual ? [-wheelW * 0.78, wheelW * 0.78] : [0];
+      const axleSpan = lg.dual ? wheelW * 2.15 : wheelW * 1.45;
+      const axleGeo = new THREE.CylinderGeometry(0.032, 0.032, axleSpan, 12);
+      axleGeo.rotateZ(Math.PI / 2);
+      this.disposables.push(axleGeo);
+      axleYoke.add(new THREE.Mesh(axleGeo, darkForgedMat));
+
+      // Fixed brake calipers on the yoke + spinning wheel group (tires + alloy rims + ventilated rotors!)
+      const wheelSpinGroup = new THREE.Group();
+      axleYoke.add(wheelSpinGroup);
+
+      const tireGeo = makeTireGeo(wheelR, wheelW);
+      const hubOuterGeo = new THREE.CylinderGeometry(wheelR * 0.56, wheelR * 0.56, wheelW * 0.94, 18);
+      hubOuterGeo.rotateZ(Math.PI / 2);
+      const hubCapGeo = new THREE.CylinderGeometry(wheelR * 0.24, wheelR * 0.28, wheelW * 1.06, 12);
+      hubCapGeo.rotateZ(Math.PI / 2);
+      const spokeGeo = new THREE.BoxGeometry(wheelW * 0.98, wheelR * 0.88, wheelR * 0.09);
+      const discGeo = new THREE.CylinderGeometry(wheelR * 0.44, wheelR * 0.44, 0.035, 16);
+      discGeo.rotateZ(Math.PI / 2);
+      const caliperGeo = new THREE.BoxGeometry(0.065, wheelR * 0.28, wheelR * 0.34);
+      this.disposables.push(tireGeo, hubOuterGeo, hubCapGeo, spokeGeo, discGeo, caliperGeo);
+
       for (const ox of offsets) {
-        const w = new THREE.Mesh(tireGeo, tireMat);
-        const h = new THREE.Mesh(hubGeo, hubMat);
-        w.position.set(ox, -(lengthM - upperLen - wheelR), 0);
-        h.position.copy(w.position);
-        w.castShadow = true;
-        piston.add(w, h);
+        const tireMesh = new THREE.Mesh(tireGeo, tireMat);
+        tireMesh.position.x = ox;
+        tireMesh.castShadow = true;
+        wheelSpinGroup.add(tireMesh);
+
+        const rimMesh = new THREE.Mesh(hubOuterGeo, hubMat);
+        rimMesh.position.x = ox;
+        wheelSpinGroup.add(rimMesh);
+
+        const capMesh = new THREE.Mesh(hubCapGeo, darkForgedMat);
+        capMesh.position.x = ox;
+        wheelSpinGroup.add(capMesh);
+
+        // 4 crossed machined spokes (8 visible rim ribs) that show unmistakable wheel rotation!
+        for (let sp = 0; sp < 4; sp++) {
+          const spMesh = new THREE.Mesh(spokeGeo, darkForgedMat);
+          spMesh.position.x = ox;
+          spMesh.rotation.x = (sp / 4) * Math.PI;
+          wheelSpinGroup.add(spMesh);
+        }
+
+        // Ventilated carbon brake rotor disc + stationary red-anodized brake caliper
+        const brakeSide = lg.isNose ? Math.sign(ox || 1) : -lg.sideSign;
+        const disc = new THREE.Mesh(discGeo, rotorMat);
+        disc.position.x = ox - brakeSide * (wheelW * 0.46);
+        wheelSpinGroup.add(disc);
+
+        const caliper = new THREE.Mesh(caliperGeo, caliperMat);
+        caliper.position.set(ox - brakeSide * (wheelW * 0.46), wheelR * 0.22, wheelR * 0.22);
+        axleYoke.add(caliper);
       }
 
+      // Nose gear extras: Su-30/Gripen FOD mudguard fender + dual LED taxi/landing lamp housings + glow
       if (lg.isNose) {
+        const fenderGeo = new THREE.CylinderGeometry(
+          wheelR * 1.12,
+          wheelR * 1.12,
+          wheelW * (lg.dual ? 2.45 : 1.35),
+          16,
+          1,
+          true,
+          -Math.PI * 0.15,
+          Math.PI * 0.58,
+        );
+        fenderGeo.rotateZ(Math.PI / 2);
+        this.disposables.push(fenderGeo);
+        const fender = new THREE.Mesh(fenderGeo, isSu30 ? darkForgedMat : legMat);
+        fender.rotation.x = Math.PI * 0.12;
+        axleYoke.add(fender);
+
+        // Dual forward landing/taxi lamp housings mounted on steerable nose piston
+        const lampBodyGeo = new THREE.CylinderGeometry(0.045, 0.052, 0.075, 10);
+        lampBodyGeo.rotateX(Math.PI / 2);
+        const lensGeo = new THREE.CircleGeometry(0.040, 10);
+        lensGeo.rotateY(Math.PI);
+        this.disposables.push(lampBodyGeo, lensGeo);
+        for (const lx of isGripen ? [0] : [-0.055, 0.055]) {
+          const housing = new THREE.Mesh(lampBodyGeo, darkForgedMat);
+          housing.position.set(lx, axleDropY + wheelR + 0.12, -0.09);
+          const lens = new THREE.Mesh(lensGeo, lampLensMat);
+          lens.position.set(lx, axleDropY + wheelR + 0.12, -0.13);
+          piston.add(housing, lens);
+        }
+
         const lampGlow = glowTexture();
         this.disposables.push(lampGlow);
         const sm = new THREE.SpriteMaterial({
@@ -4339,19 +4831,28 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         });
         this.disposables.push(sm);
         const taxi = new THREE.Sprite(sm);
-        taxi.position.set(0, -0.22, -0.12);
-        taxi.scale.setScalar(0.52);
-        strut.add(taxi);
+        taxi.position.set(0, axleDropY + wheelR + 0.12, -0.18);
+        taxi.scale.setScalar(0.55);
+        piston.add(taxi);
         rig.taxiLight = taxi;
       }
 
       rig.gear.push({
+        mount,
         strut,
         doors,
         doorAxis: new THREE.Vector3(0, 0, 1),
         doorSigns,
         piston,
         pistonBaseY: -upperLen,
+        torqueUpper,
+        torqueLower,
+        dragBrace,
+        wheelSpinGroup,
+        wheelR,
+        wheelSpinRad: 0,
+        wheelSpinVel: 0,
+        deployCantZ,
         wheelAnchor: lg.pos.clone(),
         retractAxis: lg.retractAxis,
         retractRad: lg.retractRad,
@@ -5039,6 +5540,33 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         const aAxis = new THREE.Vector3().subVectors(side === 1 ? aB : aA, side === 1 ? aA : aB).normalize();
         axisBind.set(ailId, { role: 'aileron', side, axis: aAxis, sign: 1 });
 
+        // Gripen leading-edge droop elevons / slats on BOTH delta wing leading edges
+        const slA = new THREE.Vector3(s * 1.05, -0.11, -0.95);
+        const slB = new THREE.Vector3(s * 3.35, -0.18, 1.38);
+        const slatId = `slat_${side}`;
+        specs.push({
+          id: slatId,
+          pivot: slA.clone().lerp(slB, 0.5),
+          planes: [
+            makeClipPlaneFromPoints(slA, slB, up, new THREE.Vector3(s * 2.5, -0.14, -0.35)),
+            makeAxisPlane('x', s > 0 ? 1.02 : -3.40, true),
+            makeAxisPlane('x', s > 0 ? 3.40 : -1.02, false),
+            makeAxisPlane('y', -0.34, true),
+            makeAxisPlane('y', 0.14, false),
+          ],
+          materialPrefixes: gMat,
+          bounds: new THREE.Box3(
+            new THREE.Vector3(s > 0 ? 1.0 : -3.45, -0.38, -1.55),
+            new THREE.Vector3(s > 0 ? 3.45 : -1.0, 0.18, 1.65),
+          ),
+        });
+        axisBind.set(slatId, {
+          role: 'slat',
+          side,
+          axis: new THREE.Vector3().subVectors(side === 1 ? slB : slA, side === 1 ? slA : slB).normalize(),
+          sign: 1,
+        });
+
         pass2Specs.push({
           id: `flex_${side}`,
           pivot: new THREE.Vector3(s * 2.03, -0.16, 1.3),
@@ -5269,8 +5797,10 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       );
     }
 
-    // Airbrakes, retractable gear, and over-wing condensation vapor
+    // Airbrakes, spinning front intake compressor fans, retractable gear, and over-wing condensation vapor
     if (id === 'gripen') {
+      this.buildIntakeFan(rig, this.loadedExtras, new THREE.Vector3(-0.66, -0.05, -1.65), 0.25, 'gripen_fan_0');
+      this.buildIntakeFan(rig, this.loadedExtras, new THREE.Vector3(0.66, -0.05, -1.65), 0.25, 'gripen_fan_1');
       this.buildAirbrakeUnits(rig, this.loadedExtras, [
         { pos: new THREE.Vector3(-0.44, 0.04, 3.72), size: new THREE.Vector3(0.32, 0.04, 0.85), axis: new THREE.Vector3(0, 1, 0), maxRad: -0.68, bayColor: 0x101318, flapColor: 0x6c727a, tiltZ: 0.42 },
         { pos: new THREE.Vector3(0.44, 0.04, 3.72), size: new THREE.Vector3(0.32, 0.04, 0.85), axis: new THREE.Vector3(0, 1, 0), maxRad: 0.68, bayColor: 0x101318, flapColor: 0x6c727a, tiltZ: -0.42 },
@@ -5283,6 +5813,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       ]);
       this.buildStandbyCluster(this.loadedExtras, 'gripen');
     } else {
+      this.buildIntakeFan(rig, this.loadedExtras, new THREE.Vector3(-1.24, -0.68, -2.55), 0.41, 'su30_fan_0');
+      this.buildIntakeFan(rig, this.loadedExtras, new THREE.Vector3(1.24, -0.68, -2.55), 0.41, 'su30_fan_1');
       this.buildAirbrakeUnits(rig, this.loadedExtras, [
         { pos: new THREE.Vector3(0, 1.46, -4.3), size: new THREE.Vector3(0.96, 0.055, 1.75), axis: new THREE.Vector3(1, 0, 0), maxRad: -0.92, bayColor: 0x10141b, flapColor: 0x627488 },
       ]);
@@ -5394,19 +5926,50 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       }
     }
 
-    // Landing gear doors (0..0.35), strut deployment (0.15..1.0), oleo compression, nosewheel steering
-    const doorOpen = THREE.MathUtils.smoothstep(sm.gear, 0.0, 0.35);
-    const strutOut = THREE.MathUtils.smoothstep(sm.gear, 0.15, 1.0);
+    // Staged landing gear doors (0..0.32), strut swing (0.16..0.96), oleo shock + V-scissor torque links, wheel spin, nose steering
+    const doorOpen = THREE.MathUtils.smoothstep(sm.gear, 0.0, 0.32);
+    const strutOut = THREE.MathUtils.smoothstep(sm.gear, 0.16, 0.96);
+    const groundSpd = visual?.groundSpeedMs ?? visual?.airspeedMps ?? 0;
+    const onGroundNow = !!visual?.onGround && sm.gear > 0.85;
     for (const lg of rig.gear) {
-      lg.strut.visible = sm.gear > 0.02;
-      lg.strut.quaternion.setFromAxisAngle(lg.retractAxis, lg.retractRad * (1 - strutOut));
-      lg.piston.position.y = lg.pistonBaseY + rig.smoothOleoM;
+      // Hide entire gear mount cleanly when stowed on GLB models so zero floating dark bay boxes show under retracted wings
+      lg.mount.visible = rig === this.kestrelRig || sm.gear > 0.012;
+      lg.strut.visible = sm.gear > 0.04;
+      const retractAng = lg.retractRad * (1 - strutOut);
+      if (lg.isNose) {
+        lg.strut.quaternion.setFromAxisAngle(lg.retractAxis, retractAng);
+      } else {
+        // Blend cleanly from retracted angle into outward splay cant (deployCantZ) so wheels lock wide and flat
+        const totalZ = lg.deployCantZ * strutOut + retractAng;
+        lg.strut.quaternion.setFromAxisAngle(lg.retractAxis, totalZ);
+      }
+
+      const oleoStroke = rig.smoothOleoM * strutOut;
+      lg.piston.position.y = lg.pistonBaseY + oleoStroke;
+      if (lg.torqueUpper && lg.torqueLower) {
+        const scAng = 0.46 + oleoStroke * 3.1;
+        lg.torqueUpper.rotation.x = scAng;
+        lg.torqueLower.rotation.x = -scAng;
+      }
+      if (lg.dragBrace) {
+        lg.dragBrace.scale.y = THREE.MathUtils.lerp(0.32, 1.0, strutOut);
+      }
       for (let d = 0; d < lg.doors.length; d++) {
         lg.doors[d].quaternion.setFromAxisAngle(lg.doorAxis, lg.doorSigns[d] * doorOpen * 1.48);
       }
-      if (lg.isNose) lg.piston.rotation.y = -sm.rudderRad * 0.45 * strutOut;
+      if (lg.isNose) lg.piston.rotation.y = -sm.rudderRad * 0.48 * strutOut;
+
+      // Spin rubber tires proportionally to ground roll speed, coasting smoothly to a stop after takeoff
+      if (onGroundNow) {
+        lg.wheelSpinVel = groundSpd / Math.max(0.15, lg.wheelR);
+      } else {
+        lg.wheelSpinVel *= Math.exp(-2.4 * dt);
+      }
+      if (sm.gear < 0.25) lg.wheelSpinVel = 0;
+      lg.wheelSpinRad = (lg.wheelSpinRad + lg.wheelSpinVel * dt) % (Math.PI * 200);
+      lg.wheelSpinGroup.rotation.x = -lg.wheelSpinRad;
     }
-    if (rig.taxiLight) rig.taxiLight.visible = sm.gear > 0.7;
+    if (rig.taxiLight) rig.taxiLight.visible = sm.gear > 0.72;
 
     // Expose smoothed control deflections for telemetry/verification
     Object.assign(this.surfaceState, sm);
@@ -6093,8 +6656,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       this.mythArcsMesh.visible = isMyth && this.holoAuraEnabled && !this.insideOn;
     }
     if (this.rig) {
-      for (const rt of this.rig.turbineRotors) rt.visible = !isMyth;
-      for (const vm of this.rig.mythVoidMeshes) vm.visible = isMyth;
+      for (const rt of this.rig.turbineRotors) rt.visible = true;
+      for (const vm of this.rig.mythVoidMeshes) vm.visible = false;
       for (const lm of this.rig.linerMats) lm.color.setHex(isMyth ? 0x4b3326 : 0x171a20);
       for (const fg of this.rig.flameholderGroups) fg.visible = !isMyth;
       for (const im of this.rig.mythIgniterMeshes) im.visible = isMyth;
@@ -6259,8 +6822,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const dir = i % 2 === 0 ? 1 : -1;
       this.rig.turbineRotors[i].rotation.z = this.rig.turbineAngleRad * dir;
     }
-    for (const rt of this.rig.turbineRotors) rt.visible = !isMyth;
-    for (const vm of this.rig.mythVoidMeshes) vm.visible = isMyth;
+    // Keep all spinning LP turbine rotors & front intake compressor fans visible on every livery
+    for (const rt of this.rig.turbineRotors) rt.visible = true;
+    for (const vm of this.rig.mythVoidMeshes) vm.visible = false;
     for (const lm of this.rig.linerMats) lm.color.setHex(isMyth ? 0x4b3326 : 0x171a20);
     for (const fg of this.rig.flameholderGroups) fg.visible = !isMyth;
     for (const im of this.rig.mythIgniterMeshes) im.visible = isMyth;
