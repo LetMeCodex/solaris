@@ -1552,18 +1552,23 @@ export class SolarSystemScene {
       this.updateJetEra(deltaSec);
       const jt = this.jet.telemetry;
       const goproW = this.jet.landing ? 0 : (jt.goproWeight ?? (jt.lens === 'gopro' ? 1 : 0));
-      const projW = this.jet.landing ? 0 : (jt.goproProjectionWeight ?? goproW);
+      const projW = this.jet.landing ? 0 : (jt.goproProjectionWeight ?? 0);
       const interiorW = this.jet.landing ? 0 : (jt.interiorWeight ?? ((jt.view === 'cockpit' || jt.view === 'gopro') ? 1 : 0));
       const helmetW = this.jet.landing ? 0 : (jt.helmetWeight ?? goproW);
+      const k1 = this.jet.landing ? 0 : (jt.lensK1 ?? 0);
+      const k2 = this.jet.landing ? 0 : (jt.lensK2 ?? 0);
+      const flybyW = this.jet.landing ? 0 : (jt.flybyWeight ?? (jt.view === 'flyby' ? 1 : 0));
       const cam = this.cameraRig.camera;
       if (jt.isCameraCut) this.lens.resetTemporalHistory();
+      this.lens.setFlightLens(k1, k2, !this.jet.landing);
+      this.lens.setShutterScale(jt.isCameraCut ? 0 : 1 - 0.88 * flybyW);
       this.lens.setProjection(projW, cam.aspect, (jt.preWarpFovDeg ?? cam.fov) * 0.5);
-      const [bx, by] = this.lens.sceneToOutputNdc(jt.blurNdc.x, jt.blurNdc.y, w / Math.max(1, h));
-      this.lens.setSpeedBlur(jt.blur, bx, by);
-      // Continuous optical blending across chase / cockpit / GoPro without discrete boolean pops
+      // Speed blur, canopy sun, god rays and optical flare run BEFORE LensShader (scene NDC space)
+      this.lens.setSpeedBlur(jt.blur, jt.blurNdc.x, jt.blurNdc.y);
+      // Clean optical grade in flight: corners stay bright and crisp without portrait grain/vignette; curvature comes from uLensK1/uLensK2
       this.lens.setLensOverride(
         this.lens.profile.name === 'cinematic'
-          ? { distortion: 0, edgeBlur: 0, chromatic: 0.00035, vignette: 0.12, grain: 0.0018 }
+          ? { distortion: 0, edgeBlur: 0, chromatic: 0.00028, vignette: 0.06, grain: 0.0012 }
           : null,
       );
       this.lens.setGoProOpticsBlend(goproW);
@@ -1572,8 +1577,9 @@ export class SolarSystemScene {
       this.lens.setSupersample(wantSs);
       this.lens.setActionCam(goproW, jt.vibration, now * 0.001);
       this.lens.setCanopySun(jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, interiorW);
-      // Helmet & sculpted visor rim fade seamlessly on the shared timeline (never flashed over chase!)
-      this.lens.setHelmet(helmetW, jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, now * 0.001);
+      // Helmet pass runs AFTER LensShader, so map the sun smudge into post-warp output NDC
+      const [hSunX, hSunY] = this.lens.sceneToOutputNdc(jt.canopySun.x, jt.canopySun.y, w / Math.max(1, h));
+      this.lens.setHelmet(helmetW, hSunX, hSunY, jt.canopySun.k, now * 0.001);
       this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k);
       this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * THREE.MathUtils.lerp(0.62, 0.18, interiorW));
       // Golden hour: the grade warms as the Sun nears the horizon (in the air only)
@@ -1917,6 +1923,7 @@ export class SolarSystemScene {
     this.cameraRig.suspended = true;
     this.lens.setOverlay(this.jet.overlayScene, this.jet.overlayCamera);
     this.jet.onCameraPlaced = (eff, aspect) => {
+      this.lens.setFlightLens(this.jet.landing ? 0 : eff.lensK1, this.jet.landing ? 0 : eff.lensK2, !this.jet.landing);
       this.lens.setProjection(this.jet.landing ? 0 : eff.goproProjectionWeight, aspect, eff.preWarpFovDeg * 0.5);
     };
     // The landing cutscene waits for the ground at the landmark to stream in
@@ -2005,6 +2012,7 @@ export class SolarSystemScene {
     this.lens.setGoProOpticsBlend(0);
     this.lens.setSupersample(1);
     this.lens.setActionCam(false, 0, 0);
+    this.lens.setFlightLens(0, 0, false);
     this.lens.setProjection(false);
     this.lens.setHelmet(0, 0, 0, 0, 0);
     this.lens.setCanopySun(0, 0, 0, false);
@@ -2077,6 +2085,7 @@ export class SolarSystemScene {
 
     this.lens.setLensOverride(null);
     this.lens.setActionCam(false, 0, 0);
+    this.lens.setFlightLens(0, 0, false);
     this.lens.setProjection(false);
     this.lens.setHelmet(0, 0, 0, 0, 0);
     this.lens.setCanopySun(0, 0, 0, false);

@@ -1044,6 +1044,7 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
     promptTone: 'mint' as 'mint' | 'amber' | 'red',
     goproLensMode: controller.flightCamera.goproLensMode,
     goproRollMode: controller.flightCamera.goproRollMode,
+    flightLensStyle: controller.flightCamera.flightLensStyle,
   });
   const [listOpen, setListOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1103,6 +1104,7 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
         const maneuver: ManeuverKind = t.maneuver ?? 'none';
         const goproLensMode = t.goproLensMode ?? 'superview';
         const goproRollMode = t.goproRollMode ?? 'fpv';
+        const flightLensStyle = t.flightLensStyle ?? 'wide';
 
         const altInfoSlow = resolveAltitudeTelemetry(t);
         let promptText = '';
@@ -1152,7 +1154,8 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
           s.promptText === promptText &&
           s.promptTone === promptTone &&
           s.goproLensMode === goproLensMode &&
-          s.goproRollMode === goproRollMode
+          s.goproRollMode === goproRollMode &&
+          s.flightLensStyle === flightLensStyle
             ? s
             : {
                 target: t.target,
@@ -1177,6 +1180,7 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
                 promptTone,
                 goproLensMode,
                 goproRollMode,
+                flightLensStyle,
               },
         );
       }
@@ -1627,6 +1631,32 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
             </button>
           </>
         )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            controller.cycleFlightLensStyle();
+          }}
+          title="Flight camera lens geometry across all views: Wide / Subtle / Linear (rectilinear)"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            height: compact ? 34 : 28,
+            padding: '0 8px',
+            borderRadius: 999,
+            background: slow.flightLensStyle === 'linear' ? 'rgba(255, 210, 120, 0.14)' : 'rgba(10, 14, 22, 0.72)',
+            border: `1px solid ${slow.flightLensStyle === 'linear' ? 'rgba(255, 210, 120, 0.5)' : 'rgba(255, 255, 255, 0.22)'}`,
+            color: slow.flightLensStyle === 'linear' ? '#ffd278' : 'rgba(235, 240, 248, 0.88)',
+            fontFamily: 'var(--sol-mono, monospace)',
+            fontSize: 9.5,
+            letterSpacing: '0.1em',
+            cursor: 'pointer',
+            pointerEvents: 'auto',
+          }}
+        >
+          LENS · {slow.flightLensStyle.toUpperCase()}
+        </button>
         {onOpenHangar && (
           <button
             type="button"

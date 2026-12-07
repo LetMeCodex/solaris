@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { CockpitLayout } from './CockpitControls';
+import {
+  buildAirframeEnvelope,
+  defaultAirframeEnvelope,
+  type AirframeEnvelope,
+} from './FlightCamera';
 import { createJetSurfaceState, type JetAirframeId, type JetSurfaceState } from './JetTelemetry';
 import {
   JET_SKIN_BY_ID,
@@ -986,6 +991,11 @@ export class JetModel {
   ];
   /** Active airframe identifier (`kestrel`, `gripen`, or `su30`). */
   public airframeId: JetAirframeId = 'kestrel';
+  private cachedEnvelope: AirframeEnvelope = defaultAirframeEnvelope('kestrel', JET_LENGTH_M);
+  /** Precomputed solid airframe hull sample geometry (cached per airframe load). */
+  public getEnvelope(): AirframeEnvelope {
+    return this.cachedEnvelope;
+  }
   /** Smoothed surface/iris/gear state applied this frame. */
   public readonly surfaceState: JetSurfaceState = createJetSurfaceState();
   /** Meshes hidden in the cockpit view (the pilot's own helmet). */
@@ -3466,6 +3476,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.repositionSkinFX();
     this.setSkin(this.skinId);
     this.setCanopyTint(this.canopyTint);
+    this.rebuildSolidEnvelope();
   }
 
   /** Clear any previously loaded GLB airframe and free its WebGL buffers/materials/textures. */
@@ -3687,6 +3698,71 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.repositionSkinFX();
     this.setSkin(this.skinId);
     this.setCanopyTint(this.canopyTint);
+    this.rebuildSolidEnvelope(anchors);
+  }
+
+  /** Walk only solid hull meshes once on airframe load/fallback so chase framing tracks real geometry at 0 allocs/frame. */
+  private rebuildSolidEnvelope(anchors?: AirframeAnchors): void {
+    this.root.updateMatrixWorld(true);
+    const invRoot = this.skinTmpM.copy(this.root.matrixWorld).invert();
+    const box = new THREE.Box3();
+    const meshBox = new THREE.Box3();
+    const tmpM = new THREE.Matrix4();
+
+    const walk = (node: THREE.Object3D): void => {
+      if (node.userData?.noEnvelope || node.userData?.noAO) return;
+      if (node === this.holoAuraGroup) return;
+      for (const pl of this.plumes) {
+        if (node === pl) return;
+      }
+      if ((node as THREE.Mesh).isMesh) {
+        const mesh = node as THREE.Mesh;
+        const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        const isTransparent = !!(mat && 'transparent' in mat && mat.transparent && (!('opacity' in mat) || (mat as THREE.Material).opacity < 0.92));
+        if (!isTransparent && mesh.geometry) {
+          if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+          if (mesh.geometry.boundingBox) {
+            tmpM.multiplyMatrices(invRoot, mesh.matrixWorld);
+            meshBox.copy(mesh.geometry.boundingBox).applyMatrix4(tmpM);
+            box.union(meshBox);
+          }
+        }
+      }
+      for (let i = 0; i < node.children.length; i++) {
+        walk(node.children[i]);
+      }
+    };
+
+    walk(this.airframe ?? this.body);
+    if (box.isEmpty()) {
+      this.cachedEnvelope = defaultAirframeEnvelope(this.airframeId, this.length);
+      return;
+    }
+
+    const finTips: Array<readonly [number, number, number]> = anchors
+      ? anchors.finTips.map((f) => [f.x, f.y, f.z] as const)
+      : [[-1.1, 2.2, 6.4], [1.1, 2.2, 6.4]];
+    const nozzles: Array<readonly [number, number, number]> = anchors
+      ? anchors.nozzles.map((n) => [n.x, n.y, n.z] as const)
+      : [[this.nozzles[0].x, this.nozzles[0].y, this.nozzles[0].z], [this.nozzles[1].x, this.nozzles[1].y, this.nozzles[1].z]];
+    const tailPt: readonly [number, number, number] = anchors
+      ? [anchors.tailLight.x, anchors.tailLight.y, anchors.tailLight.z]
+      : [0, 0.25, 8.5];
+    const wingL: readonly [number, number, number] = [this.wingtips[0].x, this.wingtips[0].y, this.wingtips[0].z];
+    const wingR: readonly [number, number, number] = [this.wingtips[1].x, this.wingtips[1].y, this.wingtips[1].z];
+    const gearPts: Array<readonly [number, number, number]> = this.wheels.map((w) => [w.x, w.y, w.z] as const);
+
+    this.cachedEnvelope = buildAirframeEnvelope({
+      airframeId: this.airframeId,
+      lengthM: this.length,
+      boxMin: [box.min.x, box.min.y, box.min.z],
+      boxMax: [box.max.x, box.max.y, box.max.z],
+      wingtips: [wingL, wingR],
+      finTips,
+      nozzles,
+      tailLight: tailPt,
+      wheelAnchors: gearPts,
+    });
   }
 
   /**
@@ -5447,6 +5523,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.skinU.uAirframeType.value = 2;
     this.repositionSkinFX();
     this.syncSkinFXPalette();
+    this.rebuildSolidEnvelope();
   }
 
   /** Build floating 3D Holo-Aura wing/spine crests & 160-starburst thermal spark field. */

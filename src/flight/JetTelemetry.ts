@@ -161,10 +161,14 @@ export interface JetTelemetry {
   interiorWeight?: number;
   hudGlassWeight?: number;
   externalHudWeight?: number;
+  flybyWeight?: number;
   preWarpFovDeg?: number;
   displayedFovDeg?: number;
   goproLensMode?: 'superview' | 'wide' | 'linear';
   goproRollMode?: 'fpv' | 'horizon-lock';
+  flightLensStyle?: 'wide' | 'subtle' | 'linear';
+  lensK1?: number;
+  lensK2?: number;
   isCameraCut?: boolean;
   exposureTargetBias?: number;
   cameraHorizonDistKm?: number;
@@ -348,10 +352,14 @@ export function createDefaultJetTelemetry(
     interiorWeight: 1,
     hudGlassWeight: 1,
     externalHudWeight: 0,
+    flybyWeight: 0,
     preWarpFovDeg: 76,
     displayedFovDeg: 76,
     goproLensMode: 'superview',
     goproRollMode: 'fpv',
+    flightLensStyle: 'wide',
+    lensK1: 0,
+    lensK2: 0,
     isCameraCut: false,
     exposureTargetBias: 0.98,
     sunInView: 0,

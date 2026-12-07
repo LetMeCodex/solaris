@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { perf } from './Performance';
+import { warpOutputNdcToSceneNdc, warpSceneNdcToOutputNdc } from '../flight/LensOptics';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
@@ -181,6 +182,8 @@ const LensShader = {
     uProjR0: { value: 0.6 },
     uProjA: { value: 0 },
     uSrcTan: { value: 1 },
+    uLensK1: { value: 0 },
+    uLensK2: { value: 0 },
     uGrey: { value: 0 },
   },
   vertexShader: /* glsl */ `
@@ -197,6 +200,8 @@ const LensShader = {
     uniform float uProjR0;
     uniform float uProjA;
     uniform float uSrcTan;
+    uniform float uLensK1;
+    uniform float uLensK2;
     uniform float uGrey;
     uniform vec2 uResolution;
     uniform float uTime;
@@ -236,7 +241,13 @@ const LensShader = {
       //    edges, so the horizon bows harder and harder the further out it runs. The angle off
       //    axis is theta(rho) = atan(k rho) + a max(rho - r0, 0)^2; the scene was rendered
       //    rectilinear and wider, so its point for that angle is tan(theta) / tan(half fov).
-      vec2 psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
+      float kSum = abs(uLensK1) + abs(uLensK2);
+      vec2 psBarrel;
+      if (kSum > 0.0001) {
+        psBarrel = p * (1.0 + uLensK1 * r2 + uLensK2 * r2 * r2) / max(1e-4, 1.0 + uLensK1 + uLensK2);
+      } else {
+        psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
+      }
       vec2 ps = psBarrel;
       if (uProj > 0.001) {
         float rho = length(p);
@@ -912,6 +923,9 @@ export class LensPipeline {
   /** Optical values for a camera that brings its own lens (jet mode's GoPro), or null. */
   private override: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null = null;
   private goproOpticsBlend = 0;
+  private flightLensActive = false;
+  private flightLensK1 = 0;
+  private flightLensK2 = 0;
 
   /** Continuously blend GoPro optical signature [0..1] without frame-history resets. */
   public setGoProOpticsBlend(weight: number): void {
@@ -930,10 +944,10 @@ export class LensPipeline {
       ...base,
       distortion: THREE.MathUtils.lerp(base.distortion, 0, g),
       fisheyeMask: THREE.MathUtils.lerp(base.fisheyeMask, 0, g),
-      chromatic: THREE.MathUtils.lerp(base.chromatic, 0.0010, g),
-      edgeBlur: THREE.MathUtils.lerp(base.edgeBlur, 0.16, g),
-      vignette: THREE.MathUtils.lerp(base.vignette, 0.38, g),
-      grain: THREE.MathUtils.lerp(base.grain, 0.0015, g),
+      chromatic: THREE.MathUtils.lerp(base.chromatic, 0.00045, g),
+      edgeBlur: THREE.MathUtils.lerp(base.edgeBlur, 0.0, g),
+      vignette: THREE.MathUtils.lerp(base.vignette, 0.06, g),
+      grain: THREE.MathUtils.lerp(base.grain, 0.0012, g),
     };
   }
 
@@ -1002,6 +1016,14 @@ export class LensPipeline {
 
   /** Raise the bloom threshold (e.g. under a bright daytime sky) or null to use the profile's. */
   private bloomThresholdOverride: number | null = null;
+  private shutterScale = 1;
+
+  public setShutterScale(scale: number): void {
+    const s = THREE.MathUtils.clamp(scale, 0, 1);
+    if (Math.abs(s - this.shutterScale) < 1e-3) return;
+    this.shutterScale = s;
+    this.lensPass.uniforms.uShutter.value = this.reducedMotion ? 0 : this.profile.shutter * this.shutterScale;
+  }
 
   public setBloomThreshold(t: number | null): void {
     if (t === this.bloomThresholdOverride) return;
@@ -1013,7 +1035,7 @@ export class LensPipeline {
     this.profile = LENS_PROFILES[name];
     const u = this.lensPass.uniforms;
     this.applyProfileUniforms();
-    u.uShutter.value = this.reducedMotion ? 0 : this.profile.shutter;
+    u.uShutter.value = this.reducedMotion ? 0 : this.profile.shutter * this.shutterScale;
     this.bloomPass.radius = this.profile.bloomRadius;
     this.applyProfileUniforms();
     this.hasPrev = false;
@@ -1084,12 +1106,43 @@ export class LensPipeline {
 
   private projWeight = 0;
 
+  /**
+   * Set unified rectangular wide-angle flight curvature `(k1, k2)` without disturbing temporal
+   * reprojection history. Pass `active = false` when returning to non-flight observatory views.
+   */
+  public setFlightLens(k1: number, k2: number, active = true): void {
+    this.flightLensActive = active;
+    this.flightLensK1 = active ? THREE.MathUtils.clamp(k1, 0, 0.65) : 0;
+    this.flightLensK2 = active ? THREE.MathUtils.clamp(k2, 0, 0.85) : 0;
+    const u = this.lensPass.uniforms;
+    u.uLensK1.value = this.flightLensK1;
+    u.uLensK2.value = this.flightLensK2;
+  }
+
+  private activeRadialPoly(kOut: [number, number]): void {
+    if (this.flightLensActive) {
+      kOut[0] = this.flightLensK1;
+      kOut[1] = this.flightLensK2;
+      return;
+    }
+    kOut[0] = this.optics().distortion * this.effectScale;
+    kOut[1] = 0;
+  }
+
+  private readonly tmpPoly: [number, number] = [0, 0];
+
   /** Map a click in output NDC to the NDC the scene was rendered at (inverse of continuous lens warp + projection). */
   public outputToSceneNdc(x: number, y: number, aspect: number): [number, number] {
-    const px = x * aspect;
+    this.activeRadialPoly(this.tmpPoly);
+    const k1 = this.tmpPoly[0];
+    const k2 = this.tmpPoly[1];
+    const [sbx, sby] = warpOutputNdcToSceneNdc(x, y, aspect, k1, k2);
+    if (this.projWeight <= 0.001) return [sbx, sby];
+    const safeAspect = Math.max(0.25, aspect);
+    const px = x * safeAspect;
     const py = y;
-    const [bx, by] = lensSourcePoint(px, py, aspect, this.optics().distortion * this.effectScale);
-    if (this.projWeight <= 0.001) return [bx / aspect, by];
+    const bx = sbx * safeAspect;
+    const by = sby;
     const u = this.lensPass.uniforms;
     const rho = Math.hypot(px, py);
     const k = u.uProjK.value;
@@ -1100,21 +1153,26 @@ export class LensPipeline {
     const sProj = rho > 1e-5 ? Math.tan(th) / (srcTan * rho) : k / srcTan;
     const sx = bx + (px * sProj - bx) * this.projWeight;
     const sy = by + (py * sProj - by) * this.projWeight;
-    return [sx / aspect, sy];
+    return [sx / safeAspect, sy];
   }
 
   /** Where a point rendered at scene NDC appears on screen after continuous lens warp + projection (for HUD markers). */
   public sceneToOutputNdc(x: number, y: number, aspect: number): [number, number] {
-    const dK = this.optics().distortion * this.effectScale;
-    if (dK === 0 && this.projWeight <= 0.001) return [x, y];
-    let ox = x * aspect;
+    this.activeRadialPoly(this.tmpPoly);
+    const k1 = this.tmpPoly[0];
+    const k2 = this.tmpPoly[1];
+    if (this.projWeight <= 0.001) {
+      return warpSceneNdcToOutputNdc(x, y, aspect, k1, k2);
+    }
+    const safeAspect = Math.max(0.25, aspect);
+    let ox = x * safeAspect;
     let oy = y;
     for (let i = 0; i < 6; i++) {
-      const [sx, sy] = this.outputToSceneNdc(ox / aspect, oy, aspect);
-      ox += x * aspect - sx * aspect;
+      const [sx, sy] = this.outputToSceneNdc(ox / safeAspect, oy, safeAspect);
+      ox += x * safeAspect - sx * safeAspect;
       oy += y - sy;
     }
-    return [ox / aspect, oy];
+    return [ox / safeAspect, oy];
   }
 
   public resetTemporalHistory(): void {
@@ -1170,6 +1228,11 @@ export class LensPipeline {
       this.speedBlurPass.enabled = false;
       this.canopyPass.enabled = false;
       this.lensPass.uniforms.uProj.value = 0;
+      this.lensPass.uniforms.uLensK1.value = 0;
+      this.lensPass.uniforms.uLensK2.value = 0;
+      this.flightLensActive = false;
+      this.flightLensK1 = 0;
+      this.flightLensK2 = 0;
       this.lensPass.uniforms.uGrey.value = 0;
     }
     if (this.profile.name === 'clean') this.bloomPass.radius = this.profile.bloomRadius;

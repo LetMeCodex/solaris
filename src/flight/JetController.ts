@@ -32,9 +32,12 @@ import {
   FlightCameraController,
   computeSphericalHorizonMetrics,
   type EffectiveCameraState,
+  type FlightLensStyle,
   type GoProLensMode,
   type GoProRollMode,
+  type HudSafeRect,
 } from './FlightCamera';
+import { tacticalExclusionZones } from './TacticalHud';
 import { JetAudio } from './JetAudio';
 import { AIR } from './worlds';
 import { Cockpit, NavPoint } from './Cockpit';
@@ -413,7 +416,13 @@ export class JetController {
   /** Height over the nearest surface last frame, render units (depth range, env capture). */
   private lastAltUnits = 1;
 
-  private chaseDist = 17;
+  private chaseZoomScale = 1.0;
+  private readonly hudSafeRects: [HudSafeRect, HudSafeRect] = [
+    { x0: 0, y0: 0, x1: 0, y1: 0 },
+    { x0: 0, y0: 0, x1: 0, y1: 0 },
+  ];
+  private cachedHudW = 0;
+  private cachedHudH = 0;
   private shake = 0;
   private wasSupersonic = false;
   private heat = 0;
@@ -598,8 +607,7 @@ export class JetController {
     this.cockpitLight.position.copy(model.eye).add(new THREE.Vector3(0, -0.25, -0.5));
     this.mirrorCount = this.mirror.attach(model.root, (m) => m.name.startsWith('dynamic_mirror'));
     this.mfdCount = this.mfd.attach(model.root);
-    // Close behind: the jet fills the frame (wheel + Shift pulls back)
-    this.chaseDist = model.length * 0.82;
+    // Preserve userChaseZoomScale (default 1.0) so chase framing auto-adapts to each airframe's real hull envelope
     this.shock.group.scale.setScalar(model.length / JET_LENGTH_M);
     const half = model.length * 0.56;
     const sc = this.sun.shadow.camera;
@@ -656,7 +664,6 @@ export class JetController {
         if (this.model !== model || seq !== this.airframeLoadSeq) return;
         console.warn('[Solaris] jet model delayed; flying built-in airframe while retrying', lastErr);
         model.showBuiltIn();
-        this.chaseDist = JET_LENGTH_M * 0.90;
         this.fallbackAircraftReady = true;
         // Quiet background hot-swap recovery if connectivity returns later in flight
         for (let bg = 1; bg <= 3; bg++) {
@@ -810,6 +817,7 @@ export class JetController {
     window.addEventListener('touchend', this.onTouchEnd);
     window.addEventListener('touchcancel', this.onTouchCancel);
     dom.addEventListener('wheel', this.onWheel, { passive: false });
+    dom.addEventListener('dblclick', this.onDoubleClick);
     dom.addEventListener('contextmenu', this.onContextMenu);
     document.addEventListener('pointerlockchange', this.onPointerLock);
     this.audio.start();
@@ -850,6 +858,7 @@ export class JetController {
     window.removeEventListener('touchend', this.onTouchEnd);
     window.removeEventListener('touchcancel', this.onTouchCancel);
     this.dom?.removeEventListener('wheel', this.onWheel);
+    this.dom?.removeEventListener('dblclick', this.onDoubleClick);
     this.dom?.removeEventListener('contextmenu', this.onContextMenu);
     document.removeEventListener('pointerlockchange', this.onPointerLock);
     if (document.pointerLockElement) document.exitPointerLock();
@@ -1075,6 +1084,25 @@ export class JetController {
     return next;
   }
 
+  public setFlightLensStyle(style: FlightLensStyle): void {
+    this.flightCamera.setFlightLensStyle(style);
+  }
+
+  public cycleFlightLensStyle(): FlightLensStyle {
+    const next = this.flightCamera.cycleFlightLensStyle();
+    this.radio(`OPTICS · ${next.toUpperCase()}`, 2.0);
+    return next;
+  }
+
+  public setChaseZoomScale(scale: number): void {
+    this.chaseZoomScale = THREE.MathUtils.clamp(scale, 0.55, 2.8);
+  }
+
+  public resetChaseZoom(): void {
+    this.chaseZoomScale = 1.0;
+    this.look.set(0, 0);
+  }
+
   public toggleAssist(): void {
     this.assist = !this.assist;
   }
@@ -1124,6 +1152,10 @@ export class JetController {
     else if (k === 'c') {
       if (e.shiftKey && this.flightCamera.view === 'gopro') this.toggleGoProHorizonLock();
       else this.cycleView();
+    }
+    else if (k === 'r' && e.shiftKey) {
+      this.resetChaseZoom();
+      this.radio('CHASE ZOOM · AUTO FIT', 1.8);
     }
     else if (k === '`' || (k === 'g' && e.shiftKey)) this.flight.cycleFbwMode();
     else if (k === 'g') this.toggleAssist();
@@ -1276,7 +1308,7 @@ export class JetController {
         if (this.view === 'cockpit' || this.view === 'gopro') {
           this.insideFov = THREE.MathUtils.clamp(this.insideFov * ratio, 25, 115);
         } else if (this.view === 'chase') {
-          this.chaseDist = THREE.MathUtils.clamp(this.chaseDist * ratio, 9, 80);
+          this.chaseZoomScale = THREE.MathUtils.clamp(this.chaseZoomScale * ratio, 0.55, 2.8);
         }
       }
       this.touchPinchDist = dist;
@@ -1347,6 +1379,7 @@ export class JetController {
       e.preventDefault();
       this.look.set(0, 0);
       this.insideFov = 76;
+      if (this.view === 'chase') this.chaseZoomScale = 1.0;
     } else if (e.button === 0) {
       // Arm drag-steer without injecting an instant stick spike on casual click; activates once dragged > 6 px
       this.dragSteerArmed = true;
@@ -1417,10 +1450,16 @@ export class JetController {
       return;
     }
     if (this.view === 'chase' && e.shiftKey) {
-      this.chaseDist = THREE.MathUtils.clamp(this.chaseDist * Math.exp(e.deltaY * 0.001), 9, 80);
+      this.chaseZoomScale = THREE.MathUtils.clamp(this.chaseZoomScale * Math.exp(e.deltaY * 0.001), 0.55, 2.8);
       return;
     }
     this.throttle = THREE.MathUtils.clamp(this.throttle - e.deltaY * 0.0006, 0, 1);
+  };
+
+  private onDoubleClick = (): void => {
+    if (this.view === 'chase') {
+      this.resetChaseZoom();
+    }
   };
 
   private onContextMenu = (e: MouseEvent): void => {
@@ -3211,7 +3250,7 @@ export class JetController {
     this.wasSupersonic = supersonic;
 
     // --- Camera
-    this.placeCamera(dt, camera, nearest, kmPerUnit, density, timeSec);
+    this.placeCamera(dt, camera, nearest, kmPerUnit, density, timeSec, safeW, safeH);
     const mpu = kmPerUnit * 1000; // metres per render unit
 
     // Overlay: the jet in metres around the unified effective camera
@@ -3536,7 +3575,9 @@ export class JetController {
       const v = dir.applyQuaternion(this.q1.copy(camera.quaternion).invert());
       const tn = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
       const front = v.z < -0.05;
-      this.telemetry.blur = this.cutscene ? 0 : (front ? k : k * 0.4);
+      const flybyFade = Math.max(0, 1 - this.flightCamera.state.flybyWeight * 1.15);
+      const cutGate = this.cutscene || this.flightCamera.state.isCut ? 0 : 1;
+      this.telemetry.blur = cutGate * flybyFade * (front ? k : k * 0.4);
       this.telemetry.blurNdc.x = front ? THREE.MathUtils.clamp(v.x / (-v.z * tn * camera.aspect), -1, 1) : 0;
       this.telemetry.blurNdc.y = front ? THREE.MathUtils.clamp(v.y / (-v.z * tn), -1, 1) : 0;
     }
@@ -3605,7 +3646,32 @@ export class JetController {
     }
   }
 
-  private placeCamera(dt: number, camera: THREE.PerspectiveCamera, nearest: BodyInfo, kmPerUnit: number, density: number, timeSec: number): void {
+  private activeHudExclusions(width: number, height: number): readonly HudSafeRect[] | undefined {
+    if (!this.fullHud || width < 320 || height < 240) return undefined;
+    if (width !== this.cachedHudW || height !== this.cachedHudH) {
+      this.cachedHudW = width;
+      this.cachedHudH = height;
+      const zones = tacticalExclusionZones(width, height, 0, 0);
+      for (let i = 0; i < 2; i++) {
+        const z = zones[i];
+        const dst = this.hudSafeRects[i];
+        if (z) {
+          dst.x0 = z.l / width;
+          dst.y0 = z.t / height;
+          dst.x1 = z.r / width;
+          dst.y1 = z.b / height;
+        } else {
+          dst.x0 = 0;
+          dst.y0 = 0;
+          dst.x1 = 0;
+          dst.y1 = 0;
+        }
+      }
+    }
+    return this.hudSafeRects;
+  }
+
+  private placeCamera(dt: number, camera: THREE.PerspectiveCamera, nearest: BodyInfo, kmPerUnit: number, density: number, timeSec: number, viewW: number, viewH: number): void {
     const f = this.flight;
     const upm = 1 / (kmPerUnit * 1000); // units per metre
     // The landing cutscene has its own camera beside the runway
@@ -3662,7 +3728,11 @@ export class JetController {
       lastHeadMoveMs: this.lastHeadMove,
       nowMs: performance.now(),
       insideFovTarget: this.insideFov,
-      chaseDistTarget: this.chaseDist,
+      chaseDistTarget: (this.model?.length ?? 14) * this.chaseZoomScale,
+      chaseZoomScale: this.chaseZoomScale,
+      airframeEnvelope: this.model?.getEnvelope(),
+      gearDown: this.gearDown,
+      hudExclusions: this.activeHudExclusions(viewW, viewH),
       cutsceneActive: !!this.cutscene,
       landingActive: !!this.landing,
     });
@@ -3957,10 +4027,14 @@ export class JetController {
     t.interiorWeight = isCutscene || isLanding ? 0 : camState.interiorWeight;
     t.hudGlassWeight = isCutscene || isLanding ? 0 : camState.hudGlassWeight;
     t.externalHudWeight = isCutscene ? 0 : camState.externalHudWeight;
+    t.flybyWeight = isCutscene || isLanding ? 0 : camState.flybyWeight;
     t.preWarpFovDeg = camera.fov;
     t.displayedFovDeg = camState.displayedFovDeg;
     t.goproLensMode = camState.goproLensMode;
     t.goproRollMode = camState.goproRollMode;
+    t.flightLensStyle = camState.flightLensStyle;
+    t.lensK1 = isCutscene || isLanding ? 0 : camState.lensK1;
+    t.lensK2 = isCutscene || isLanding ? 0 : camState.lensK2;
     t.isCameraCut = camState.isCut;
     t.exposureTargetBias = camState.exposureTargetBias;
     t.cameraHorizonDistKm =
@@ -4000,7 +4074,8 @@ export class JetController {
     t.fullHud = this.fullHud;
     t.muted = this.audio.muted;
     t.invertPitch = this.invertPitch;
-    t.pxPerDeg = (height / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.tan(THREE.MathUtils.degToRad(1));
+    const shownFov = isCutscene || isLanding ? camera.fov : camState.displayedFovDeg;
+    t.pxPerDeg = (height / 2) / Math.tan(THREE.MathUtils.degToRad(Math.max(10, shownFov) / 2)) * Math.tan(THREE.MathUtils.degToRad(1));
 
     // Phase 2 propulsion, aerodynamic, FBW, maneuver & cockpit state
     t.airframeId = f.airframeId;

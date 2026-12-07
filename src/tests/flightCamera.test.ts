@@ -6,10 +6,22 @@ import {
   computeFovBoostFactor,
   computeResponsiveFovDeg,
   computeSphericalHorizonMetrics,
+  defaultAirframeEnvelope,
+  evaluateChaseEnvelopeProjection,
   lerpFocalFovDeg,
   stepCriticallyDamped,
+  type ChaseFramingMetrics,
   type FlightCameraUpdateContext,
+  type HudSafeRect,
 } from '../flight/FlightCamera';
+import {
+  computeRectangularLensParams,
+  solveDisplayedCenterFovDeg,
+  solvePreWarpFovDeg,
+  warpOutputNdcToSceneNdc,
+  warpSceneNdcToOutputNdc,
+} from '../flight/LensOptics';
+import type { JetView } from '../flight/JetTelemetry';
 
 const KM_PER_UNIT_EARTH = 2657;
 const UPM_EARTH = 1 / (KM_PER_UNIT_EARTH * 1000);
@@ -217,13 +229,20 @@ describe('FlightCameraController overhaul invariants', () => {
     expect(midState.pilotBodyVisible).toBe(false);
     expect(midState.overlayNear).toBeCloseTo(0.02, 4);
 
-    // Far flyby handoff triggers clean intentional cut rather than flying through terrain
-    ctx.jetPosition.add(new THREE.Vector3(0, 0, -10)); // normal movement
+    // * -> flyby transition sweeps continuously without unrequested cut, staying outside hull & above terrain
+    ctx.jetPosition.add(new THREE.Vector3(0, 0, -10));
     cam.setView('flyby', ctx.jetPosition, ctx.jetQuaternion, ctx.upm);
-    const cutFrame = cam.update({ ...ctx, dt });
-    expect(cutFrame.isCut).toBe(true);
-    expect(cutFrame.helmetWeight).toBe(0);
-    expect(cutFrame.pilotBodyVisible).toBe(true);
+    const firstFlyby = cam.update({ ...ctx, dt });
+    expect(firstFlyby.isCut).toBe(false);
+    expect(firstFlyby.helmetWeight).toBeLessThan(1.0);
+    for (let i = 0; i < 65; i++) {
+      ctx.timeSec += dt;
+      ctx.jetPosition.add(new THREE.Vector3(0, 0, -4));
+      cam.update({ ...ctx, dt });
+    }
+    expect(cam.isTransitioning).toBe(false);
+    expect(cam.state.helmetWeight).toBe(0);
+    expect(cam.state.pilotBodyVisible).toBe(true);
   });
 
   it('bounds tan-space FOV without vacuum Mach blowup and remains consistent across 30/60/120 FPS & hitches', () => {
@@ -293,5 +312,210 @@ describe('FlightCameraController overhaul invariants', () => {
     cam.shiftOriginAndSpin(new THREE.Vector3(0, 0, 0), rot, center);
     const expected = before.clone().applyQuaternion(rot);
     expect(cam.state.worldPosition.distanceTo(expected)).toBeLessThan(1e-6);
+  });
+
+  it('frames full Su-30MKK silhouette without bottom clipping or HUD corner overlap across 16:9, 21:9, and 9:16', () => {
+    const hudZones1280: readonly HudSafeRect[] = [
+      { x0: 0.002, y0: 0.755, x1: 0.295, y1: 0.967 },
+      { x0: 0.708, y0: 0.675, x1: 1.0, y1: 0.967 },
+    ];
+    const su30Env = defaultAirframeEnvelope('su30', 22.6);
+    const gripenEnv = defaultAirframeEnvelope('gripen', 14.1);
+
+    for (const aspect of [16 / 9, 21 / 9, 9 / 16]) {
+      const cam = new FlightCameraController();
+      cam.view = 'chase';
+      const ctx = makeBaseContext({
+        aspect,
+        mach: 0.83,
+        speedMps: 244,
+        airframeEnvelope: su30Env,
+        jetLengthM: su30Env.lengthM,
+        hudExclusions: hudZones1280,
+      });
+      cam.resetToPose(ctx.jetPosition, ctx.jetQuaternion, ctx.planetUp);
+      let st = cam.update({ ...ctx, dt: 1 / 60 });
+      for (let i = 0; i < 45; i++) {
+        ctx.timeSec += 1 / 60;
+        st = cam.update({ ...ctx, dt: 1 / 60 });
+      }
+
+      const qInv = ctx.jetQuaternion.clone().invert();
+      const camLocalPos = st.worldPosition.clone().sub(ctx.jetPosition).divideScalar(ctx.upm).applyQuaternion(qInv);
+      const camLocalInvQuat = qInv.clone().multiply(st.quaternion).invert();
+      const metrics: ChaseFramingMetrics = {
+        minSx: 0, maxSx: 0, minSy: 0, maxSy: 0,
+        widthFrac: 0, heightFrac: 0, centerSy: 0,
+        bottomClearanceFrac: 0, topClearanceFrac: 0, hudOverlap: 0, behindCamera: false,
+      };
+      evaluateChaseEnvelopeProjection({
+        envelope: su30Env,
+        gearDown: false,
+        camLocalPos,
+        camLocalInvQuat,
+        preWarpFovDeg: st.preWarpFovDeg,
+        aspect,
+        lensK1: st.lensK1,
+        lensK2: st.lensK2,
+        hudExclusions: hudZones1280,
+        out: metrics,
+      });
+
+      expect(metrics.behindCamera).toBe(false);
+      expect(metrics.minSx).toBeGreaterThan(0.04);
+      expect(metrics.maxSx).toBeLessThan(0.96);
+      expect(metrics.minSy).toBeGreaterThan(0.08);
+      expect(metrics.bottomClearanceFrac).toBeGreaterThanOrEqual(0.065);
+      expect(metrics.centerSy).toBeGreaterThan(0.46);
+      expect(metrics.centerSy).toBeLessThan(0.65);
+      expect(metrics.hudOverlap).toBeLessThan(0.015);
+      if (aspect >= 1.3) {
+        expect(metrics.widthFrac).toBeGreaterThanOrEqual(0.40);
+        expect(metrics.widthFrac).toBeLessThanOrEqual(0.62);
+      }
+    }
+
+    // Airframe switch Su-30 -> Gripen preserves chaseZoomScale=1 while adapting camera arm proportionally
+    const camSu = new FlightCameraController();
+    const ctxSu = makeBaseContext({ airframeEnvelope: su30Env, jetLengthM: su30Env.lengthM });
+    camSu.resetToPose(ctxSu.jetPosition, ctxSu.jetQuaternion, ctxSu.planetUp);
+    const stSu = camSu.update(ctxSu);
+
+    const camGr = new FlightCameraController();
+    const ctxGr = makeBaseContext({ airframeEnvelope: gripenEnv, jetLengthM: gripenEnv.lengthM });
+    camGr.resetToPose(ctxGr.jetPosition, ctxGr.jetQuaternion, ctxGr.planetUp);
+    const stGr = camGr.update(ctxGr);
+    expect(stSu.chaseDistM).toBeGreaterThan(stGr.chaseDistM * 1.25);
+  });
+
+  it('delivers rectangular wide-angle corner curvature across all 4 modes, 16:9/21:9/9:16 aspects, & linear opt-out', () => {
+    const modes: readonly JetView[] = ['chase', 'cockpit', 'gopro', 'flyby'];
+    const aspects = [16 / 9, 21 / 9, 9 / 16];
+
+    for (const view of modes) {
+      for (const aspect of aspects) {
+        const w = { chase: 0, cockpit: 0, gopro: 0, flyby: 0, [view]: 1 };
+        const p = computeRectangularLensParams(w, 'superview', 'wide', 35);
+        expect(p.k1).toBeGreaterThan(0);
+        expect(p.k2).toBeGreaterThan(0);
+
+        // Corners map strictly to scene corners (100% canvas fill, zero black border)
+        const cornerScene = warpOutputNdcToSceneNdc(1, 1, aspect, p.k1, p.k2);
+        expect(cornerScene[0]).toBeCloseTo(1, 6);
+        expect(cornerScene[1]).toBeCloseTo(1, 6);
+
+        // Straight horizontal top-quarter line (sceneY = 0.60) bows toward perimeter vs center
+        const midOut = warpSceneNdcToOutputNdc(0, 0.6, aspect, p.k1, p.k2);
+        const edgeOut = warpSceneNdcToOutputNdc(0.85, 0.6, aspect, p.k1, p.k2);
+        expect(midOut[1] - edgeOut[1]).toBeGreaterThan(0.03);
+
+        // CPU <-> GPU polynomial inverse roundtrip accurate to < 1e-6 everywhere
+        for (const [ox, oy] of [[0.3, -0.4], [-0.82, 0.74], [0.95, -0.92]]) {
+          const s = warpOutputNdcToSceneNdc(ox, oy, aspect, p.k1, p.k2);
+          const round = warpSceneNdcToOutputNdc(s[0], s[1], aspect, p.k1, p.k2);
+          expect(round[0]).toBeCloseTo(ox, 6);
+          expect(round[1]).toBeCloseTo(oy, 6);
+        }
+
+        // PreWarp & DisplayedCenter FOV inversion matches
+        const pre = solvePreWarpFovDeg(54, p.k1, p.k2);
+        expect(solveDisplayedCenterFovDeg(pre, p.k1, p.k2)).toBeCloseTo(54, 4);
+      }
+    }
+
+    // Rectilinear 'linear' comfort mode yields exact identity warp across all views
+    const lin = computeRectangularLensParams({ chase: 1, cockpit: 0, gopro: 0, flyby: 0 }, 'superview', 'linear', 50);
+    expect(lin.k1).toBe(0);
+    expect(lin.k2).toBe(0);
+    expect(warpOutputNdcToSceneNdc(0.5, -0.7, 16 / 9, lin.k1, lin.k2)).toEqual([0.5, -0.7]);
+  });
+
+  it('keeps all 12 directed mode transitions velocity-continuous, hull-clear, & terrain-safe', () => {
+    const views: readonly JetView[] = ['chase', 'cockpit', 'gopro', 'flyby'];
+    const dt = 1 / 60;
+    const su30Env = defaultAirframeEnvelope('su30', 22.6);
+
+    for (const fromV of views) {
+      for (const toV of views) {
+        if (fromV === toV) continue;
+        const cam = new FlightCameraController();
+        cam.view = fromV;
+        const ctx = makeBaseContext({
+          airframeEnvelope: su30Env,
+          jetLengthM: su30Env.lengthM,
+          speedMps: 240,
+        });
+        ctx.jetPosition.set(0, EARTH_RADIUS_UNITS + 0.08 / KM_PER_UNIT_EARTH, 0);
+        ctx.jetVelocity.set(0, 0, -240 * UPM_EARTH);
+        cam.resetToPose(ctx.jetPosition, ctx.jetQuaternion, ctx.planetUp);
+        for (let i = 0; i < 20; i++) {
+          ctx.timeSec += dt;
+          ctx.jetPosition.addScaledVector(ctx.jetVelocity, dt);
+          cam.update({ ...ctx, dt });
+        }
+
+        const before = cam.state.worldPosition.clone();
+        cam.setView(toV, ctx.jetPosition, ctx.jetQuaternion, ctx.upm);
+        for (let i = 0; i < 85; i++) {
+          ctx.timeSec += dt;
+          ctx.jetPosition.addScaledVector(ctx.jetVelocity, dt);
+          const st = cam.update({ ...ctx, dt });
+          expect(st.isCut).toBe(false);
+          expect(Number.isFinite(st.worldPosition.x)).toBe(true);
+          expect(Number.isFinite(st.quaternion.x)).toBe(true);
+          expect(Number.isFinite(st.preWarpFovDeg)).toBe(true);
+          // External phase must stay outside cockpit seat / fuselage minimum clearance
+          if (st.interiorWeight < 0.2) {
+            expect(st.worldPosition.distanceTo(ctx.jetPosition) / ctx.upm).toBeGreaterThan(7.5);
+          }
+          // Immediate step check on frame 1 (no multi-km jump!)
+          if (i === 0) {
+            const stepM = st.worldPosition.distanceTo(before) / ctx.upm;
+            expect(stepM).toBeLessThan(12);
+          }
+        }
+        expect(cam.view).toBe(toV);
+      }
+    }
+  });
+
+  it('classifies CarX fly-by maneuver situations deterministically & preserves LOS terrain clearance', () => {
+    const dt = 1 / 60;
+    const runPass = (cobraT: number, ratesZ: number): { sit: string; minAglM: number; maxStepDeg: number } => {
+      const cam = new FlightCameraController();
+      cam.view = 'flyby';
+      cam.setFlybySeed(1337);
+      const ridgeSurface = EARTH_RADIUS_UNITS + 0.05 / KM_PER_UNIT_EARTH;
+      const ctx = makeBaseContext({
+        cobraT,
+        aoaDeg: cobraT >= 0 ? 58 : 4,
+        jetRates: new THREE.Vector3(0, 0, ratesZ),
+        sampleSurfaceRadius: () => ridgeSurface,
+      });
+      ctx.jetPosition.set(0, ridgeSurface + 0.08 / KM_PER_UNIT_EARTH, 0);
+      cam.resetToPose(ctx.jetPosition, ctx.jetQuaternion, ctx.planetUp);
+      const prevQ = cam.update({ ...ctx, dt }).quaternion.clone();
+      let minAglM = Infinity;
+      let maxStepDeg = 0;
+      for (let i = 0; i < 180; i++) {
+        ctx.timeSec += dt;
+        ctx.jetPosition.addScaledVector(ctx.jetVelocity, dt);
+        const st = cam.update({ ...ctx, dt });
+        const aglM = (st.worldPosition.length() - ridgeSurface) * KM_PER_UNIT_EARTH * 1000;
+        minAglM = Math.min(minAglM, aglM);
+        maxStepDeg = Math.max(maxStepDeg, THREE.MathUtils.radToDeg(prevQ.angleTo(st.quaternion)));
+        prevQ.copy(st.quaternion);
+      }
+      return { sit: cam.state.flybySituation, minAglM, maxStepDeg };
+    };
+
+    const cobraRes = runPass(0.5, 0);
+    expect(cobraRes.sit).toBe('cobra-high-aoa');
+    expect(cobraRes.minAglM).toBeGreaterThan(8);
+    expect(cobraRes.maxStepDeg).toBeLessThan(3.5);
+
+    const rollRes = runPass(-1, 1.4);
+    expect(rollRes.sit).toBe('roll-stunt');
+    expect(rollRes.minAglM).toBeGreaterThan(8);
   });
 });
