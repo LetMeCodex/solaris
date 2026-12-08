@@ -4,9 +4,12 @@ import { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 import {
   AutoExposurePass,
   ColorGradeShader,
+  FILM_LOOK_PRESETS,
+  applyFilmLookPreset,
   asymmetricAdapt,
   computeEv100,
   ev100ToExposure,
+  type FilmLookPreset,
 } from '../rendering/AutoExposure';
 import { DepthTapPass, GodRaysPass } from '../rendering/GodRays';
 import {
@@ -14,9 +17,12 @@ import {
   CasSharpenPass,
   CasSharpenShader,
   LENS_PROFILES,
+  LensPipeline,
   MipmapBloomPass,
   OpticalFlarePass,
+  TakramLensFlarePass,
 } from '../rendering/LensPipeline';
+import { TAKRAM_LENS_FLARE_DEFAULTS } from '../rendering/TakramLensFlarePass';
 import { SkyProbeIBL } from '../rendering/SolarSystemScene';
 
 describe('Physical EV100 Auto-Exposure & AgX Filmic Grade', () => {
@@ -61,13 +67,33 @@ describe('Physical EV100 Auto-Exposure & AgX Filmic Grade', () => {
     expect(() => pass.dispose()).not.toThrow();
   });
 
-  it('embeds Troy Sobotka AgX inset/outset matrices and zero-haze look uniforms in ColorGradeShader', () => {
+  it('embeds Troy Sobotka AgX inset/outset matrices, photographic FilmLookPreset stocks, and 3-channel IGN dither in ColorGradeShader', () => {
     expect(ColorGradeShader.fragmentShader).toContain('AGX_INSET');
     expect(ColorGradeShader.fragmentShader).toContain('AGX_OUTSET');
+    expect(ColorGradeShader.fragmentShader).toContain('triDither');
     expect(ColorGradeShader.uniforms.uAgxPunch.value).toBeGreaterThan(0.5);
     expect(ColorGradeShader.uniforms.uDehaze.value).toBeGreaterThan(0);
     // Final CAS sharpening runs post-LensShader so ColorGradeShader defaults uSharpen to 0
     expect(ColorGradeShader.uniforms.uSharpen.value).toBe(0);
+
+    // Verify all 5 Takram-inspired photographic film looks apply cleanly without allocations
+    const uniforms = THREE.UniformsUtils.clone(ColorGradeShader.uniforms);
+    const presets: FilmLookPreset[] = [
+      'natural-agx',
+      'agfa-precisa',
+      'fuji-provia',
+      'kodak-portra',
+      'golden-cinema',
+    ];
+    for (const id of presets) {
+      const cfg = applyFilmLookPreset(uniforms, id);
+      expect(cfg).toBe(FILM_LOOK_PRESETS[id]);
+      expect(uniforms.uContrast.value).toBeCloseTo(cfg.contrast, 5);
+      expect(uniforms.uSaturation.value).toBeCloseTo(cfg.saturation, 5);
+      expect(uniforms.uAgxPunch.value).toBeCloseTo(cfg.agxPunch, 5);
+    }
+    // Natural AgX keeps shadows strictly neutral (0, 0, 0) for photographic London/Tokyo balance
+    expect(FILM_LOOK_PRESETS['natural-agx'].shadows).toEqual([0, 0, 0]);
   });
 });
 
@@ -87,22 +113,62 @@ describe('6-Level Karis-Averaged Mipmap Bloom', () => {
   });
 });
 
-describe('Physical Multi-Element Optical Flare & IGN God-Rays', () => {
-  it('configures OpticalFlarePass with hexagonal chromatic ghosts and golden-hour warmth', () => {
-    const flare = new OpticalFlarePass();
+describe('Takram Image-Based HDR Lens Flare & Hybrid Volumetric God-Rays', () => {
+  it('configures TakramLensFlarePass (OpticalFlarePass alias) with COD:AW threshold, Kawase blur, scene-sampled ghosts & spectral halo — zero fake hexagons or spikes', () => {
+    expect(OpticalFlarePass).toBe(TakramLensFlarePass);
+    const flare = new TakramLensFlarePass();
     flare.setSize(1280, 720);
     flare.set(-0.2, 0.35, 0.85, 16 / 9, 0.62, 0.9);
-    const mat = (flare as unknown as { mat: THREE.ShaderMaterial }).mat;
-    expect(mat.fragmentShader).toContain('hexSdf');
-    expect(mat.fragmentShader).toContain('chromaticHexGhost');
-    expect(mat.uniforms.uSun.value.x).toBeCloseTo(0.4, 5);
-    expect(mat.uniforms.uSun.value.y).toBeCloseTo(0.675, 5);
-    expect(mat.uniforms.uSun.value.z).toBeCloseTo(0.85, 5);
-    expect(mat.uniforms.uWarm.value).toBeCloseTo(0.9, 5);
+
+    const threshFrag = flare.thresholdMaterial.fragmentShader;
+    const kawaseFrag = flare.kawaseMaterial.fragmentShader;
+    const featFrag = flare.featuresMaterial.fragmentShader;
+    const compFrag = flare.compositeMaterial.fragmentShader;
+
+    // Stage 1: 13-tap COD:AW downsample + ANGLE-safe NaN sanitization + soft luminance threshold
+    const stripLineComments = (glsl: string): string => glsl.replace(/\/\/[^\n]*/g, '');
+    expect(threshFrag).toContain('clampToBorder');
+    expect(threshFrag).toContain('sanitizeHdr');
+    expect(threshFrag).toContain('smoothstep(thresholdLevel');
+    expect(stripLineComments(threshFrag)).not.toContain('isnan(');
+
+    // Stage 2: 2-pass Kawase pre-blur
+    expect(kawaseFrag).toContain('uOffset');
+
+    // Stage 3: Authentic Takram 9 inverted scene-sampled bokeh ghosts + 5-tap spectral chromatic halo ring
+    expect(featFrag).toContain('sampleGhost');
+    expect(featFrag).toContain('sampleHalo');
+    expect(featFrag).toContain('cubicRingMask');
+    expect(featFrag).toContain('sampleSpectralArc');
+    // Strictly ZERO synthetic geometric hexagons, starburst spikes, or diagonal streaks
+    expect(featFrag).not.toContain('hexSdf');
+    expect(featFrag).not.toContain('chromaticHexGhost');
+    expect(featFrag).not.toContain('starburst');
+    expect(threshFrag).not.toContain('hexSdf');
+    expect(compFrag).toContain('featuresBuffer');
+    expect(compFrag).toContain('veilBuffer');
+
+    // Backwards-compatible sun uniform mapping & parameter accessors
+    expect(flare.mat.uniforms.uSun.value.x).toBeCloseTo(0.4, 5);
+    expect(flare.mat.uniforms.uSun.value.y).toBeCloseTo(0.675, 5);
+    expect(flare.mat.uniforms.uSun.value.z).toBeCloseTo(0.85, 5);
+    expect(flare.mat.uniforms.uWarm.value).toBeCloseTo(0.9, 5);
+    expect(flare.intensity).toBeCloseTo(TAKRAM_LENS_FLARE_DEFAULTS.intensity, 4);
+    expect(flare.ghostAmount).toBeCloseTo(TAKRAM_LENS_FLARE_DEFAULTS.ghostAmount, 4);
+    expect(flare.haloAmount).toBeCloseTo(TAKRAM_LENS_FLARE_DEFAULTS.haloAmount, 4);
+
+    flare.intensity = 0.6;
+    flare.ghostAmount = 0.2;
+    flare.haloAmount = 0.25;
+    flare.chromaticAberration = 12.0;
+    expect(flare.intensity).toBeCloseTo(0.6, 5);
+    expect(flare.ghostAmount).toBeCloseTo(0.2, 5);
+    expect(flare.haloAmount).toBeCloseTo(0.25, 5);
+    expect(flare.chromaticAberration).toBeCloseTo(12.0, 5);
     expect(() => flare.dispose()).not.toThrow();
   });
 
-  it('upgrades GodRaysPass with IGN dithering and 9-tap tent smoothing', () => {
+  it('upgrades GodRaysPass with IGN dithering, 9-tap tent smoothing, and 3D volumetric shadowLength fusion', () => {
     const depthTap = new DepthTapPass();
     expect(depthTap.needsSwap).toBe(false);
 
@@ -118,9 +184,61 @@ describe('Physical Multi-Element Optical Flare & IGN God-Rays', () => {
     const sunsetThresh = mat.uniforms.uThreshold.value as number;
 
     expect(mat.fragmentShader).toContain('interleavedGradientNoise');
+    expect(mat.fragmentShader).toContain('tShadowLength');
+    expect(mat.fragmentShader).toContain('uHasShadowLength');
+    expect(typeof rays.shadowLengthSource).toBe('function');
+    expect(rays.shadowLengthSource()).toBeNull();
     expect(sunsetGain).toBeGreaterThan(noonGain);
     expect(sunsetThresh).toBeLessThan(noonThresh);
     expect(() => rays.dispose()).not.toThrow();
+  });
+
+  it('wires LensPipeline setFilmLook, TakramLensFlarePass, and godRays.shadowLengthSource -> clouds.getShadowLengthTexture', () => {
+    const prevImage = (globalThis as { Image?: unknown }).Image;
+    (globalThis as { Image?: unknown }).Image = class MockImage {
+      public src = '';
+    };
+    const fakeTex = new THREE.DataTexture(new Uint8Array([10, 20, 30, 255]), 1, 1);
+    try {
+      const mockRenderer = {
+        capabilities: { isWebGL2: true, getMaxAnisotropy: () => 16 },
+        extensions: { has: () => true },
+        getSize: (v: THREE.Vector2) => v.set(1280, 720),
+        getPixelRatio: () => 1,
+        getDrawingBufferSize: (v: THREE.Vector2) => v.set(1280, 720),
+        getContext: () => ({ isContextLost: () => false }),
+        domElement: {
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      } as unknown as THREE.WebGLRenderer;
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 1000);
+      const pipeline = new LensPipeline(mockRenderer, scene, camera);
+
+      expect(pipeline.getOpticalFlarePass()).toBeInstanceOf(TakramLensFlarePass);
+      expect(pipeline.getFilmLook()).toBe('natural-agx');
+      pipeline.setFilmLook('fuji-provia');
+      expect(pipeline.getFilmLook()).toBe('fuji-provia');
+      pipeline.setFilmLook('kodak-portra');
+      expect(pipeline.getFilmLook()).toBe('kodak-portra');
+
+      // Verify godRays.shadowLengthSource delegates to clouds.getShadowLengthTexture()
+      const spy = vi.spyOn(pipeline.clouds, 'getShadowLengthTexture').mockReturnValue(fakeTex);
+      const internalGodRays = (pipeline as unknown as { godRays: GodRaysPass }).godRays;
+      expect(internalGodRays.shadowLengthSource()).toBe(fakeTex);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      expect(() => pipeline.dispose()).not.toThrow();
+    } finally {
+      fakeTex.dispose();
+      if (prevImage === undefined) {
+        delete (globalThis as { Image?: unknown }).Image;
+      } else {
+        (globalThis as { Image?: unknown }).Image = prevImage;
+      }
+    }
   });
 });
 

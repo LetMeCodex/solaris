@@ -10,9 +10,13 @@ import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { VolumetricCloudPass } from './VolumetricClouds';
-import { AutoExposurePass, ColorGradeShader } from './AutoExposure';
+import { AutoExposurePass, ColorGradeShader, applyFilmLookPreset, type FilmLookPreset } from './AutoExposure';
 import { HelmetShader } from './HelmetVisor';
 import { DepthTapPass, GodRaysPass } from './GodRays';
+import { TakramLensFlarePass, type TakramLensFlareOptions } from './TakramLensFlarePass';
+
+export { TakramLensFlarePass, TakramLensFlarePass as OpticalFlarePass };
+export type { TakramLensFlareOptions, FilmLookPreset };
 
 /** Number of progressive mip levels in the Jimenez / COD:AW bloom pyramid. */
 export const BLOOM_MIP_LEVELS = 6;
@@ -817,245 +821,6 @@ const LensShader = {
 };
 
 /**
- * Physical multi-element HDR optical lens flare:
- *  - 9-tap depth + HDR luminance solar occlusion (mountains, clouds, planet limbs, jet hulls).
- *  - Tight solar aureole (high contrast, zero horizon washout).
- *  - Crisp 6-blade iris diffraction starburst + fine 12-ray secondary diffraction spikes.
- *  - Horizontal anamorphic streak + angled golden cinema streak (strongest at golden hour/sunset).
- *  - 5 hexagonal chromatic aperture ghosts with true R/G/B radial dispersion along the optical axis.
- * Runs in linear `HalfFloatType` HDR right before 6-level Mipmap Bloom & AgX OutputPass.
- */
-export class OpticalFlarePass extends Pass {
-  public depthSource: () => THREE.Texture | null = () => null;
-  private quad: FullScreenQuad;
-  private mat: THREE.ShaderMaterial;
-  // Half-size depthless HDR buffer avoids sampling tDepth while Composer's framebuffer holds it attached
-  private flareTarget = new THREE.WebGLRenderTarget(1, 1, {
-    type: THREE.HalfFloatType,
-    depthBuffer: false,
-    minFilter: THREE.LinearFilter,
-    magFilter: THREE.LinearFilter,
-  });
-  private addMat: THREE.ShaderMaterial;
-  private addQuad: FullScreenQuad;
-
-  constructor() {
-    super();
-    this.enabled = false;
-    this.needsSwap = true;
-    this.mat = new THREE.ShaderMaterial({
-      uniforms: {
-        tDiffuse: { value: null as THREE.Texture | null },
-        tDepth: { value: null as THREE.Texture | null },
-        uSun: { value: new THREE.Vector3(0.5, 0.5, 0) }, // uv, strength
-        uAspect: { value: 1 },
-        uAnamorphic: { value: 0.52 },
-        uWarm: { value: 0 },
-      },
-      vertexShader: FULLSCREEN_VERT,
-      fragmentShader: /* glsl */ `
-        uniform sampler2D tDiffuse;
-        uniform sampler2D tDepth;
-        uniform vec3 uSun;
-        uniform float uAspect;
-        uniform float uAnamorphic;
-        uniform float uWarm;
-        varying vec2 vUv;
-
-        // Hexagonal 6-blade aperture iris SDF
-        float hexSdf(vec2 q, float r) {
-          vec2 p = abs(q);
-          float d = max(dot(p, normalize(vec2(1.0, 1.7320508))), p.x);
-          return d - r;
-        }
-
-        // Evaluate a single chromatic aperture ghost with radial R/G/B dispersion
-        vec3 chromaticHexGhost(vec2 p, vec2 sp, vec2 axis, float t, float sz, float caSpread, vec3 coating) {
-          vec2 gpR = sp + axis * (t * (1.0 - caSpread));
-          vec2 gpG = sp + axis * t;
-          vec2 gpB = sp + axis * (t * (1.0 + caSpread));
-
-          float dR = hexSdf(p - gpR, sz);
-          float dG = hexSdf(p - gpG, sz);
-          float dB = hexSdf(p - gpB, sz);
-
-          float soft = max(sz * 0.22, 0.0025);
-          float fillR = 1.0 - smoothstep(-soft, soft * 0.4, dR);
-          float fillG = 1.0 - smoothstep(-soft, soft * 0.4, dG);
-          float fillB = 1.0 - smoothstep(-soft, soft * 0.4, dB);
-
-          float rimW = max(sz * 0.12, 0.002);
-          float rimR = exp(-pow(dR / rimW, 2.0));
-          float rimG = exp(-pow(dG / rimW, 2.0));
-          float rimB = exp(-pow(dB / rimW, 2.0));
-
-          vec3 fill = vec3(fillR, fillG, fillB);
-          vec3 rim = vec3(rimR, rimG, rimB);
-          return coating * (fill * 0.062 + rim * 0.125);
-        }
-
-        void main() {
-          float strength = uSun.z;
-          if (strength <= 0.002) {
-            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-            return;
-          }
-
-          vec2 sUv = uSun.xy;
-          // 9-tap solar visibility: open sky depth (sky dome sits ~0.999+) OR direct HDR photosphere;
-          // mountains, planets, and dark opaque hulls occlude smoothly without popping.
-          float vis = 0.0;
-          vec3 sampledSun = vec3(0.0);
-          float sampledW = 0.0;
-          for (int i = 0; i < 9; i++) {
-            vec2 off = vec2(0.0);
-            if (i > 0) {
-              float a = float(i - 1) * 0.78539816;
-              off = vec2(cos(a) / max(uAspect, 0.5), sin(a)) * 0.015;
-            }
-            vec2 q = sUv + off;
-            if (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0) {
-              float d = textureLod(tDepth, q, 0.0).x;
-              vec3 c = max(textureLod(tDiffuse, q, 0.0).rgb, vec3(0.0));
-              float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-              // Open sky (depth ~ 1.0) is unobstructed by terrain/planets; dark shadow/eclipse gates cleanly
-              float openSky = smoothstep(0.9960, 0.9996, d) * smoothstep(0.02, 0.14, lum);
-              float hdrSun = smoothstep(0.85, 1.85, lum);
-              float v = max(openSky, hdrSun);
-              vis += v;
-              if (v > 0.05) {
-                sampledSun += c / max(lum, 0.15) * v;
-                sampledW += v;
-              }
-            }
-          }
-          vis /= 9.0;
-          if (vis <= 0.004) {
-            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-            return;
-          }
-
-          // Off-screen edge fade so the flare dies gracefully as the Sun leaves frame
-          vec2 edgeD = max(vec2(0.0) - sUv, sUv - vec2(1.0));
-          float onScreen = 1.0 - smoothstep(0.0, 0.30, max(edgeD.x, edgeD.y));
-          float k = strength * vis * onScreen;
-
-          vec2 asp = vec2(uAspect, 1.0);
-          vec2 p = (vUv - 0.5) * asp;
-          vec2 sp = (sUv - 0.5) * asp;
-          vec2 d = p - sp;
-          float r = length(d);
-          float ang = atan(d.y, d.x);
-
-          float warm = clamp(uWarm, 0.0, 1.0);
-          vec3 liveTint = sampledW > 0.05 ? clamp(sampledSun / sampledW, vec3(0.85, 0.55, 0.24), vec3(1.25, 1.06, 0.94)) : vec3(1.0, 0.94, 0.84);
-          vec3 goldenTint = mix(vec3(1.0, 0.95, 0.84), vec3(1.0, 0.62, 0.18), warm);
-          vec3 sunTint = mix(goldenTint, liveTint * goldenTint, 0.25);
-
-          // 1. Blazing HDR solar core (rolls smoothly to crisp white via AgX) + tight golden Mie aureole
-          vec3 coreWhite = mix(vec3(1.0, 0.99, 0.95), vec3(1.0, 0.94, 0.76), warm * 0.45);
-          vec3 flare = coreWhite * exp(-r * 28.0) * (1.75 + 1.45 * warm)
-                     + sunTint * (exp(-r * 8.8) * (0.40 + 0.36 * warm) + exp(-r * 2.9) * (0.045 + 0.055 * warm));
-
-          // 2. Crisp 6-blade Hasselblad-style aperture diffraction starburst + delicate 12-ray micro-spikes
-          float hex6 = pow(abs(cos(ang * 3.0 + 0.26)), 40.0) * 1.15
-                     + pow(abs(cos(ang * 3.0 + 0.26)), 140.0) * 0.80;
-          float hex12 = pow(abs(cos(ang * 6.0 + 0.26)), 110.0) * 0.42;
-          float starEnv = smoothstep(0.002, 0.024, r) * exp(-r * 3.1);
-          vec3 starCol = mix(sunTint, mix(vec3(0.95, 0.97, 1.0), vec3(1.0, 0.74, 0.30), warm), clamp(r * 1.8, 0.0, 1.0));
-          flare += starCol * (hex6 + hex12) * starEnv * (0.52 + 0.46 * warm);
-
-          // 3a. Horizontal anamorphic optical streak (cool spectral cyan at noon, fiery golden-amber at sunset)
-          float streakY = exp(-abs(d.y) * 86.0) * 0.82 + exp(-abs(d.y) * 26.0) * 0.18;
-          float streakX = exp(-abs(d.x) * 2.2);
-          vec3 anaEdge = mix(vec3(0.45, 0.76, 1.0), vec3(1.0, 0.56, 0.16), warm);
-          vec3 anaCol = mix(anaEdge, coreWhite, exp(-abs(d.x) * 6.0));
-          flare += anaCol * streakY * streakX * (0.28 + 0.40 * warm) * uAnamorphic;
-
-          // 3b. Iconic angled golden cinema streak (~19 deg off-vertical, matches Image 3 sunset optical signature)
-          float sCos = 0.9455186; // cos(19 deg)
-          float sSin = 0.3255682; // sin(19 deg)
-          vec2 dRot = vec2(d.x * sCos - d.y * sSin, d.x * sSin + d.y * sCos);
-          float diagThin = exp(-abs(dRot.x) * 128.0) * 0.84 + exp(-abs(dRot.x) * 34.0) * 0.16;
-          float diagLen = exp(-abs(dRot.y) * 1.55);
-          vec3 diagCol = mix(vec3(1.0, 0.66, 0.22), coreWhite, exp(-abs(dRot.y) * 4.8));
-          flare += diagCol * diagThin * diagLen * (0.12 + 0.64 * warm) * uAnamorphic;
-
-          // 4. Five multi-coated hexagonal aperture ghosts with radial R/G/B chromatic dispersion
-          vec2 axis = -sp;
-          float ghostGain = 0.88 + 0.58 * warm;
-          flare += chromaticHexGhost(p, sp, axis, 0.44, 0.022, 0.030, vec3(0.38, 0.94, 0.80)) * ghostGain;
-          flare += chromaticHexGhost(p, sp, axis, 0.82, 0.036, 0.034, vec3(1.00, 0.66, 0.26)) * ghostGain;
-          flare += chromaticHexGhost(p, sp, axis, 1.22, 0.026, 0.038, vec3(0.48, 0.74, 1.00)) * ghostGain;
-          flare += chromaticHexGhost(p, sp, axis, 1.60, 0.052, 0.032, vec3(0.98, 0.56, 0.30)) * ghostGain;
-          flare += chromaticHexGhost(p, sp, axis, 2.02, 0.034, 0.042, vec3(0.78, 0.46, 0.98)) * ghostGain;
-
-          // 5. Delicate chromatic diffraction halo ring (wide spectral sheen)
-          float haloR = 0.34;
-          float hR = exp(-pow((r - haloR * 0.980) / 0.018, 2.0));
-          float hG = exp(-pow((r - haloR) / 0.018, 2.0));
-          float hB = exp(-pow((r - haloR * 1.020) / 0.018, 2.0));
-          flare += vec3(hR, hG, hB) * sunTint * (0.028 + 0.042 * warm);
-
-          gl_FragColor = vec4(max(flare * k, vec3(0.0)), 1.0);
-        }
-      `,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.quad = new FullScreenQuad(this.mat);
-    this.addMat = new THREE.ShaderMaterial({
-      uniforms: {
-        tDiffuse: { value: null as THREE.Texture | null },
-        tFlare: { value: this.flareTarget.texture },
-      },
-      vertexShader: FULLSCREEN_VERT,
-      fragmentShader: /* glsl */ `
-        uniform sampler2D tDiffuse;
-        uniform sampler2D tFlare;
-        varying vec2 vUv;
-        void main() {
-          vec4 c = texture2D(tDiffuse, vUv);
-          gl_FragColor = vec4(c.rgb + texture2D(tFlare, vUv).rgb, c.a);
-        }
-      `,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.addQuad = new FullScreenQuad(this.addMat);
-  }
-
-  public setSize(width: number, height: number): void {
-    this.flareTarget.setSize(Math.max(1, Math.round(width / 2)), Math.max(1, Math.round(height / 2)));
-  }
-
-  public set(ndcX: number, ndcY: number, strength: number, aspect: number, anamorphic: number, warm = 0): void {
-    this.mat.uniforms.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5, Math.max(0, strength));
-    this.mat.uniforms.uAspect.value = Math.max(0.25, aspect);
-    this.mat.uniforms.uAnamorphic.value = Math.max(0, anamorphic);
-    this.mat.uniforms.uWarm.value = THREE.MathUtils.clamp(warm, 0, 1);
-  }
-
-  public render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {
-    this.mat.uniforms.tDiffuse.value = readBuffer.texture;
-    this.mat.uniforms.tDepth.value = this.depthSource() ?? readBuffer.depthTexture;
-    renderer.setRenderTarget(this.flareTarget);
-    this.quad.render(renderer);
-    this.addMat.uniforms.tDiffuse.value = readBuffer.texture;
-    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
-    this.addQuad.render(renderer);
-  }
-
-  public dispose(): void {
-    this.mat.dispose();
-    this.quad.dispose();
-    this.addMat.dispose();
-    this.addQuad.dispose();
-    this.flareTarget.dispose();
-  }
-}
-
-/**
  * Speed blur: a radial smear away from where the camera is heading, growing towards the edges of
  * the frame, as a fast-moving camera records the ground sweeping past (jet mode only).
  */
@@ -1189,13 +954,10 @@ const CanopyShader = {
         vec2 d = p - sp;
         float r = length(d);
         float ang = atan(d.y, d.x);
-        // Tight veiling glare around solar disc (kept crisp so clouds retain high dynamic range)
-        col += sunCol * k * (exp(-r * 7.2) * 0.20 + exp(-r * 2.4) * 0.028);
-        // Fine canopy diffraction streaks
-        float rays = pow(abs(cos(ang * 6.0 + 0.3)), 70.0) * 0.75 + pow(abs(cos(ang * 17.0 + 1.1)), 140.0) * 0.40;
-        rays *= exp(-r * 4.8) * (0.55 + 0.45 * h2(vec2(floor(ang * 36.0), 2.0)));
-        col += sunCol * k * rays * 0.095;
-        // Micro-polishing scratches localized tightly round sun glare
+        // Subtle physical polycarbonate veiling glare localized around the Sun (real ghosts/halo
+        // come from image-based TakramLensFlarePass after OverlayPass — zero synthetic rings here).
+        col += sunCol * k * (exp(-r * 7.8) * 0.16 + exp(-r * 2.6) * 0.020);
+        // Micro-polishing scratches localized tightly around sun glare
         float arcs = 0.0;
         for (int i = 0; i < 2; i++) {
           float freq = i == 0 ? 140.0 : 61.0;
@@ -1209,22 +971,8 @@ const CanopyShader = {
           float seg = 1.0 - smoothstep(halfLen * 0.7, halfLen, da);
           arcs += line * on * seg * (0.55 + 0.45 * h1(band + 3.0));
         }
-        col += sunCol * k * arcs * (exp(-r * 9.0) + 0.14 * exp(-r * 3.2)) * 0.032;
-        col += sunCol * k * dust * exp(-r * 3.5) * 0.18;
-        vec2 axis = -sp;
-        for (int i = 0; i < 5; i++) {
-          float fi = float(i);
-          float t = 0.55 + fi * 0.42 + 0.15 * h1(fi + 2.0);
-          float sz = 0.025 + 0.055 * h1(fi + 9.0);
-          vec2 gp = sp + axis * t * 1.15;
-          float gd = length(p - gp);
-          float disc = smoothstep(sz, sz * 0.7, gd);
-          float ring = exp(-(((gd - sz) / (sz * 0.12)) * ((gd - sz) / (sz * 0.12))));
-          vec3 gc = i == 0 ? vec3(1.0, 0.55, 0.2) : i == 1 ? vec3(0.3, 0.85, 0.95) : i == 2 ? vec3(0.75, 0.45, 1.0) : i == 3 ? vec3(1.0, 0.75, 0.35) : vec3(0.4, 1.0, 0.7);
-          col += gc * k * (disc * 0.022 + ring * 0.036);
-        }
-        float halo = exp(-(((r - 0.46) / 0.03) * ((r - 0.46) / 0.03)));
-        col += mix(vec3(0.5, 0.75, 1.0), vec3(1.0, 0.7, 0.45), smoothstep(0.43, 0.49, r)) * halo * k * 0.018;
+        col += sunCol * k * arcs * (exp(-r * 9.0) + 0.14 * exp(-r * 3.2)) * 0.028;
+        col += sunCol * k * dust * exp(-r * 3.5) * 0.16;
       }
       gl_FragColor = vec4(col, c.a);
     }
@@ -1283,10 +1031,11 @@ function createCleanFxaaShader(): typeof FXAAShader {
 /**
  * End-to-end linear HDR (`RGBA16F` / `HalfFloatType`) optical post-processing pipeline:
  *   Scene (linear HDR) -> DepthTap -> VolumetricClouds -> AutoExposure (EV100) ->
- *   GodRays (IGN 64-tap) -> SpeedBlur -> Canopy -> Overlay (Jet) -> OverlayAO ->
- *   [optional HeatHazePass] -> FiniteClamp -> OpticalFlare -> 6-Level Karis MipmapBloom ->
- *   OutputPass (AgXToneMapping + sRGB) -> AgX Filmic ColorGrade -> ActionCam ->
- *   SMAA / FXAA -> LensShader -> AMD FidelityFX CAS (final 8K clarity) -> HelmetVisor.
+ *   GodRays (IGN 64-tap + 3D volumetric shadowLength) -> SpeedBlur -> Canopy -> Overlay (Jet) ->
+ *   OverlayAO -> [optional HeatHazePass] -> FiniteClamp -> TakramLensFlarePass (image-based HDR) ->
+ *   6-Level Karis MipmapBloom -> OutputPass (AgXToneMapping + sRGB) -> Photographic AgX ColorGrade
+ *   (with film look presets & anti-banding dither) -> ActionCam -> SMAA / FXAA -> LensShader ->
+ *   AMD FidelityFX CAS (final 8K clarity) -> HelmetVisor.
  */
 export class LensPipeline {
   public profile: LensProfile = LENS_PROFILES.cinematic;
@@ -1310,12 +1059,13 @@ export class LensPipeline {
   private canopyPass = new ShaderPass(CanopyShader);
   /** The pilot's helmet and visor (GoPro view): after the lens & CAS, the closest thing to the eye. */
   private helmetPass = new ShaderPass(HelmetShader);
-  /** Flight: physical EV100 auto-exposure and Troy Sobotka AgX filmic grade (see AutoExposure.ts). */
+  /** Flight: physical EV100 auto-exposure and photographic AgX filmic grade (see AutoExposure.ts). */
   public readonly exposure = new AutoExposurePass();
   private depthTap = new DepthTapPass();
   private godRays = new GodRaysPass();
-  private opticalFlare = new OpticalFlarePass();
+  private opticalFlare: TakramLensFlarePass;
   private gradePass = new ShaderPass(ColorGradeShader);
+  private filmLook: FilmLookPreset = 'natural-agx';
   public readonly clouds = new VolumetricCloudPass(perf.cloudScale);
   private lastWarm = 0;
 
@@ -1366,20 +1116,24 @@ export class LensPipeline {
     this.exposure.depthSource = () => this.depthTap.depth;
     this.composer.addPass(this.exposure);
     this.godRays.depthSource = () => this.depthTap.depth;
+    // Wire 3D volumetric cloud shadow-length texture into GodRaysPass when VolumetricCloudPass provides it
+    (this.godRays as GodRaysPass & { shadowLengthSource?: () => THREE.Texture | null }).shadowLengthSource = () =>
+      (this.clouds as { getShadowLengthTexture?: () => THREE.Texture | null }).getShadowLengthTexture?.() ?? null;
     this.composer.addPass(this.godRays);
-    // Physical multi-element optical flare runs before OverlayPass so world depthTap stays untouched
-    // and the cockpit canopy arch cleanly frames the blazing sunset burst (which feeds into 6-level bloom)
-    this.opticalFlare.depthSource = () => this.depthTap.depth;
-    this.composer.addPass(this.opticalFlare);
     // Speed blur smears the world only: it runs before the overlay (the jet stays sharp)
     this.speedBlurPass.enabled = false;
     this.composer.addPass(this.speedBlurPass);
     this.canopyPass.enabled = false;
     this.composer.addPass(this.canopyPass);
     this.composer.addPass(this.overlayPass);
-    // Linear HDR stabilization -> 6-Level Karis Mipmap Bloom
+    // Linear HDR stabilization -> Authentic Takram Image-Based HDR Lens Flare (after OverlayPass so
+    // jet wings, twin vertical tails, clouds, and terrain naturally occlude and shape the optical bokeh
+    // & spectral chromatic halo) -> 6-Level Karis Mipmap Bloom
     this.finitePass = new ShaderPass(FiniteShader);
     this.composer.addPass(this.finitePass);
+    this.opticalFlare = new TakramLensFlarePass({ texType: hdrType });
+    this.opticalFlare.depthSource = () => this.depthTap.depth;
+    this.composer.addPass(this.opticalFlare);
     this.bloomPass = new MipmapBloomPass(
       new THREE.Vector2(initW, initH),
       LENS_PROFILES.cinematic.bloomStrength,
@@ -1483,6 +1237,21 @@ export class LensPipeline {
   /** Access the 6-level Karis-averaged MipmapBloomPass instance (for telemetry/testing). */
   public getBloomPass(): MipmapBloomPass {
     return this.bloomPass;
+  }
+
+  /** Access the Takram image-based HDR lens flare pass instance (for tuning/telemetry). */
+  public getOpticalFlarePass(): TakramLensFlarePass {
+    return this.opticalFlare;
+  }
+
+  /** Select a photographic AgX film look preset (`natural-agx`, `agfa-precisa`, `fuji-provia`, `kodak-portra`, `golden-cinema`). */
+  public setFilmLook(preset: FilmLookPreset): void {
+    this.filmLook = preset;
+    applyFilmLookPreset(this.gradePass.uniforms, preset);
+  }
+
+  public getFilmLook(): FilmLookPreset {
+    return this.filmLook;
   }
 
   /** 0–1: how much of the lens character is applied (fades to a clean view over a map). */
@@ -1948,8 +1717,8 @@ export class LensPipeline {
   }
 
   /**
-   * Optical solar diffraction starburst, golden/anamorphic streaks, and chromatic aperture ghosts
-   * for space orbit, surface horizon, and flight cameras.
+   * Takram image-based HDR optical lens flare (9 inverted bokeh ghosts + aspect-correct spectral
+   * chromatic halo ring) for space orbit, surface horizon, and flight cameras.
    */
   public setOpticalSun(ndcX: number, ndcY: number, strength: number, warm?: number): void {
     const allowed = !this.hangarBloom && (this.overlayPass.enabled || this.profile.name !== 'clean');
@@ -1960,9 +1729,8 @@ export class LensPipeline {
     }
     const size = this.renderer.getSize(this.tmpSize);
     const aspect = size.x / Math.max(1, size.y);
-    const anamorphic = this.profile.name === 'fisheye' ? 0.28 : 0.62;
     this.opticalFlare.enabled = true;
-    this.opticalFlare.set(ndcX, ndcY, eff, aspect, anamorphic, warm ?? this.lastWarm);
+    this.opticalFlare.set(ndcX, ndcY, eff, aspect, 0, warm ?? this.lastWarm);
   }
 
   /**

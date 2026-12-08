@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SUN_WORLD } from './RenderOrigin';
 import { AIR, AirProfile } from './AirProfiles';
 import {
+  MOON_DIR,
   SKY_OVERCAST,
   clearSkyStarVisibility,
   computeAtmosphericStarVisibility,
@@ -15,8 +16,10 @@ import {
  * every pixel the shell covers, the fragment shader integrates Rayleigh + Mie (dual-lobe forward
  * aureole + broad aerosol) + stratospheric Chappuis Ozone absorption (peaked at 25 km, +/-15 km
  * triangular profile per Hillaire 2020 / Bruneton) plus an isotropic 2nd-order multi-scattering
- * approximation so:
- *  - Daytime zenith is vivid deep sapphire-cobalt;
+ * approximation and Takram `sky.glsl` anti-aliased physical linear-HDR solar disc + Oren-Nayar
+ * lunar disc so:
+ *  - Daytime zenith is vivid deep sapphire-cobalt with a genuine linear-HDR physical Sun (~26 HDR)
+ *    that naturally drives image-based `TakramLensFlarePass` and occludes behind clouds/wings/ridges;
  *  - Twilight/sunset holds rich royal blue-indigo above warm molten amber-gold horizons;
  *  - Orbital limb glows razor-crisp electric sapphire-cyan fading smoothly to deep space;
  *  - Zero NaN pixels or WebGL errors from sea level (0 m) to stratosphere (30 km) to LEO (2000+ km).
@@ -34,6 +37,11 @@ export function atmosphereShellScale(name: string, radiusKm: number): number {
 
 /** Sunlight scale for the scattering (matches the brightness the worlds are lit at). */
 export const ATMOSPHERE_SUN_POWER = 13;
+
+/** Physical Sun angular radius in radians (~0.268°, matching Takram ATMOSPHERE.sun_angular_radius). */
+export const SUN_ANGULAR_RADIUS_RAD = 0.004675;
+/** Physical Moon angular radius in radians (~0.258°). */
+export const MOON_ANGULAR_RADIUS_RAD = 0.00451;
 
 const VERT = /* glsl */ `
   varying vec3 vWorldPosition;
@@ -61,6 +69,11 @@ const FRAG = /* glsl */ `
   uniform float uSunPower;
   uniform float uWeatherOvercast;
   uniform float uIsEarth;
+  uniform vec3 uMoonDir;
+  uniform float uSunAngularRadius;
+  uniform float uMoonAngularRadius;
+  uniform float uSolarDiscRadiance;
+  uniform float uLunarRadianceScale;
   varying vec3 vWorldPosition;
 
   // Hillaire 2020 / Bruneton stratospheric Chappuis Ozone absorption (per km, peaked at 25 km +/- 15 km)
@@ -72,6 +85,15 @@ const FRAG = /* glsl */ `
 
   float ozoneDensity(float hKm) {
     return max(0.0, 1.0 - abs(hKm - 25.0) / 15.0);
+  }
+
+  // Takram sky.glsl: NaN-safe Oren-Nayar lunar regolith diffuse BRDF
+  float orenNayarDiffuse(vec3 L, vec3 V, vec3 N) {
+    float NoL = dot(N, L);
+    float NoV = dot(N, V);
+    float s = dot(L, V) - NoL * NoV;
+    float t = mix(1.0, max(max(NoL, NoV), 1e-4), step(0.0, s));
+    return max(0.0, NoL) * (0.62406015 + 0.41284404 * s / t);
   }
 
   vec2 sphere(vec3 o, vec3 d, float r) {
@@ -101,8 +123,17 @@ const FRAG = /* glsl */ `
 
   void main() {
     vec3 ro = (cameraPosition - uCenter) * uKmPerUnit;
-    vec3 rd = normalize(vWorldPosition - cameraPosition);
-    vec3 sunDir = normalize(uSunWorld - uCenter);
+    vec3 rdRaw = vWorldPosition - cameraPosition;
+    float rdLen = length(rdRaw);
+    vec3 rd = rdLen > 1e-9 ? rdRaw / rdLen : vec3(0.0, 1.0, 0.0);
+    // Evaluate screen-space ray angular span in uniform control flow for Takram solar/lunar AA
+    vec3 dRDdx = dFdx(rd);
+    vec3 dRDdy = dFdy(rd);
+    float fragmentAngle = clamp(length(dRDdx + dRDdy), 1e-5, 0.04);
+
+    vec3 sunRaw = uSunWorld - uCenter;
+    float sunLen = length(sunRaw);
+    vec3 sunDir = sunLen > 1e-9 ? sunRaw / sunLen : vec3(1.0, 0.0, 0.0);
     float rTop = uRadius + uTop;
     vec2 a = sphere(ro, rd, rTop);
     if (a.y <= 0.0) discard;
@@ -219,6 +250,65 @@ const FRAG = /* glsl */ `
 
     vec3 viewAbs = uIsEarth > 0.5 ? EARTH_BETA_OZONE * odView.z : uAbsorb * odView.x;
     vec3 trans = exp(-(uBetaR * odView.x + uBetaM * 1.11 * odView.y + viewAbs));
+
+    // Takram sky.glsl: Anti-aliased true-HDR physical Solar Disc + Oren-Nayar Lunar Disc
+    // Active when viewing open sky inside/near the atmosphere so TakramLensFlarePass locks
+    // organically onto the real physical Sun without duplicating the 3D Sun mesh in deep orbit.
+    float insideAtmo = 1.0 - smoothstep(uTop * 0.9, uTop * 2.4, max(0.0, camAltKm));
+    if (!hitsGround && insideAtmo > 0.001) {
+      vec3 celestialTrans = trans * (1.0 - weatherOv * 0.96) * insideAtmo;
+      float sunAngRad = max(uSunAngularRadius, 1e-4);
+      float cosSunAngularRadius = cos(sunAngRad + fragmentAngle * 2.0);
+      float sunAngle = acos(clamp(mu, -1.0, 1.0));
+      if (mu > cosSunAngularRadius) {
+        float antialias = smoothstep(
+          sunAngRad + fragmentAngle * 0.5,
+          sunAngRad - fragmentAngle * 0.5,
+          sunAngle
+        );
+        // Physical Eddington solar limb darkening
+        float rNorm = clamp(sunAngle / sunAngRad, 0.0, 1.0);
+        float limbDark = 0.45 + 0.55 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
+        vec3 sunDiscRadiance = vec3(1.0, 0.985, 0.95) * uSolarDiscRadiance * limbDark;
+        inscatter += celestialTrans * sunDiscRadiance * antialias;
+      }
+      // Subtle circumsolar forward coronal aureole bridging Mie haze into the physical HDR solar disc
+      float sunAureole = exp(-sunAngle / max(sunAngRad * 4.0, 0.014)) * 1.35
+                       + exp(-sunAngle / max(sunAngRad * 14.0, 0.048)) * 0.14;
+      inscatter += celestialTrans * vec3(1.0, 0.94, 0.84) * sunAureole * smoothstep(-0.04, 0.06, sunUpHere);
+
+      // Anti-aliased Oren-Nayar physical Lunar Disc on Earth's sky
+      float moonLenSq = dot(uMoonDir, uMoonDir);
+      if (uIsEarth > 0.5 && moonLenSq > 0.5) {
+        vec3 moonDir = normalize(uMoonDir);
+        float moonAngRad = max(uMoonAngularRadius, 1e-4);
+        float viewDotMoon = dot(rd, moonDir);
+        float cosMoonGate = cos(moonAngRad + fragmentAngle * 2.0);
+        if (viewDotMoon > cosMoonGate) {
+          vec3 P = -moonDir;
+          float PoR = dot(P, rd);
+          float D = dot(P, P) - moonAngRad * moonAngRad;
+          float safeDisc = max(PoR * PoR - D, 0.0);
+          float intersection = -PoR - sqrt(safeDisc);
+          if (intersection > 0.0) {
+            vec3 mNormRaw = moonDir - rd * intersection;
+            float mNormLen = length(mNormRaw);
+            vec3 mNormal = mNormLen > 1e-6 ? mNormRaw / mNormLen : -rd;
+            float diffuse = orenNayarDiffuse(-sunDir, rd, mNormal);
+            float moonAngle = acos(clamp(viewDotMoon, -1.0, 1.0));
+            float moonAA = smoothstep(
+              moonAngRad + fragmentAngle * 0.5,
+              moonAngRad - fragmentAngle * 0.5,
+              moonAngle
+            );
+            float lunarPhase = max(diffuse, 0.012);
+            vec3 lunarRadiance = vec3(0.95, 0.94, 0.90) * (1.85 * uLunarRadianceScale) * lunarPhase;
+            inscatter += celestialTrans * lunarRadiance * moonAA;
+          }
+        }
+      }
+    }
+
     float T = dot(trans, vec3(0.2126, 0.7152, 0.0722));
     // Seen from inside a sunlit atmosphere, stars are completely drowned out in the troposphere
     // and lower stratosphere, smoothly re-emerging across the upper stratosphere / mesosphere.
@@ -251,6 +341,98 @@ const FRAG = /* glsl */ `
   }
 `;
 
+const SOLAR_DISC_OVERLAY_VERT = /* glsl */ `
+  varying vec3 vDir;
+  void main() {
+    vDir = normalize((modelMatrix * vec4(position, 0.0)).xyz);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const SOLAR_DISC_OVERLAY_FRAG = /* glsl */ `
+  precision highp float;
+  uniform vec3 uSunDir;
+  uniform vec3 uUpDir;
+  uniform float uEyeKm;
+  uniform float uSunAngularRadius;
+  uniform float uSolarDiscRadiance;
+  uniform float uWeatherOvercast;
+  varying vec3 vDir;
+
+  const vec3 BETA_R = vec3(5.8e-3, 13.5e-3, 33.1e-3);
+  const float BETA_M = 4.0e-3;
+  const vec3 BETA_OZONE = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+  const float EARTH_R = 6371.0;
+  const float ATMO_TOP = 100.0;
+
+  float sphereFar(vec3 o, vec3 d, float r) {
+    float b = dot(o, d);
+    float c = dot(o, o) - r * r;
+    float h = max(b * b - c, 0.0);
+    return -b + sqrt(h);
+  }
+
+  void main() {
+    vec3 rd = normalize(vDir);
+    // Uniform control flow derivatives for sub-pixel anti-aliasing (ANGLE D3D11 safe)
+    vec3 dRDdx = dFdx(rd);
+    vec3 dRDdy = dFdy(rd);
+    float fragmentAngle = clamp(length(dRDdx + dRDdy), 1e-5, 0.04);
+
+    float viewDotSun = dot(rd, uSunDir);
+    if (viewDotSun < 0.955) discard;
+
+    float eyeKm = max(uEyeKm, 0.0);
+    float rEye = EARTH_R + eyeKm;
+    float ratio = EARTH_R / rEye;
+    float dipSin = -sqrt(max(0.0, 1.0 - ratio * ratio));
+    float rayUp = dot(rd, uUpDir);
+    float aboveHoriz = smoothstep(dipSin - 0.002, dipSin + 0.004, rayUp);
+    if (aboveHoriz <= 0.001) discard;
+
+    // 6-step physical Rayleigh + Mie + Chappuis Ozone transmittance from eye altitude to space
+    vec3 ro = uUpDir * rEye;
+    float tTop = max(sphereFar(ro, rd, EARTH_R + ATMO_TOP), 0.0);
+    float ds = tTop / 6.0;
+    vec3 od = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+      vec3 p = ro + rd * (ds * (float(i) + 0.5));
+      float h = max(0.0, length(p) - EARTH_R);
+      float ozo = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+      od += vec3(exp(-h / 8.5), exp(-h / 1.2), ozo) * ds;
+    }
+    vec3 trans = exp(-(BETA_R * od.x + BETA_M * 1.11 * od.y + BETA_OZONE * od.z));
+
+    float belowCloud = 1.0 - smoothstep(6.0, 14.0, eyeKm);
+    float weatherOv = clamp(uWeatherOvercast * belowCloud, 0.0, 1.0);
+    vec3 solarTrans = trans * (1.0 - weatherOv * 0.96) * aboveHoriz;
+
+    float sunAngRad = max(uSunAngularRadius, 1e-4);
+    float cosSunAngularRadius = cos(sunAngRad + fragmentAngle * 2.0);
+    float sunAngle = acos(clamp(viewDotSun, -1.0, 1.0));
+    vec3 col = vec3(0.0);
+    if (viewDotSun > cosSunAngularRadius) {
+      float antialias = smoothstep(
+        sunAngRad + fragmentAngle * 0.5,
+        sunAngRad - fragmentAngle * 0.5,
+        sunAngle
+      );
+      float rNorm = clamp(sunAngle / sunAngRad, 0.0, 1.0);
+      float limbDark = 0.45 + 0.55 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
+      col += solarTrans * vec3(1.0, 0.985, 0.95) * (uSolarDiscRadiance * limbDark * antialias);
+    }
+    float sunUp = dot(uUpDir, uSunDir);
+    float aureole = exp(-sunAngle / max(sunAngRad * 4.2, 0.015)) * 1.65
+                  + exp(-sunAngle / max(sunAngRad * 15.0, 0.052)) * 0.18;
+    col += solarTrans * vec3(1.0, 0.93, 0.82) * aureole * smoothstep(-0.04, 0.06, sunUp);
+
+    if (max(col.r, max(col.g, col.b)) < 1e-4) discard;
+    gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
 export class AtmosphereShader {
   /**
    * The atmosphere material for a world, or null if it has no air.
@@ -259,6 +441,7 @@ export class AtmosphereShader {
   public static createAtmosphereMaterial(planetName: string, radiusKm = 6371): THREE.ShaderMaterial | null {
     const air = AIR[planetName];
     if (!air) return null;
+    const isEarth = planetName === 'Earth';
     return new THREE.ShaderMaterial({
       uniforms: {
         uSunWorld: SUN_WORLD,
@@ -274,8 +457,13 @@ export class AtmosphereShader {
         uMieG: { value: air.mieG },
         uAbsorb: { value: new THREE.Vector3(...air.absorption) },
         uSunPower: { value: ATMOSPHERE_SUN_POWER },
-        uWeatherOvercast: planetName === 'Earth' ? SKY_OVERCAST : { value: 0 },
-        uIsEarth: { value: planetName === 'Earth' ? 1.0 : 0.0 },
+        uWeatherOvercast: isEarth ? SKY_OVERCAST : { value: 0 },
+        uIsEarth: { value: isEarth ? 1.0 : 0.0 },
+        uMoonDir: MOON_DIR,
+        uSunAngularRadius: { value: SUN_ANGULAR_RADIUS_RAD },
+        uMoonAngularRadius: { value: MOON_ANGULAR_RADIUS_RAD },
+        uSolarDiscRadiance: { value: 26.0 },
+        uLunarRadianceScale: { value: 1.0 },
       },
       vertexShader: VERT,
       fragmentShader: FRAG,
@@ -289,6 +477,37 @@ export class AtmosphereShader {
       blendSrcAlpha: THREE.ZeroFactor,
       blendDstAlpha: THREE.OneFactor,
     });
+  }
+
+  /**
+   * Depth-tested linear-HDR physical solar disc dome synced to `SkyAtmosphere` during low-altitude
+   * Earth flight (`altKm <= 45 km`), so image-based `TakramLensFlarePass` locks onto the real Sun
+   * and organically occludes behind 3D Tiles mountains, buildings, clouds, and aircraft wings.
+   */
+  public static createSolarDiscOverlay(): THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial> {
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+        uUpDir: { value: new THREE.Vector3(0, 1, 0) },
+        uEyeKm: { value: 1.0 },
+        uSunAngularRadius: { value: SUN_ANGULAR_RADIUS_RAD },
+        uSolarDiscRadiance: { value: 26.0 },
+        uWeatherOvercast: SKY_OVERCAST,
+      },
+      vertexShader: SOLAR_DISC_OVERLAY_VERT,
+      fragmentShader: SOLAR_DISC_OVERLAY_FRAG,
+      side: THREE.BackSide,
+      depthTest: true,
+      depthWrite: false,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+    });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat);
+    mesh.name = 'earth_hdr_solar_disc';
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 42;
+    mesh.visible = false;
+    return mesh;
   }
 
   private static nextAttachId = 0;

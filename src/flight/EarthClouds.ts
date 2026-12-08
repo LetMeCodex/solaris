@@ -149,6 +149,7 @@ export class EarthClouds {
   private readonly v2 = new THREE.Vector3();
   private readonly refVec = new THREE.Vector3();
   private readonly q = new THREE.Quaternion();
+  private readonly invQ = new THREE.Quaternion();
   private readonly m4 = new THREE.Matrix4();
   private readonly cSun = new THREE.Color();
   private readonly cSky = new THREE.Color();
@@ -270,7 +271,9 @@ export class EarthClouds {
     const auroraPre = this.spaceWeather.auroraAt(lat, lon, sunUpPre);
     const clearStarryNight = (manualClear && nightPre > 0.35) || (auroraPre > 0.22 && !storm && !rainy);
 
-    const liveCover = w ? Math.max(w.coverLow, w.cover * 0.82) : 0.45;
+    const liveCover = w ? Math.max(w.coverLow, w.cover * 0.82) : 0.42;
+    // Calibrated to Takram London (0.35) / Tokyo (0.35) / Fuji (0.40) sweet spot (~0.38-0.46 fair weather)
+    // so sculptural cumulus towers cast crisp river/city shadows while leaving open sunlit shaft gaps!
     const coverT = clearStarryNight
       ? 0.0
       : manualClear
@@ -279,7 +282,7 @@ export class EarthClouds {
           ? 0.86
           : rainy
             ? 0.66
-            : THREE.MathUtils.lerp(0.46, 0.64, liveCover) * (1 - nightPre * 0.35);
+            : THREE.MathUtils.lerp(0.36, 0.56, liveCover) * (1 - nightPre * 0.35);
 
     const overcastT = rainy;
     // Calibrated volumetric cumulus deck: Clear starry nights & Aurora skies open up completely (0.0);
@@ -289,22 +292,22 @@ export class EarthClouds {
       : manualClear
         ? 0.04
         : storm
-          ? 0.58
+          ? 0.56
           : rainy
             ? 0.36
-            : THREE.MathUtils.lerp(0.21, 0.28, liveCover) * (1 - nightPre * 0.45);
+            : THREE.MathUtils.lerp(0.21, 0.30, liveCover) * (1 - nightPre * 0.45);
 
-    // Authentic ISA Lifting Condensation Level (LCL) clearance: fair-weather cumulus bases float
-    // ~1.85-2.15 km above low-to-mid terrain/rooftops (e.g. Sao Paulo 0.76 km -> ~2.6 km MSL),
-    // and cap at real lower-tropospheric LCL (~3.8-4.2 km MSL) over towering mountain ranges so
-    // Himalayan giants like Mount Everest (8,849 m) pierce dramatically ABOVE the cloud sea!
-    const liftT = manualClear ? 2.15 : storm ? 1.55 : rainy ? 1.75 : 1.85;
-    const minMslKm = manualClear ? 2.2 : storm ? 1.65 : rainy ? 1.85 : 1.9;
-    const maxBaseMslKm = manualClear ? 3.85 : storm ? 4.8 : rainy ? 4.45 : 4.05;
-    // Tall cohesive 3D cumulus towers (2.5-2.85 km vertical relief, capping cleanly below Everest's 8.85 km peak!)
-    const thickT = manualClear ? 1.95 : storm ? 4.5 : rainy ? 2.85 : 2.55 + 0.42 * coverT;
+    // Takram / ISA Lifting Condensation Level (LCL) clearance: fair-weather cumulus bases float
+    // ~0.9-1.3 km MSL over sea-level cities (London/Tokyo -> ~1.12 km base, ~3.38 km top) for vivid
+    // ground shadows & diagonal crepuscular light shafts, rising safely over elevated plateaus
+    // (Sao Paulo 0.76 km -> ~1.9 km) and capping below Himalayan giants (Everest 8.85 km / Fuji 3.78 km)!
+    const liftT = manualClear ? 1.35 : storm ? 0.95 : rainy ? 1.05 : 1.12;
+    const minMslKm = manualClear ? 1.25 : storm ? 0.95 : rainy ? 1.02 : 1.08;
+    const maxBaseMslKm = manualClear ? 3.65 : storm ? 4.4 : rainy ? 4.15 : 3.85;
+    // Tall cohesive 3D dual-layer cumulus towers (~2.05-2.35 km fair weather -> top ~2.8-3.6 km over cities)
+    const thickT = manualClear ? 1.75 : storm ? 4.2 : rainy ? 2.55 : 2.05 + 0.48 * coverT;
     const stratusT = overcastT && !storm ? THREE.MathUtils.smoothstep(coverT, 0.76, 0.96) : 0;
-    const densityT = manualClear ? 2.15 : storm ? 2.90 : rainy ? 2.55 : 2.65;
+    const densityT = manualClear ? 2.05 : storm ? 2.85 : rainy ? 2.45 : 2.50;
 
     const e = (this.eased ??= {
       cover: coverT,
@@ -336,18 +339,27 @@ export class EarthClouds {
       return;
     }
 
-    const baseKm = THREE.MathUtils.clamp(ground + e.lift, minMslKm, maxBaseMslKm);
+    // Preserve crisp Takram sea-level cloud base (~1.12-1.25 km over London/Tokyo) while smoothly
+    // boosting clearance over elevated urban plateaus (e.g. Sao Paulo 0.76 km -> >=2.34 km MSL)
+    const plateauBoost = THREE.MathUtils.smoothstep(ground, 0.25, 0.70) * 0.46;
+    const baseKm = THREE.MathUtils.clamp(ground + e.lift + plateauBoost, minMslKm, maxBaseMslKm);
     const thickKm = e.thick;
     const unitKm = Math.max(0.16, thickKm / 15.0);
 
-    // Wind + CloudSea drift (`drift.x += dt * 0.35`, `drift.z += dt * 0.12`)
-    const windKmS = Math.max(5, (w?.windMps ?? 5) * 2.2) / 1000;
-    const dir = (((w?.windDirDeg ?? 240) + 180) * Math.PI) / 180;
-    this.wind.x += Math.sin(dir) * windKmS * dt;
-    this.wind.y += Math.cos(dir) * windKmS * dt;
-    this.drift.x += dt * 0.35 + (Math.sin(dir) * windKmS * dt) / unitKm;
-    this.drift.y += dt * 0.12 + (Math.cos(dir) * windKmS * dt) / unitKm;
-    this.evolveS += dt;
+    // Smooth trade-wind baseline (10-14 m/s even when Open-Meteo surface wind is 0 m/s),
+    // scaling coherently with real wind so clouds & ground shadows visibly glide over cities & rivers
+    const rawWindMps = w ? Math.max(0, w.windMps) : 2.0;
+    const effWindMps = Math.min(48, 10.5 + rawWindMps * 1.45);
+    const windKmS = effWindMps / 1000;
+    const dir = (((w?.windDirDeg ?? 235) + 180) * Math.PI) / 180;
+    const sinD = Math.sin(dir);
+    const cosD = Math.cos(dir);
+    this.wind.x += sinD * windKmS * dt;
+    this.wind.y += cosD * windKmS * dt;
+    const driftUnitsS = (windKmS * 4.2) / unitKm;
+    this.drift.x += sinD * driftUnitsS * dt;
+    this.drift.y += cosD * driftUnitsS * dt;
+    this.evolveS += dt * (0.85 + effWindMps * 0.025);
 
     const L = this.pass.layer;
     L.cover = e.cover;
@@ -367,11 +379,11 @@ export class EarthClouds {
     u.uKmPerUnit.value = kmPerUnit;
     u.uR0.value = r0;
     surface.matrixWorld.decompose(this.v2, this.q, this.v1);
-    const invQ = this.q.clone().invert();
-    u.uEarthRot.value.setFromMatrix4(this.m4.makeRotationFromQuaternion(invQ));
+    this.invQ.copy(this.q).invert();
+    u.uEarthRot.value.setFromMatrix4(this.m4.makeRotationFromQuaternion(this.invQ));
 
     // Update Earth-locked tangent axes cleanly at this flight location
-    const camLocalUp = this.v1.subVectors(camera.position, centre).applyQuaternion(invQ).normalize();
+    const camLocalUp = this.v1.subVectors(camera.position, centre).applyQuaternion(this.invQ).normalize();
     this.syncTangentBasis(camLocalUp);
     u.uPatchEast.value.copy(this.patchEast);
     u.uPatchNorth.value.copy(this.patchNorth);

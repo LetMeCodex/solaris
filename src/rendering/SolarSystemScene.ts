@@ -8,6 +8,7 @@ import {
   EVEREST_VANTAGES,
 } from '../explorer/EverestProceduralRegion';
 import { MOON_DIR, MOON_LIGHT, NIGHT_AIR } from './AerialPerspective';
+import { AtmosphereShader } from './AtmosphereShader';
 import { emitVela } from '../companion/events';
 import * as THREE from 'three';
 import { installCompileGate, type CompileGate, type GateMode } from './CompileGate';
@@ -95,9 +96,15 @@ export interface ShadowRigHandle {
  * specular energy & live cloud-deck albedo, and feeds prefiltered PMREM reflections into the
  * jet overlay scene so the canopy, chrome struts, and Su-30MKI dorsal spine reflect live sky/sunset.
  */
+// Takram SkyLightProbe.ts spherical-harmonic hemisphere basis weights: (1 + dot(n, up)) * 0.5
+const SKY_SH_L0_COEFF = 1 / Math.sqrt(Math.PI);
+const SKY_SH_L1_COEFF = Math.sqrt(3) / (2 * Math.sqrt(Math.PI));
+
 export class SkyProbeIBL {
   public readonly resolution: number;
   public readonly facesPerCycle = 6;
+  /** Takram SkyLightProbe-calibrated 2nd-order spherical harmonics (sky zenith + Earth bounce). */
+  public readonly skySH = new THREE.SphericalHarmonics3();
   private readonly cubeTarget: THREE.WebGLCubeRenderTarget;
   private readonly faceTarget: THREE.WebGLRenderTarget;
   private readonly cubeCamera: THREE.CubeCamera;
@@ -115,6 +122,8 @@ export class SkyProbeIBL {
   private readonly basisRight = new THREE.Vector3();
   private readonly basisUp = new THREE.Vector3();
   private readonly basisFwd = new THREE.Vector3();
+  private readonly shSkyScratch = new THREE.Vector3();
+  private readonly shGroundScratch = new THREE.Vector3();
   private readonly hiddenObjs: THREE.Object3D[] = [];
 
   constructor(renderer: THREE.WebGLRenderer, resolution = 128) {
@@ -185,22 +194,46 @@ export class SkyProbeIBL {
           float day = smoothstep(-0.08, 0.14, uSunElev);
           float sunset = (1.0 - smoothstep(0.04, 0.36, uSunElev)) * smoothstep(-0.06, 0.04, uSunElev);
 
-          // Crisp physical solar specular disk & warm aureole for blazing dorsal spine & canopy glints
-          vec3 sunCoreCol = mix(vec3(1.0, 0.96, 0.86), vec3(1.0, 0.66, 0.24), sunset);
-          vec3 sunHaloCol = mix(vec3(1.0, 0.90, 0.70), vec3(1.0, 0.54, 0.18), sunset);
-          float sunDisk = pow(sunDot, 180.0) * 28.0 + pow(sunDot, 24.0) * 3.2;
-          col += sunCoreCol * sunDisk * mix(0.65, 1.0, day) * (1.0 - 0.5 * step(upDot, -0.04) * uInAir);
+          // Crisp physical solar specular disk & circumsolar aureole calibrated for AgX + metallic clearcoat
+          // (matches Takram Sky > Environment Map crisp pinpoint specular reflection; occluded below Earth horizon)
+          vec3 sunCoreCol = mix(vec3(1.0, 0.97, 0.90), vec3(1.0, 0.66, 0.26), sunset);
+          vec3 sunHaloCol = mix(vec3(1.0, 0.92, 0.78), vec3(1.0, 0.56, 0.22), sunset);
+          float aboveGroundVis = mix(1.0, smoothstep(-0.04, 0.03, upDot), uInAir);
+          float sunDiscPinpoint = smoothstep(0.9965, 0.9996, sunDot) * 24.0 + pow(sunDot, 320.0) * 14.0;
+          float sunAureole = pow(sunDot, 28.0) * 2.4 + pow(sunDot, 5.0) * 0.26;
+          col += (sunCoreCol * sunDiscPinpoint + sunHaloCol * sunAureole) * mix(0.65, 1.0, day) * aboveGroundVis;
 
-          // Live atmospheric zenith cobalt + sunlit cloud-deck horizon reflectance in Earth's air
-          if (uInAir > 0.01 && day > 0.01) {
-            float zenith = smoothstep(0.10, 0.85, upDot);
-            vec3 cobaltBoost = mix(vec3(0.05, 0.16, 0.42), vec3(0.07, 0.11, 0.28), sunset);
-            col += cobaltBoost * zenith * day * 0.22 * uInAir;
+          // Takram Sky Environment Map hemisphere calibration in Earth's air:
+          // Smooth Bruneton steel-cobalt zenith, warm pearlescent horizon band, sunlit cloud-deck bounce,
+          // and realistic lower-hemisphere Earth ground-bounce albedo for jet bellies & wings.
+          if (uInAir > 0.01) {
+            float skyHem = smoothstep(-0.04, 0.14, upDot);
+            float zenith = smoothstep(0.08, 0.85, upDot);
+            // Smooth luminous Bruneton upper-hemisphere zenith & warm pearl horizon band at wing level
+            vec3 zenithFill = mix(vec3(0.08, 0.18, 0.42), vec3(0.09, 0.13, 0.30), sunset);
+            vec3 horizonCol = mix(vec3(0.68, 0.72, 0.78), vec3(0.96, 0.68, 0.42), sunset);
+            float horizonBand = exp(-pow(upDot / 0.16, 2.0));
+            col += zenithFill * zenith * day * 0.24 * uInAir;
+            col += horizonCol * horizonBand * (0.20 + 0.18 * pow(sunDot, 2.0)) * day * uInAir;
 
-            // Sunlit cumulus cloud-deck band near/below horizon reflects crisp warm-white light on fuselage sides
-            float cloudBand = exp(-pow((upDot + 0.03) / 0.20, 2.0)) * clamp(uCloudCover, 0.0, 1.0);
+            // Sunlit cumulus cloud-deck band near/above horizon reflects warm-white light on fuselage flanks
+            float cloudBand = exp(-pow((upDot - 0.02) / 0.20, 2.0)) * clamp(uCloudCover, 0.0, 1.0) * skyHem;
             float forwardScatter = 0.55 + 0.45 * pow(sunDot, 3.0);
-            col += sunHaloCol * cloudBand * forwardScatter * day * 0.52 * uInAir;
+            col += sunHaloCol * cloudBand * forwardScatter * day * 0.44 * uInAir;
+
+            // Lower-hemisphere Earth ground-bounce albedo (upDot < 0.0):
+            // Realistic sunlit terrain & horizon scatter (~0.30/pi albedo bounce) so aircraft bellies
+            // reflect natural grounded terrain fill instead of harsh dark voids.
+            float groundMask = smoothstep(0.05, -0.16, upDot);
+            float nadirT = clamp(-upDot, 0.0, 1.0);
+            vec3 earthAlbedo = mix(vec3(0.19, 0.21, 0.25), vec3(0.25, 0.21, 0.18), sunset);
+            float sunBounceIrr = 0.22 + 0.82 * clamp(uSunElev, 0.0, 1.0);
+            vec3 groundNadir = earthAlbedo * (sunBounceIrr * day + 0.018) + vec3(0.05, 0.07, 0.11) * day;
+            vec3 groundHz = mix(vec3(0.38, 0.44, 0.54), vec3(0.56, 0.42, 0.34), sunset) * (0.35 + 0.65 * sunBounceIrr) * day;
+            vec3 groundBounce = mix(groundHz, groundNadir, smoothstep(0.0, 0.72, nadirT));
+            // Blend live globe capture with calibrated Earth ground-bounce so ocean/desert hues persist cleanly
+            vec3 grounded = mix(col * 0.52 + groundBounce * 0.68, groundBounce, 0.38);
+            col = mix(col, grounded, groundMask * uInAir);
           }
 
           gl_FragColor = vec4(min(col, vec3(64.0)), 1.0);
@@ -300,6 +333,39 @@ export class SkyProbeIBL {
       u.uSunElev.value = sunElev;
       u.uInAir.value = inAir ? 1 : 0;
       u.uCloudCover.value = THREE.MathUtils.clamp(cloudCover, 0, 1);
+
+      // Update Takram SkyLightProbe-calibrated SH coefficients (upper sky + lower Earth bounce, zero GC)
+      const daySH = THREE.MathUtils.smoothstep(sunElev, -0.08, 0.14);
+      const sunsetSH = (1 - THREE.MathUtils.smoothstep(sunElev, 0.04, 0.36)) * THREE.MathUtils.smoothstep(sunElev, -0.06, 0.04);
+      const upN = u.uLocalUp.value as THREE.Vector3;
+      if (inAir) {
+        this.shSkyScratch
+          .set(
+            THREE.MathUtils.lerp(0.32, 0.52, sunsetSH),
+            THREE.MathUtils.lerp(0.46, 0.40, sunsetSH),
+            THREE.MathUtils.lerp(0.74, 0.46, sunsetSH),
+          )
+          .multiplyScalar(0.04 + 0.96 * daySH);
+        this.shGroundScratch
+          .set(
+            THREE.MathUtils.lerp(0.18, 0.24, sunsetSH),
+            THREE.MathUtils.lerp(0.20, 0.20, sunsetSH),
+            THREE.MathUtils.lerp(0.24, 0.17, sunsetSH),
+          )
+          .multiplyScalar((0.24 + 0.76 * Math.max(0, sunElev)) * daySH + 0.015);
+      } else {
+        this.shSkyScratch.set(0.04, 0.05, 0.07);
+        this.shGroundScratch.set(0.02, 0.025, 0.035);
+      }
+      const cSH = this.skySH.coefficients;
+      // L0: average of sky + ground hemispheres; L1: directional sky-minus-ground gradient along localUp
+      cSH[0].addVectors(this.shSkyScratch, this.shGroundScratch).multiplyScalar(0.5 * SKY_SH_L0_COEFF);
+      const dx = (this.shSkyScratch.x - this.shGroundScratch.x) * SKY_SH_L1_COEFF;
+      const dy = (this.shSkyScratch.y - this.shGroundScratch.y) * SKY_SH_L1_COEFF;
+      const dz = (this.shSkyScratch.z - this.shGroundScratch.z) * SKY_SH_L1_COEFF;
+      cSH[1].set(dx * upN.y, dy * upN.y, dz * upN.y);
+      cSH[2].set(dx * upN.z, dy * upN.z, dz * upN.z);
+      cSH[3].set(dx * upN.x, dy * upN.x, dz * upN.x);
 
       const facesToRender = this.primed ? 1 : 6;
       for (let step = 0; step < facesToRender; step++) {
@@ -538,7 +604,12 @@ export class SolarSystemScene {
    * The orbit-scale atmosphere shell takes over higher up.
    */
   private jetSky: SkyAtmosphere | null = null;
+  private jetSunDisc: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial> | null = null;
   private jetSkyFrame = { east: new THREE.Vector3(), north: new THREE.Vector3(), up: new THREE.Vector3() };
+  private readonly jetSkyCentreTmp = new THREE.Vector3();
+  private readonly jetSkyPoleTmp = new THREE.Vector3();
+  private readonly jetSkyQuatTmp = new THREE.Quaternion();
+  private readonly jetSkySunTmp = new THREE.Vector3();
   /** Clouds from the live weather, over Earth while flying low (see EarthClouds). */
   private earthClouds: EarthClouds | null = null;
   /** OpenStreetMap buildings where Google has no 3D (pilot regions; see ProceduralCity). */
@@ -3110,6 +3181,7 @@ export class SolarSystemScene {
             this.terrain?.group,
             this.city?.group,
             this.surfaceCover?.group,
+            this.jetSunDisc,
             this.asteroidBelt.mesh,
             this.orbitLinesGroup,
           );
@@ -3546,6 +3618,7 @@ export class SolarSystemScene {
       if (p) p.tiles.group.visible = false;
       if (this.city) this.city.group.visible = false;
       if (this.jetSky) this.jetSky.mesh.visible = false;
+      if (this.jetSunDisc) this.jetSunDisc.visible = false;
       this.earthClouds?.hide();
       this.setFineGlobe(earth, false);
       if (earth.atmosphereMesh) earth.atmosphereMesh.visible = true;
@@ -3997,26 +4070,31 @@ export class SolarSystemScene {
       this.jetSky.setModel(atmosphereFor('Earth'));
       this.scene.add(this.jetSky.mesh);
     }
+    if (!this.jetSunDisc && on) {
+      this.jetSunDisc = AtmosphereShader.createSolarDiscOverlay();
+      this.scene.add(this.jetSunDisc);
+    }
     const sky = this.jetSky;
     if (!sky) return;
     if (!on) {
       sky.mesh.visible = false;
+      if (this.jetSunDisc) this.jetSunDisc.visible = false;
       if (earth.atmosphereMesh && this.jet.active) earth.atmosphereMesh.visible = true;
       this.earthClouds?.hide();
       this.photoreal?.setCloudShadows(null);
       return;
     }
     const cam = this.cameraRig.camera.position;
-    const centre = earth.bodyGroup.getWorldPosition(new THREE.Vector3());
+    const centre = earth.bodyGroup.getWorldPosition(this.jetSkyCentreTmp);
     const f = this.jetSkyFrame;
     f.up.subVectors(cam, centre).normalize();
-    const pole = new THREE.Vector3(0, 1, 0).applyQuaternion(earth.surfaceMesh.getWorldQuaternion(new THREE.Quaternion()));
+    const pole = this.jetSkyPoleTmp.set(0, 1, 0).applyQuaternion(earth.surfaceMesh.getWorldQuaternion(this.jetSkyQuatTmp));
     f.north.copy(pole).addScaledVector(f.up, -pole.dot(f.up));
     if (f.north.lengthSq() < 1e-10) f.north.set(1, 0, 0);
     f.north.normalize();
     f.east.crossVectors(f.north, f.up).normalize();
     // The Sun is at the scene origin (world coordinates, before the floating origin shifts them)
-    const sunDir = new THREE.Vector3().copy(cam).negate().normalize();
+    const sunDir = this.jetSkySunTmp.copy(cam).negate().normalize();
     const kmPerUnit = earth.definition.physical.meanRadiusKm / earth.visualRadius;
     const horizonKm = Math.sqrt(2 * 6371 * Math.max(altKm, 0.05));
     const radius = Math.max(60, horizonKm * 3) / kmPerUnit;
@@ -4026,7 +4104,21 @@ export class SolarSystemScene {
     const latR = ((jt.lat ?? 0) * Math.PI) / 180;
     const seaKm = 6378.137 * (1 - Math.sin(latR) ** 2 / 298.257);
     const aslKm = jt.lat !== undefined ? cam.distanceTo(centre) * kmTrueSky - seaKm : altKm;
-    sky.update(cam, radius, f, sunDir, Math.max(aslKm, altKm, 0.002) * 1000, true);
+    const eyeKm = Math.max(aslKm, altKm, 0.002);
+    sky.update(cam, radius, f, sunDir, eyeKm * 1000, true);
+    // Sync Takram anti-aliased linear-HDR physical solar disc when jetSky replaces earth.atmosphereMesh
+    if (this.jetSunDisc) {
+      const showDisc = sky.mesh.visible && altKm <= 45;
+      this.jetSunDisc.visible = showDisc;
+      if (showDisc) {
+        this.jetSunDisc.position.copy(cam);
+        this.jetSunDisc.scale.setScalar(radius * 0.992);
+        const du = this.jetSunDisc.material.uniforms;
+        (du.uSunDir.value as THREE.Vector3).copy(sunDir);
+        (du.uUpDir.value as THREE.Vector3).copy(f.up);
+        du.uEyeKm.value = eyeKm;
+      }
+    }
     // Clouds from the real weather where the jet is
     if (jt.lat !== undefined && jt.lon !== undefined) {
       this.earthClouds ??= new EarthClouds(this.lens.clouds);
@@ -4427,6 +4519,12 @@ export class SolarSystemScene {
     this.lens.dispose();
     this.heatHaze.dispose();
     this.skyProbe.dispose();
+    if (this.jetSunDisc) {
+      this.jetSunDisc.geometry.dispose();
+      this.jetSunDisc.material.dispose();
+      this.jetSunDisc.removeFromParent();
+      this.jetSunDisc = null;
+    }
     this.shadowRig?.dispose?.();
     this.shadowRig = null;
     this.starfield.dispose();

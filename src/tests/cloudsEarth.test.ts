@@ -2,7 +2,14 @@ import { describe, it, expect, afterEach } from 'vitest';
 import * as THREE from 'three';
 import { CLOUD_NOISE_SIZE, generateCloudNoise } from '../rendering/cloudNoiseGenerator';
 import { VolumetricCloudPass } from '../rendering/VolumetricClouds';
-import { AtmosphereShader, ATMOSPHERE_CONFIGS, ATMOSPHERE_SUN_POWER, atmosphereShellScale } from '../rendering/AtmosphereShader';
+import {
+  AtmosphereShader,
+  ATMOSPHERE_CONFIGS,
+  ATMOSPHERE_SUN_POWER,
+  MOON_ANGULAR_RADIUS_RAD,
+  SUN_ANGULAR_RADIUS_RAD,
+  atmosphereShellScale,
+} from '../rendering/AtmosphereShader';
 import {
   AERIAL_PERSPECTIVE_GLSL,
   CLOUD_SHADOW_ALT,
@@ -142,5 +149,86 @@ describe('Sculpted Volumetric Clouds, Chappuis Ozone Atmosphere & Photoreal Eart
     // Natural pale daylight sky haze in AERIAL_PERSPECTIVE_GLSL (no electric blue washout on Nepal/Everest)
     expect(AERIAL_PERSPECTIVE_GLSL).toContain('vec3(0.46, 0.62, 0.84)');
     expect(AERIAL_PERSPECTIVE_GLSL).not.toContain('vec3(0.18, 0.44, 0.88)');
+  });
+
+  it('implements Takram dual-layer clouds, 3D volumetric shadowLength crepuscular shafts, and Playdead clipAABB temporal resolve', () => {
+    const pass = new VolumetricCloudPass(0.74);
+    passes.push(pass);
+    pass.setSize(1280, 720);
+
+    // Shadow-length texture stays safely null until enabled & rendered with valid noise
+    expect(pass.getShadowLengthTexture()).toBeNull();
+
+    const internal = pass as unknown as {
+      march: { material: THREE.ShaderMaterial };
+      shadowMarchMat: THREE.ShaderMaterial;
+      reprojectMat: THREE.ShaderMaterial;
+      upsampleMat: THREE.ShaderMaterial;
+    };
+    const marchFrag = internal.march.material.fragmentShader;
+    const shadowFrag = internal.shadowMarchMat.fragmentShader;
+    const reprojFrag = internal.reprojectMat.fragmentShader;
+    const upFrag = internal.upsampleMat.fragmentShader;
+
+    // Dual-layer Takram clouds + 8-oct Kulla-Conty MS + Frostbite energy-conserving step integration
+    expect(marchFrag).toContain('shapeAlteringFunction');
+    expect(marchFrag).toContain('approximateMultipleScattering');
+    expect(marchFrag).toContain('takramPhase');
+    expect(marchFrag).toContain('scatteringIntegral');
+    expect(marchFrag).not.toContain('isnan(');
+
+    // Half-res 3D volumetric shadowLength crepuscular sun shafts + exponential haze
+    expect(shadowFrag).toContain('cloudShadowAt');
+    expect(shadowFrag).toContain('MAX_SHAFT_KM');
+    expect(shadowFrag).toContain('sunlitScatter');
+    expect(shadowFrag).toContain('hazeTrans');
+    expect(upFrag).toContain('tShadowLength');
+    expect(upFrag).toContain('HAZE_ALBEDO');
+
+    // Playdead / Salvi clipAABB temporal variance clipping
+    expect(reprojFrag).toContain('clipAABB');
+    expect(reprojFrag).not.toContain('isnan(');
+  });
+
+  it('supports 2-layer Beer-Lambert + 4-tap IGN Vogel-Disk PCF cloud shadows, live water cloud reflections, and Takram anti-aliased HDR solar disc', () => {
+    // Shared AerialPerspective shadow & reflection helpers
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('csIgn');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('csVogelDisk');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('csShapeAltering');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('csLayerDensity');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('hLow');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('hHigh');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).toContain('sampleSkyCloudReflection');
+    expect(CLOUD_SHADOW_SAMPLER_GLSL).not.toContain('isnan(');
+
+    // EarthMaterial wires moving cloud reflections on ocean water
+    const dummyTex = new THREE.DataTexture(new Uint8Array([20, 40, 120, 255]), 1, 1);
+    const earthMat = EarthMaterial.createSurfaceMaterial(dummyTex);
+    expect(earthMat.fragmentShader).toContain('sampleSkyCloudReflection');
+    expect(earthMat.fragmentShader).toContain('volumetricCloudShadow');
+    earthMat.dispose();
+    dummyTex.dispose();
+
+    // Takram anti-aliased linear-HDR physical solar disc & Oren-Nayar lunar disc
+    expect(SUN_ANGULAR_RADIUS_RAD).toBeCloseTo(0.004675, 5);
+    expect(MOON_ANGULAR_RADIUS_RAD).toBeCloseTo(0.00451, 5);
+
+    const earthAtmo = AtmosphereShader.createAtmosphereMaterial('Earth', 6371);
+    expect(earthAtmo).not.toBeNull();
+    const frag = earthAtmo!.fragmentShader;
+    expect(frag).toContain('cosSunAngularRadius');
+    expect(frag).toContain('fragmentAngle');
+    expect(frag).toContain('orenNayarDiffuse');
+    expect(earthAtmo!.uniforms.uSolarDiscRadiance.value).toBeGreaterThanOrEqual(18);
+    earthAtmo!.dispose();
+
+    // Depth-tested low-altitude HDR solar disc overlay mesh
+    const discOverlay = AtmosphereShader.createSolarDiscOverlay();
+    expect(discOverlay.name).toBe('earth_hdr_solar_disc');
+    expect(discOverlay.material.depthTest).toBe(true);
+    expect(discOverlay.material.uniforms.uSolarDiscRadiance.value).toBeGreaterThanOrEqual(18);
+    expect(discOverlay.material.fragmentShader).toContain('cosSunAngularRadius');
+    discOverlay.geometry.dispose();
+    discOverlay.material.dispose();
   });
 });

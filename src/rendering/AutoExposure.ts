@@ -315,15 +315,131 @@ export class AutoExposurePass extends Pass {
   }
 }
 
+/** Photographic film look presets modeled on Takram's clean AgX & HaldCLUT cinema emulsions. */
+export type FilmLookPreset =
+  | 'natural-agx'
+  | 'agfa-precisa'
+  | 'fuji-provia'
+  | 'kodak-portra'
+  | 'golden-cinema';
+
+export interface FilmLookConfig {
+  readonly id: FilmLookPreset;
+  readonly label: string;
+  readonly shadows: readonly [number, number, number];
+  readonly highlights: readonly [number, number, number];
+  readonly balance: readonly [number, number, number];
+  readonly contrast: number;
+  readonly saturation: number;
+  readonly agxPunch: number;
+  readonly dehaze: number;
+  readonly vignette: number;
+  readonly grain: number;
+}
+
+export const FILM_LOOK_PRESETS: Record<FilmLookPreset, FilmLookConfig> = {
+  'natural-agx': {
+    id: 'natural-agx',
+    label: 'Natural AgX',
+    shadows: [0.0, 0.0, 0.0],
+    highlights: [0.004, 0.002, -0.003],
+    balance: [1.0, 1.0, 1.0],
+    contrast: 0.24,
+    saturation: 1.12,
+    agxPunch: 0.58,
+    dehaze: 0.1,
+    vignette: 0.07,
+    grain: 0.0014,
+  },
+  'agfa-precisa': {
+    id: 'agfa-precisa',
+    label: 'Agfa Precisa 100',
+    shadows: [-0.004, 0.001, 0.009],
+    highlights: [0.006, 0.004, -0.002],
+    balance: [0.99, 1.0, 1.02],
+    contrast: 0.3,
+    saturation: 1.18,
+    agxPunch: 0.68,
+    dehaze: 0.13,
+    vignette: 0.09,
+    grain: 0.0018,
+  },
+  'fuji-provia': {
+    id: 'fuji-provia',
+    label: 'Fuji Provia 100F',
+    shadows: [-0.003, 0.002, 0.006],
+    highlights: [0.002, 0.005, 0.004],
+    balance: [0.985, 1.005, 1.015],
+    contrast: 0.27,
+    saturation: 1.16,
+    agxPunch: 0.64,
+    dehaze: 0.11,
+    vignette: 0.08,
+    grain: 0.0015,
+  },
+  'kodak-portra': {
+    id: 'kodak-portra',
+    label: 'Kodak Portra 400',
+    shadows: [0.006, 0.003, -0.002],
+    highlights: [0.012, 0.007, -0.008],
+    balance: [1.015, 1.002, 0.982],
+    contrast: 0.18,
+    saturation: 1.05,
+    agxPunch: 0.52,
+    dehaze: 0.06,
+    vignette: 0.06,
+    grain: 0.0022,
+  },
+  'golden-cinema': {
+    id: 'golden-cinema',
+    label: 'Golden Cinema',
+    shadows: [-0.007, -0.002, 0.011],
+    highlights: [0.022, 0.01, -0.014],
+    balance: [1.02, 1.0, 0.975],
+    contrast: 0.32,
+    saturation: 1.18,
+    agxPunch: 0.72,
+    dehaze: 0.14,
+    vignette: 0.1,
+    grain: 0.0018,
+  },
+};
+
+/** Apply a photographic film look preset onto `ColorGradeShader` uniforms with zero allocations. */
+export function applyFilmLookPreset(
+  uniforms: Record<string, THREE.IUniform>,
+  preset: FilmLookPreset,
+): FilmLookConfig {
+  const cfg = FILM_LOOK_PRESETS[preset] ?? FILM_LOOK_PRESETS['natural-agx'];
+  if (uniforms.uShadows?.value instanceof THREE.Vector3) {
+    uniforms.uShadows.value.set(cfg.shadows[0], cfg.shadows[1], cfg.shadows[2]);
+  }
+  if (uniforms.uHighlights?.value instanceof THREE.Vector3) {
+    uniforms.uHighlights.value.set(cfg.highlights[0], cfg.highlights[1], cfg.highlights[2]);
+  }
+  if (uniforms.uBalance?.value instanceof THREE.Vector3) {
+    uniforms.uBalance.value.set(cfg.balance[0], cfg.balance[1], cfg.balance[2]);
+  }
+  if (uniforms.uContrast) uniforms.uContrast.value = cfg.contrast;
+  if (uniforms.uSaturation) uniforms.uSaturation.value = cfg.saturation;
+  if (uniforms.uAgxPunch) uniforms.uAgxPunch.value = cfg.agxPunch;
+  if (uniforms.uDehaze) uniforms.uDehaze.value = cfg.dehaze;
+  if (uniforms.uVignette) uniforms.uVignette.value = cfg.vignette;
+  if (uniforms.uGrain) uniforms.uGrain.value = cfg.grain;
+  return cfg;
+}
+
 /**
- * Troy Sobotka AgX Punchy Filmic Look & Zero-Haze Clarity Grade (display space after OutputPass).
+ * Photographic Troy Sobotka AgX Filmic Look & Anti-Banding Dither Grade (display space after OutputPass).
  *
- * Three.js's built-in `THREE.AgXToneMapping` performs the base AgX inset/sigmoid/outset curve
- * with the Blender/Filament "Punchy" look omitted — which leaves daylight skies slightly milky
- * and low-contrast. Here we apply the canonical AgX Inset -> ASC CDL Punchy Look -> AgX Outset
- * refinement, anchoring deep atmospheric cobalt skies and canyon shadows without crushing dark
- * cockpit panels, preserving smooth golden-to-white sunset highlight rolloff, and dithering 8-bit
- * sky gradients with triangular-PDF Interleaved Gradient Noise.
+ * Calibrated to Takram `three-geospatial`'s clean photographic AgX neutral-filmic balance:
+ *  - Applies canonical AgX Inset -> restrained ASC CDL clarity/rolloff -> film balance -> AgX Outset
+ *    so cities (Tokyo/London), red-rock canyons, and clouds read like 35mm cinema photography without
+ *    cartoon saturation or harsh blue/orange shadow casts.
+ *  - Supports selectable photographic film looks (`natural-agx`, `agfa-precisa`, `fuji-provia`,
+ *    `kodak-portra`, `golden-cinema`) via `applyFilmLookPreset`.
+ *  - Finishes with dedicated 3-channel triangular-PDF Interleaved Gradient Noise anti-banding
+ *    dithering (`DitheringEffect` equivalent) so AgX skies and light shafts exhibit zero 8-bit banding.
  *
  * Note: Final-stage AMD FidelityFX CAS runs AFTER SMAA & LensShader inside LensPipeline so lens
  * warping never softens sharpened edges (`uSharpen` stays 0 by default here, kept for API compat).
@@ -332,15 +448,16 @@ export const ColorGradeShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uAmount: { value: 1 },
-    uShadows: { value: new THREE.Vector3(-0.010, -0.003, 0.018) },
-    uHighlights: { value: new THREE.Vector3(0.026, 0.012, -0.016) },
-    uContrast: { value: 0.36 },
-    uSaturation: { value: 1.25 },
-    uAgxPunch: { value: 0.85 },
-    uDehaze: { value: 0.16 },
+    uShadows: { value: new THREE.Vector3(0.0, 0.0, 0.0) },
+    uHighlights: { value: new THREE.Vector3(0.004, 0.002, -0.003) },
+    uBalance: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+    uContrast: { value: 0.24 },
+    uSaturation: { value: 1.12 },
+    uAgxPunch: { value: 0.58 },
+    uDehaze: { value: 0.1 },
     uWarm: { value: 0 },
-    uVignette: { value: 0.10 },
-    uGrain: { value: 0.0016 },
+    uVignette: { value: 0.07 },
+    uGrain: { value: 0.0014 },
     uTime: { value: 0 },
     uSharpen: { value: 0.0 },
   },
@@ -353,6 +470,7 @@ export const ColorGradeShader = {
     uniform float uSharpen;
     uniform vec3 uShadows;
     uniform vec3 uHighlights;
+    uniform vec3 uBalance;
     uniform float uContrast;
     uniform float uSaturation;
     uniform float uAgxPunch;
@@ -397,51 +515,60 @@ export const ColorGradeShader = {
         col = clamp((col + (n + s + e + w) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
       }
 
-      // 1. Troy Sobotka AgX Punchy Look (sRGB -> linear -> AgX Inset -> CDL Punch & De-Haze -> AgX Outset -> sRGB)
+      // 1. Photographic AgX Filmic Look (sRGB -> linear -> AgX Inset -> restrained CDL -> AgX Outset -> sRGB)
       vec3 lin = pow(max(col, vec3(0.0)), vec3(2.2));
       vec3 agx = max(AGX_INSET * lin, vec3(0.0));
-      // Mild dark-floor clarity lift/anchor: strips washed-out milky mid-shadow veil while preserving deep cockpit blacks
+      // Subtle dark-floor clarity anchor: lifts hazy mid-shadows cleanly while protecting cockpit blacks
       float agxL = dot(agx, vec3(0.2126, 0.7152, 0.0722));
-      float dehazeToe = uDehaze * smoothstep(0.012, 0.14, agxL) * (1.0 - smoothstep(0.45, 0.88, agxL));
-      agx = max(agx - vec3(dehazeToe * 0.065), vec3(0.0));
-      // ASC CDL Punchy power (1.16..1.22) + smooth sunset-preserving highlight rolloff
-      vec3 punched = pow(max(agx, vec3(0.0)), vec3(mix(1.0, 1.18, uAgxPunch)));
-      // Chromatic purity boost inside AgX working primaries (keeps cobalt sky rich & golden sunset fiery without neon clip)
+      float dehazeToe = uDehaze * smoothstep(0.014, 0.16, agxL) * (1.0 - smoothstep(0.42, 0.85, agxL));
+      agx = max(agx - vec3(dehazeToe * 0.052), vec3(0.0));
+      // Refined ASC CDL power (1.0..1.12) + gentle highlight-preserving AgX chromatic balance
+      vec3 punched = pow(max(agx, vec3(0.0)), vec3(mix(1.0, 1.12, uAgxPunch)));
       float pL = dot(punched, vec3(0.2126, 0.7152, 0.0722));
-      float agxSat = mix(1.0, 1.24, uAgxPunch) * mix(1.0, 0.55, smoothstep(0.68, 0.98, pL));
+      float agxSat = mix(1.0, 1.10, uAgxPunch) * mix(1.0, 0.55, smoothstep(0.68, 0.98, pL));
       punched = max(mix(vec3(pL), punched, max(1.0, agxSat)), vec3(0.0));
-      vec3 linOut = max(AGX_OUTSET * punched, vec3(0.0));
+      vec3 linOut = max((AGX_OUTSET * punched) * uBalance, vec3(0.0));
       col = pow(clamp(linOut, 0.0, 1.0), vec3(1.0 / 2.2));
 
-      // 2. Filmic split-tone & golden-hour warmth:
-      // Keep twilight/daylight cobalt skies pure deep blue (never olive-shifted) while warming sunlit clouds & horizons
+      // 2. Neutral-filmic split-tone & restrained golden-hour atmospheric balance
       float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
       float warmHueMask = smoothstep(-0.14, 0.20, col.r - col.b);
-      vec3 hi = uHighlights * (0.45 + 0.55 * warmHueMask) + vec3(0.072, 0.022, -0.044) * uWarm * warmHueMask;
-      vec3 twilightCobalt = vec3(-0.014, -0.004, 0.028) * uWarm * (1.0 - warmHueMask) * smoothstep(0.08, 0.65, l);
+      vec3 hi = uHighlights * (0.45 + 0.55 * warmHueMask) + vec3(0.048, 0.016, -0.030) * uWarm * warmHueMask;
+      vec3 twilightCobalt = vec3(-0.008, -0.002, 0.016) * uWarm * (1.0 - warmHueMask) * smoothstep(0.08, 0.65, l);
       float shadowMask = smoothstep(0.025, 0.24, l) * (1.0 - smoothstep(0.24, 0.60, l));
       float hiMask = smoothstep(0.42, 0.96, l) * (1.0 - 0.55 * smoothstep(0.92, 1.0, l));
       col += uShadows * shadowMask + hi * hiMask + twilightCobalt;
 
-      // 3. Controlled S-curve contrast (protects cockpit shadows < 0.04 and crisp white highlight cores > 0.95)
+      // 3. Controlled photographic S-curve contrast (protects dark cockpit instruments & highlight rolloff)
       vec3 sCurve = col * col * (3.0 - 2.0 * col);
       float curveMask = smoothstep(0.015, 0.08, l) * (1.0 - 0.35 * smoothstep(0.88, 1.0, l));
       col = mix(col, sCurve, uContrast * curveMask);
 
-      // 4. Natural vibrance: deepens sky cobalt & canyon ochre while letting AgX peaks desaturate cleanly to white
+      // 4. True-to-life photographic saturation (desaturates cleanly into white on AgX specular peaks)
       float l2 = dot(col, vec3(0.2126, 0.7152, 0.0722));
       float satBoost = mix(uSaturation, 1.0 + (uSaturation - 1.0) * 0.28, smoothstep(0.62, 0.96, l2));
       col = mix(vec3(l2), col, satBoost);
 
       // 5. Restrained cos^4 optical corner vignette
       vec2 d = vUv - 0.5;
-      col *= 1.0 - uVignette * smoothstep(0.30, 0.92, dot(d, d) * 2.0);
+      col *= 1.0 - uVignette * smoothstep(0.32, 0.94, dot(d, d) * 2.0);
 
-      // 6. Triangular-PDF IGN micro-dither (eliminates 8-bit sky gradient banding cleanly)
-      float tOff = fract(uTime * 0.6180339) * 64.0;
-      float n1 = ign(gl_FragCoord.xy + vec2(tOff, tOff * 1.37));
-      float n2 = ign(gl_FragCoord.xy + vec2(17.3 - tOff, 31.7 + tOff * 0.73));
-      col += ((n1 + n2) - 1.0) * uGrain * (0.55 + 0.45 * (1.0 - l2));
+      // 6. Dedicated 3-channel triangular-PDF IGN anti-banding dithering (Takram DitheringEffect equivalent)
+      //    plus subtle optional film micro-grain so AgX skies and light shafts have zero 8-bit contour bands.
+      float peak = max(col.r, max(col.g, col.b));
+      float ditherMask = smoothstep(0.001, 0.012, peak);
+      vec2 px = gl_FragCoord.xy;
+      vec3 d1 = vec3(ign(px), ign(px + vec2(17.0, 31.0)), ign(px + vec2(47.0, 11.0)));
+      vec3 d2 = vec3(ign(px + vec2(5.5, 13.5)), ign(px + vec2(29.5, 7.5)), ign(px + vec2(61.5, 23.5)));
+      vec3 triDither = (d1 + d2) - 1.0;
+      col += triDither * (1.0 / 255.0) * ditherMask;
+
+      if (uGrain > 0.00005) {
+        float tOff = fract(uTime * 0.6180339) * 64.0;
+        float g1 = ign(px + vec2(tOff, tOff * 1.37));
+        float g2 = ign(px + vec2(17.3 - tOff, 31.7 + tOff * 0.73));
+        col += ((g1 + g2) - 1.0) * uGrain * (0.55 + 0.45 * (1.0 - l2)) * ditherMask;
+      }
 
       gl_FragColor = vec4(mix(c.rgb, clamp(col, 0.0, 1.0), uAmount), c.a);
     }`,

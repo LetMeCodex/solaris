@@ -2,12 +2,13 @@ import * as THREE from 'three';
 import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 
 /**
- * Volumetric crepuscular sun shafts ("god rays") marched in linear HDR with Jorge Jimenez
- * Interleaved Gradient Noise (IGN) dithering and 9-tap tent smoothing.
+ * Hybrid 2D + 3D volumetric crepuscular sun shafts ("god rays") marched in linear HDR
+ * with Jorge Jimenez Interleaved Gradient Noise (IGN) dithering and 9-tap tent smoothing.
  *
- * Marches 64 radial taps from each half-res pixel toward the screen-space Sun, sampling open-sky
- * depth and HDR solar aureole radiance so mountain ridges, cumulus cloud canyons, and aircraft
- * hulls carve crisp diagonal golden beams with zero radial banding or milky sky washout.
+ * Marches 64 radial taps from each half-res pixel toward the screen-space Sun, sampling BOTH
+ * terrain/3D Tiles depth (`tDepth`) AND Takram volumetric cloud transmittance + 3D `shadowLength`
+ * (`shadowLengthSource` from `VolumetricCloudPass`), so cumulus clouds, mountain ridges, and
+ * aircraft hulls carve crisp golden beams through cloud gaps with zero milky sky washout.
  */
 
 const vert = /* glsl */ `
@@ -15,8 +16,11 @@ varying vec2 vUv;
 void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
 const frag = /* glsl */ `
+precision highp float;
 uniform sampler2D tDiffuse;
 uniform sampler2D tDepth;
+uniform sampler2D tShadowLength;
+uniform float uHasShadowLength;
 uniform vec2 uSun;
 uniform float uK;
 uniform vec3 uCol;
@@ -57,14 +61,18 @@ void main() {
     p += dir;
     if (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) break;
     float dVal = textureLod(tDepth, p, 0.0).x;
-    // Open sky OR very distant atmospheric horizon lets shafts stream cleanly between cloud towers
+    // Open sky OR very distant atmospheric horizon lets shafts stream cleanly between ridges
     float sky = smoothstep(0.999990, 0.999999, dVal);
+    // Volumetric cloud alpha occlusion: opaque cumulus cores block shafts, sunlit gaps & rims let beams pour through!
+    if (uHasShadowLength > 0.5) {
+      float cloudOpen = smoothstep(0.06, 0.58, textureLod(tShadowLength, p, 0.0).a);
+      sky *= cloudOpen;
+    }
     vec3 texel = textureLod(tDiffuse, p, 0.0).rgb;
     float l = dot(texel, vec3(0.2126, 0.7152, 0.0722));
     // Only true HDR solar core & bright cloud-edge silver linings feed the shafts (zero midtone veil)
     float excess = clamp(l - uThreshold, 0.0, 9.0);
-    // Soft knee near threshold so cumulus gaps sculpt crisp volumetric beams
-    float shaftEnergy = excess / (1.0 + excess * 0.18);
+    float shaftEnergy = excess / (1.0 + excess * 0.20);
     vec3 spectral = mix(shaftCol, clamp(texel / max(l, 1e-4), vec3(0.55), vec3(1.45)), 0.32);
     acc += spectral * (sky * shaftEnergy * decay);
     decay *= 0.968;
@@ -72,18 +80,42 @@ void main() {
 
   float r = length((vUv - uSun) * vec2(uAspect, 1.0));
   // Smooth Mie forward-scatter angular falloff: dramatic golden shafts near sun, zero haze away from sun
-  float radialFalloff = exp(-r * 2.15) * (0.45 + 0.55 * exp(-r * 0.85));
+  float radialFalloff = exp(-r * 2.25) * (0.45 + 0.55 * exp(-r * 0.90));
   vec3 rays = (acc / float(N)) * radialFalloff * uK;
-  gl_FragColor = vec4(max(rays, vec3(0.0)), 1.0);
+
+  // Fuse smoothly with 3D volumetric shadowLength field (R=shadowLenNorm, G=sunlitScatter, B=hazeTrans, A=cloudT):
+  // amplifies beams in sunlit 3D columns and carves dark shadow gaps under cumulus clouds with zero sky washout!
+  if (uHasShadowLength > 0.5) {
+    vec4 sl = textureLod(tShadowLength, vUv, 0.0);
+    float shadowLenNorm = clamp(sl.r, 0.0, 1.0);
+    float sunlitScatter = clamp(sl.g, 0.0, 1.0);
+    float hazeTrans = clamp(sl.b, 0.0, 1.0);
+    float cloudT = clamp(sl.a, 0.0, 1.0);
+
+    float litFrac = hazeTrans > 0.002 ? clamp(sunlitScatter / hazeTrans, 0.0, 1.0) : 1.0;
+    float shadowCut = 1.0 - 0.50 * smoothstep(0.03, 0.36, shadowLenNorm);
+    float volBeamMask = clamp((0.36 + 0.84 * litFrac) * shadowCut, 0.14, 1.15);
+    float volFusion = mix(1.0, volBeamMask, smoothstep(0.012, 0.09, hazeTrans));
+    rays *= volFusion * (0.44 + 0.56 * cloudT);
+  }
+
+  vec3 safeRays = vec3(
+    rays.r >= 0.0 ? rays.r : 0.0,
+    rays.g >= 0.0 ? rays.g : 0.0,
+    rays.b >= 0.0 ? rays.b : 0.0
+  );
+  gl_FragColor = vec4(safeRays, 1.0);
 }`;
 
 const addFrag = /* glsl */ `
+precision highp float;
 uniform sampler2D tDiffuse;
 uniform sampler2D tRays;
+uniform vec2 uRaysTexel;
 varying vec2 vUv;
 void main() {
   vec4 c = texture2D(tDiffuse, vUv);
-  vec2 px = 1.0 / max(vec2(textureSize(tRays, 0)), vec2(1.0));
+  vec2 px = uRaysTexel;
   // 9-tap tent filter melts IGN dither into silky, band-free crepuscular shafts
   vec3 r = texture2D(tRays, vUv).rgb * 0.25
          + (texture2D(tRays, vUv + vec2( px.x,  0.0 )).rgb
@@ -94,8 +126,17 @@ void main() {
           + texture2D(tRays, vUv + vec2(-px.x,  px.y)).rgb
           + texture2D(tRays, vUv + vec2( px.x, -px.y)).rgb
           + texture2D(tRays, vUv + vec2(-px.x, -px.y)).rgb) * 0.0625;
-  gl_FragColor = vec4(c.rgb + r, c.a);
+  gl_FragColor = vec4(c.rgb + max(r, vec3(0.0)), c.a);
 }`;
+
+function createFallbackShadowTex(): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 /** Records the scene's depth right after it is drawn (later passes read buffers without it). */
 export class DepthTapPass extends Pass {
@@ -113,8 +154,11 @@ export class DepthTapPass extends Pass {
 
 export class GodRaysPass extends Pass {
   public depthSource: () => THREE.Texture | null = () => null;
+  /** Optional 3D volumetric `shadowLength` texture source from `VolumetricCloudPass`. */
+  public shadowLengthSource: () => THREE.Texture | null = () => null;
   private quad: FullScreenQuad;
   private mat: THREE.ShaderMaterial;
+  private fallbackShadowTex: THREE.DataTexture;
   // Half-size depthless HDR buffer avoids read/write feedback against composer depth attachment
   private raysTarget = new THREE.WebGLRenderTarget(1, 1, {
     type: THREE.HalfFloatType,
@@ -130,10 +174,13 @@ export class GodRaysPass extends Pass {
     super();
     this.enabled = false;
     this.needsSwap = true;
+    this.fallbackShadowTex = createFallbackShadowTex();
     this.mat = new THREE.ShaderMaterial({
       uniforms: {
         tDiffuse: { value: null },
         tDepth: { value: null },
+        tShadowLength: { value: this.fallbackShadowTex },
+        uHasShadowLength: { value: 0 },
         uSun: { value: new THREE.Vector2(0.5, 0.5) },
         uK: { value: 0 },
         uCol: { value: new THREE.Color(1.0, 0.88, 0.68) },
@@ -149,7 +196,11 @@ export class GodRaysPass extends Pass {
     });
     this.quad = new FullScreenQuad(this.mat);
     this.addMat = new THREE.ShaderMaterial({
-      uniforms: { tDiffuse: { value: null }, tRays: { value: this.raysTarget.texture } },
+      uniforms: {
+        tDiffuse: { value: null },
+        tRays: { value: this.raysTarget.texture },
+        uRaysTexel: { value: new THREE.Vector2(1, 1) },
+      },
       vertexShader: vert,
       fragmentShader: addFrag,
       depthTest: false,
@@ -159,25 +210,32 @@ export class GodRaysPass extends Pass {
   }
 
   public setSize(width: number, height: number): void {
-    this.raysTarget.setSize(Math.max(1, Math.round(width / 2)), Math.max(1, Math.round(height / 2)));
+    const rw = Math.max(1, Math.round(width / 2));
+    const rh = Math.max(1, Math.round(height / 2));
+    this.raysTarget.setSize(rw, rh);
+    this.addMat.uniforms.uRaysTexel.value.set(1 / rw, 1 / rh);
   }
 
   /** The Sun in scene NDC (-1..1), its strength (0 off), the frame's aspect, and optional sunset warmth (0..1). */
   public set(ndcX: number, ndcY: number, k: number, aspect: number, warm = 0): void {
     this.mat.uniforms.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5);
     const w = THREE.MathUtils.clamp(warm, 0, 1);
-    // Stronger, warmer crepuscular shafts during golden hour; restrained clarity at high noon
-    this.mat.uniforms.uK.value = Math.max(0, k) * THREE.MathUtils.lerp(0.22, 0.42, w);
-    this.mat.uniforms.uThreshold.value = THREE.MathUtils.lerp(2.2, 1.35, w);
+    // Stronger, warmer crepuscular shafts during golden hour; restrained clarity at high noon (zero washout)
+    this.mat.uniforms.uK.value = Math.max(0, k) * THREE.MathUtils.lerp(0.20, 0.38, w);
+    this.mat.uniforms.uThreshold.value = THREE.MathUtils.lerp(2.25, 1.40, w);
     this.mat.uniforms.uWarm.value = w;
     this.mat.uniforms.uAspect.value = Math.max(0.25, aspect);
   }
 
   public render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {
     this.frameIndex = (this.frameIndex + 1) % 64;
-    this.mat.uniforms.uFramePhase.value = this.frameIndex;
-    this.mat.uniforms.tDiffuse.value = readBuffer.texture;
-    this.mat.uniforms.tDepth.value = this.depthSource() ?? readBuffer.depthTexture;
+    const u = this.mat.uniforms;
+    u.uFramePhase.value = this.frameIndex;
+    u.tDiffuse.value = readBuffer.texture;
+    u.tDepth.value = this.depthSource() ?? readBuffer.depthTexture;
+    const slTex = this.shadowLengthSource();
+    u.tShadowLength.value = slTex ?? this.fallbackShadowTex;
+    u.uHasShadowLength.value = slTex ? 1 : 0;
     renderer.setRenderTarget(this.raysTarget);
     this.quad.render(renderer);
     this.addMat.uniforms.tDiffuse.value = readBuffer.texture;
@@ -191,5 +249,6 @@ export class GodRaysPass extends Pass {
     this.addMat.dispose();
     this.addQuad.dispose();
     this.raysTarget.dispose();
+    this.fallbackShadowTex.dispose();
   }
 }

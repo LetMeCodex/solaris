@@ -193,7 +193,7 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
   vec3 sunCol = mix(vec3(1.0, 0.70, 0.50), uSunTint, smoothstep(0.02, 0.32, sunUp));
   // Night: deep midnight-velvet silhouettes + moonlight (eliminates bright-grey-ground vs black-sky
   // horizon stripe and lets glowing amber city arteries & fjord aurora reflections pop dramatically!)
-  vec3 light = mix(vec3(0.018, 0.025, 0.044) + uMoonLight * 0.75 * smoothstep(-0.04, 0.2, dot(upW, uMoonDir)), sunCol, day);
+  vec3 nightFill = vec3(0.018, 0.025, 0.044) + uMoonLight * 0.75 * smoothstep(-0.04, 0.2, dot(upW, uMoonDir));
   float lum = dot(photo, vec3(0.2126, 0.7152, 0.0722));
 
   // --- Seasons
@@ -340,12 +340,34 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
   }
   #endif
 
-  vec3 col = photo * mix(light, vec3(1.0), uDaylight);
+  // --- Moving Soft-Penumbra Cloud-to-Ground Shadows (evaluated once, shared by buildings, terrain & rivers/water)
+  float cloudShadowCov = 0.0;
+  float cloudStratusS = uCloudStratus;
+  if ((uVolCloudShadowOn > 0.5 || uCloudOn > 0.5) && day > 0.01 && uDaylight < 0.5) {
+    if (uVolCloudShadowOn > 0.5) {
+      cloudShadowCov = volumetricCloudShadow(rel * uKmPerUnit, sunDir, max(hKm, 0.0));
+      cloudStratusS = uVolCloudAlt.z;
+    } else {
+      vec3 qk = uCloudRot * (rel * uKmPerUnit);
+      vec3 sl = uCloudRot * sunDir;
+      float hMid = 0.5 * (uCloudBase + uCloudTop);
+      float upK = max(dot(normalize(qk), sl), 0.08);
+      vec3 qc = qk + sl * (max(hMid - hKm, 0.0) / upK);
+      qc.xz += uCloudWind;
+      cloudShadowCov = smoothstep(0.05, 0.6, clCoverage(qc));
+    }
+  }
+  // Direct sunlight transmittance through volumetric clouds (deep cumulus cores block ~74-84% of
+  // direct sun while leaving sky hemisphere fill intact -> unmistakable ~58-70% Tokyo/London shadows!)
+  float cloudShadeStrength = mix(0.74, 0.84, cloudStratusS);
+  float cloudTrans = clamp(1.0 - cloudShadowCov * cloudShadeStrength * day, 0.14, 1.0);
 
-  // Relief from the real Sun: the photographs carry midday light from above, so on their own every
-  // face looks lit. With a low Sun the faces turned to it glow and the rest fall into shade (a
-  // building or a wood seen against the light becomes a silhouette); by day only a little, to give
-  // the buildings their shape
+  vec3 col = photo;
+
+  // --- Takram Bruneton Sun Irradiance + Sky Hemisphere Irradiance Split on Reconstructed Normals:
+  // Reconstructed world normals (dFdx/dFdy) separate direct warm directional sunlight (modulated
+  // by cloudTrans) from cool sky hemisphere fill (0.45 + 0.55 * dot(nF, upW)) so buildings, bridges
+  // and mountain slopes pop with crisp Manhattan/London/Fuji 3D relief and ZERO neon-blue washout.
   {
     vec3 nF = fN * sign(dot(fN, cameraPosition - vPhotoWorld) + 1e-9);
     // Near the eye, nearly level ground is lit as level: there the mesh's facets are its small
@@ -361,6 +383,7 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     // sharpens sunlit crags, canyon fissures & wind-scoured ridges with zero distant shimmer!
     float rockDistFade = 1.0 - smoothstep(14.0, 95.0, pxW);
     float slopeMask = (1.0 - smoothstep(0.45, 0.94, flatness)) * (1.0 - water) * rockDistFade;
+    float strataMod = 1.0;
     if (slopeMask > 0.02 && uDaylight < 0.5) {
       vec3 kmP = loc * 6378.137;
       vec2 rockUv = kmP.xz * 22.0 + vec2(kmP.y * 30.0, -kmP.y * 16.0);
@@ -372,57 +395,46 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
       vec3 tU = normalize(cross(tRef, nF));
       vec3 tV = cross(nF, tU);
       nF = normalize(nF + (tU * rx + tV * ry) * 1.60 * slopeMask);
-      // Crisp micro-crevice darkening & granite/canyon strata contrast
-      float strata = 0.80 + 0.40 * r0;
-      col *= mix(1.0, strata, slopeMask * 0.62);
+      strataMod = mix(1.0, 0.80 + 0.40 * r0, slopeMask * 0.62);
     }
 
     float facing = dot(nF, sunDir);
-    float lowSun = 1.0 - smoothstep(0.05, 0.42, sunUp);
-    // Natural photographic sun-vs-shadow canyon & alpine relief:
-    // sunlit sandstone/granite faces stay warm terracotta while shaded cliffs hold neutral-cool shadow (never neon blue!)
-    float relief = 0.44 * day * (1.0 - uDaylight);
-    vec3 shadowCool = vec3(0.56, 0.60, 0.68);
-    vec3 sunlitWarm = vec3(1.20, 1.14, 1.05);
-    vec3 dirGrade = mix(shadowCool, sunlitWarm, smoothstep(-0.18, 0.54, facing));
-    col *= mix(vec3(1.0), dirGrade, relief * (1.0 - lowSun * 0.52));
-    // With a low Sun the light is two lights: the Sun's, warm coral-amber (alpenglow on snow &
-    // rock faces like Mt. Fuji & Uluru), and the sky's cool cobalt blue in shaded valleys.
-    float lit = smoothstep(-0.12, 0.38, facing);
-    vec3 skyShade = mix(vec3(0.20, 0.28, 0.52), vec3(0.38, 0.46, 0.64), smoothstep(0.0, 0.4, sunUp)) * 0.82;
-    vec3 alpenglowTint = mix(sunCol * 1.32, vec3(1.24, 0.54, 0.38), smoothstep(0.10, -0.01, sunUp) * (0.45 + 0.55 * snow));
-    vec3 golden = mix(skyShade, alpenglowTint + skyShade * 0.24, lit) / max(sunCol, vec3(0.05));
-    col *= mix(vec3(1.0), golden, lowSun * day * (1.0 - uDaylight) * 0.90);
-    // Crisp snow crystal micro-glint under direct sunlight
+    float lowSun = 1.0 - smoothstep(0.05, 0.44, sunUp);
+    float upHem = clamp(dot(nF, upW), 0.0, 1.0);
+    float skyHemi = 0.45 + 0.55 * upHem;
+
+    // Physical architectural Lambert response calibrated for Google 3D Tiles:
+    // Sun-facing skyscrapers & ridges glow warm while opposite faces rest in cool sky-lit shadow.
+    float horzRef = max(sunUp, 0.26);
+    float facadeRelief = clamp(max(facing, 0.0) / mix(horzRef, 0.68, 0.45), 0.0, 1.46);
+    float directMask = mix(smoothstep(-0.10, 0.62, facing), facadeRelief, 0.62 + 0.28 * lowSun);
+
+    // Bruneton direct sun irradiance vs cool sky hemisphere irradiance (zero neon-blue wash!)
+    vec3 alpenglowSun = mix(sunCol * 1.22, vec3(1.26, 0.56, 0.38), smoothstep(0.10, -0.01, sunUp) * (0.42 + 0.58 * snow));
+    vec3 directSunCol = mix(uSunTint, alpenglowSun, lowSun);
+    vec3 skyIrrDay = vec3(0.76, 0.84, 0.96);
+    vec3 skyIrrLow = vec3(0.50, 0.60, 0.82);
+    vec3 skyIrrTwi = vec3(0.26, 0.36, 0.62);
+    vec3 skyIrrCol = mix(mix(skyIrrTwi, skyIrrLow, smoothstep(-0.04, 0.08, sunUp)), skyIrrDay, smoothstep(0.06, 0.38, sunUp));
+
+    float directShare = mix(0.72, 0.88, lowSun);
+    vec3 sunIrr = directSunCol * (directMask * directShare * cloudTrans);
+    // Sky hemisphere fill + subtle urban/terrain multi-bounce on vertical shadowed walls
+    vec3 skyIrr = skyIrrCol * (skyHemi * 0.40 * mix(0.84, 1.0, cloudTrans));
+    vec3 bounceIrr = (directSunCol * 0.11 + skyIrrCol * 0.09) * (1.0 - upHem) * mix(0.40, 1.0, cloudTrans);
+    vec3 dayIrr = sunIrr + skyIrr + bounceIrr;
+
+    vec3 finalLight = mix(nightFill, dayIrr, day);
+    col = photo * mix(finalLight, vec3(1.0), uDaylight) * strataMod;
+
+    // Crisp snow crystal micro-glint under direct unshadowed sunlight
     if (snow > 0.05 && day > 0.05) {
+      float litSnow = smoothstep(-0.08, 0.38, facing) * cloudTrans;
       vec3 toEyeS = normalize(cameraPosition - vPhotoWorld);
       vec3 halfS = normalize(toEyeS + sunDir);
-      float snowSparkle = pow(max(dot(nF, halfS), 0.0), 48.0) * snow * lit * day * (1.0 - uDaylight);
-      col += sunCol * snowSparkle * 0.28;
+      float snowSparkle = pow(max(dot(nF, halfS), 0.0), 48.0) * snow * litSnow * day * (1.0 - uDaylight);
+      col += directSunCol * snowSparkle * 0.28;
     }
-  }
-
-  // --- Cloud-to-Ground Shadows: pixel-matched 3D volumetric cloud transmittance projected along
-  // the real Sun ray onto canyons, mesas, lakes & oceans with cool sapphire-slate sky shadow fill!
-  if ((uVolCloudShadowOn > 0.5 || uCloudOn > 0.5) && day > 0.01 && uDaylight < 0.5) {
-    float cov = 0.0;
-    float stratusS = uCloudStratus;
-    if (uVolCloudShadowOn > 0.5) {
-      cov = volumetricCloudShadow(rel * uKmPerUnit, sunDir, max(hKm, 0.0));
-      stratusS = uVolCloudAlt.z;
-    } else {
-      vec3 qk = uCloudRot * (rel * uKmPerUnit);
-      vec3 sl = uCloudRot * sunDir;
-      float hMid = 0.5 * (uCloudBase + uCloudTop);
-      float upK = max(dot(normalize(qk), sl), 0.08);
-      vec3 qc = qk + sl * (max(hMid - hKm, 0.0) / upK);
-      qc.xz += uCloudWind;
-      cov = smoothstep(0.05, 0.6, clCoverage(qc));
-    }
-    float shade = cov * mix(0.44, 0.60, stratusS) * day;
-    // Natural photographic cloud shadows (gentle cool sky fill, never washing landmarks blue!)
-    vec3 cloudShadowTint = mix(vec3(0.46, 0.50, 0.58), vec3(0.52, 0.56, 0.64), smoothstep(0.05, 0.35, sunUp));
-    col *= mix(vec3(1.0), cloudShadowTint, shade);
   }
 
   // --- The planted trees' shadows (soft: five taps of the forest's depth seen from the Sun)
@@ -466,10 +478,15 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     // Exact Schlick Fresnel (F0 = 0.02 for liquid water)
     float fres = 0.02 + 0.98 * pow(1.0 - NdV, 5.0);
 
-    // Natural deep navy-sapphire ocean & lake absorption (blended cleanly with photo color — never neon cyan!)
+    // Natural deep navy-sapphire ocean & lake absorption modulated by overhead cloud shadows
+    float waterSunVis = mix(1.0, cloudTrans, day * (1.0 - uDaylight));
     vec3 deepBody = mix(vec3(0.016, 0.072, 0.165), vec3(0.020, 0.095, 0.205), inlandLake);
-    vec3 waterBody = mix(deepBody * (0.18 + 0.84 * day), col * vec3(0.75, 0.92, 1.10), mix(0.35, 0.45, inlandLake));
-    float crestSun = pow(max(dot(-V, sunDir), 0.0), 3.0) * smoothstep(0.35, 0.94, wv.z) * day;
+    vec3 waterBody = mix(
+      deepBody * (0.18 + 0.84 * day * mix(0.38, 1.0, waterSunVis)),
+      col * vec3(0.75, 0.92, 1.10),
+      mix(0.35, 0.45, inlandLake)
+    );
+    float crestSun = pow(max(dot(-V, sunDir), 0.0), 3.0) * smoothstep(0.35, 0.94, wv.z) * day * waterSunVis;
     vec3 sssEmerald = vec3(0.022, 0.30, 0.28) * crestSun * (1.0 - fres);
 
     // Dual-lobe GGX microfacet sun glint with Toksvig pixel-footprint anti-aliasing
@@ -488,10 +505,20 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
                    + (aW2 / (3.14159265 * max(dW * dW, 1e-5))) * 0.15;
     float broadSheen = pow(ndh, 24.0) * 0.18;
 
-    vec3 reflSky = skyCol * (0.30 + 0.76 * day) + auroraReflect * 0.95;
-    float reflMix = clamp(max(fres * 1.05, inlandLake * 0.10 * day), 0.0, 0.96);
+    // Live Moving Overhead Cloud & Sky Reflections on Rivers, Lakes & Oceans (Schlick Fresnel)
+    vec3 reflDir = reflect(-V, N);
+    float reflUp = clamp(dot(reflDir, upW), 0.0, 1.0);
+    vec3 reflSkyGrad = mix(apSky(sunUp) * 1.06, skyCol * 0.90, smoothstep(0.06, 0.68, reflUp));
+    vec3 reflSky = reflSkyGrad * (0.30 + 0.76 * day) + auroraReflect * 0.95;
+    if (uVolCloudShadowOn > 0.5 && uDaylight < 0.5) {
+      vec4 cloudRefl = sampleSkyCloudReflection(rel * uKmPerUnit, reflDir, sunDir, max(hKm, 0.0));
+      reflSky = mix(reflSky, cloudRefl.rgb, cloudRefl.a * smoothstep(-0.08, 0.10, sunUp));
+    }
+    // Moving cloud shadow visibly darkens river/ocean surface while suppressing direct sun glint
+    reflSky *= mix(0.68, 1.0, waterSunVis);
+    float reflMix = clamp(max(fres * 1.05, inlandLake * 0.14 * day), 0.0, 0.96);
     vec3 wcol = mix(waterBody + sssEmerald, reflSky, reflMix);
-    wcol += sunCol * (ggxGlint * mix(0.30, 1.0, fres) + broadSheen) * day * (1.0 - snow);
+    wcol += sunCol * (ggxGlint * mix(0.30, 1.0, fres) + broadSheen) * day * (1.0 - snow) * waterSunVis;
 
     // The Moon's GGX path of light on water
     vec3 hMoonRaw = V + uMoonDir;
@@ -508,7 +535,7 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
     float NdVw = clamp(dot(upW, V), 0.0, 1.0);
     float fresW = (0.04 + 0.85 * pow(1.0 - NdVw, 4.2)) * wetSurface;
     vec3 Hw = normalize(V + sunDir);
-    float wetSpec = pow(max(dot(upW, Hw), 0.0), 96.0) * wetSurface * day * 0.75;
+    float wetSpec = pow(max(dot(upW, Hw), 0.0), 96.0) * wetSurface * day * 0.75 * cloudTrans;
     col = mix(col, skyCol * (0.28 + 0.55 * day) + auroraReflect * 0.4, fresW * 0.48);
     col += sunCol * wetSpec;
   }
@@ -1251,7 +1278,7 @@ export class PhotorealEarth {
     // 3D tiles are solid opaque photogrammetry meshes; must be opaque with depth write
     mat.transparent = false;
     mat.depthWrite = true;
-    mat.customProgramCacheKey = () => 'solaris-photoreal-earth-v3';
+    mat.customProgramCacheKey = () => 'solaris-photoreal-earth-v4';
     const centre = this.earthCentre;
     const tint = this.sunTint;
     const daylight = this.daylight;
