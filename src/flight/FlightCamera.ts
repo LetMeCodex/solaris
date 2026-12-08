@@ -1,66 +1,57 @@
 import * as THREE from 'three';
-import type { JetAirframeId, JetHeadOffset, JetView } from './JetTelemetry';
+import type { JetHeadOffset, JetView } from './JetTelemetry';
 import { PilotHeadMotion, type PilotHeadPose } from './PilotHeadMotion';
 import {
   computeRectangularLensParams,
   loadSavedFlightLensStyle,
   saveFlightLensStyle,
   solvePreWarpFovDeg,
-  warpSceneNdcToOutputNdc,
   type FlightLensStyle,
   type GoProLensMode,
   type LensModeWeights,
   type RectangularLensParams,
 } from './LensOptics';
+import {
+  createChaseFramingState,
+  defaultAirframeEnvelope,
+  resetChaseFramingState,
+  shiftChaseFramingOriginAndSpin,
+  solveChaseCameraFrame,
+  type AirframeEnvelope,
+  type ChaseFramingMetrics,
+  type ChaseFramingState,
+  type ChaseSolveContext,
+  type HudSafeRect,
+} from './ChaseFraming';
+import {
+  FlybyDirector,
+  type FlybySituation,
+  type FlybyUpdateContext,
+} from './FlybyDirector';
+import {
+  CameraTransitionBlender,
+  type TransitionBeginInput,
+  type TransitionFrameInput,
+  type TransitionFrameOutput,
+  type TransitionWeights,
+} from './CameraTransitions';
 
 export type { FlightLensStyle, GoProLensMode, RectangularLensParams } from './LensOptics';
+export {
+  buildAirframeEnvelope,
+  defaultAirframeEnvelope,
+  evaluateChaseEnvelopeProjection,
+  type AirframeEnvelope,
+  type ChaseFramingMetrics,
+  type HudSafeRect,
+} from './ChaseFraming';
+export type { FlybySituation } from './FlybyDirector';
+export type { TransitionKind } from './CameraTransitions';
+
 export type GoProRollMode = 'fpv' | 'horizon-lock';
-export type FlybySituation =
-  | 'low-pass'
-  | 'canyon-turn'
-  | 'roll-stunt'
-  | 'cobra-high-aoa'
-  | 'vertical-climb'
-  | 'space-limb';
 
 export const GOPRO_LENS_ORDER: readonly GoProLensMode[] = ['superview', 'wide', 'linear'];
 export const FLIGHT_LENS_STYLE_ORDER: readonly FlightLensStyle[] = ['wide', 'subtle', 'linear'];
-
-/** Normalized `[0..1]` screen-space exclusion box (top-left origin: `y0=0` top, `y1=1` bottom). */
-export interface HudSafeRect {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-}
-
-/** Precomputed solid airframe hull sample geometry in jet local frame (`-Z` nose, `+Y` up, `+X` right). */
-export interface AirframeEnvelope {
-  airframeId: JetAirframeId;
-  lengthM: number;
-  spanM: number;
-  heightM: number;
-  boxMin: readonly [number, number, number];
-  boxMax: readonly [number, number, number];
-  centerLocal: readonly [number, number, number];
-  samplePointsLocal: ReadonlyArray<readonly [number, number, number]>;
-  gearPointsLocal: ReadonlyArray<readonly [number, number, number]>;
-}
-
-/** Screen-space projection diagnostics of the solid airframe envelope. */
-export interface ChaseFramingMetrics {
-  minSx: number;
-  maxSx: number;
-  minSy: number;
-  maxSy: number;
-  widthFrac: number;
-  heightFrac: number;
-  centerSy: number;
-  bottomClearanceFrac: number;
-  topClearanceFrac: number;
-  hudOverlap: number;
-  behindCamera: boolean;
-}
 
 export interface EffectiveCameraState {
   view: JetView;
@@ -157,219 +148,6 @@ export interface FlightCameraUpdateContext {
   landingActive: boolean;
 }
 
-/** Build a zero-allocation cached solid airframe envelope from measured `Box3` bounds & anchors. */
-export function buildAirframeEnvelope(opts: {
-  airframeId: JetAirframeId;
-  lengthM: number;
-  boxMin: readonly [number, number, number];
-  boxMax: readonly [number, number, number];
-  wingtips: readonly [readonly [number, number, number], readonly [number, number, number]];
-  finTips: ReadonlyArray<readonly [number, number, number]>;
-  nozzles: ReadonlyArray<readonly [number, number, number]>;
-  tailLight: readonly [number, number, number];
-  wheelAnchors?: ReadonlyArray<readonly [number, number, number]>;
-}): AirframeEnvelope {
-  const len = Math.max(6, opts.lengthM);
-  const wL = opts.wingtips[0];
-  const wR = opts.wingtips[1];
-  const minX = Math.min(opts.boxMin[0], wL[0], wR[0]);
-  const maxX = Math.max(opts.boxMax[0], wL[0], wR[0]);
-  let minY = opts.boxMin[1];
-  let maxY = opts.boxMax[1];
-  let minZ = opts.boxMin[2];
-  let maxZ = Math.max(opts.boxMax[2], opts.tailLight[2]);
-
-  for (const f of opts.finTips) {
-    maxY = Math.max(maxY, f[1]);
-    maxZ = Math.max(maxZ, f[2]);
-  }
-  for (const n of opts.nozzles) {
-    minY = Math.min(minY, n[1] - 0.35);
-    maxZ = Math.max(maxZ, n[2] + 0.3);
-  }
-  minZ = Math.min(minZ, -0.45 * len);
-  const spanM = Math.max(4, maxX - minX);
-  const heightM = Math.max(1.8, maxY - minY);
-  const cy = 0.5 * (minY + maxY);
-  const cz = 0.5 * (minZ + maxZ);
-
-  const fin0 = opts.finTips[0] ?? ([0, maxY, maxZ * 0.72] as const);
-  const fin1 = opts.finTips[1] ?? fin0;
-  const noz0 = opts.nozzles[0] ?? ([-0.6, minY * 0.5, maxZ * 0.9] as const);
-  const noz1 = opts.nozzles[opts.nozzles.length - 1] ?? noz0;
-  const stabX = Math.max(spanM * 0.27, Math.abs(noz0[0]) + 1.4);
-  const stabZ = Math.min(maxZ * 0.92, Math.max(wL[2], noz0[2]) + 0.5);
-
-  // 14 solid key points + trailing/leading edge checks: nose, wingtips, tailplanes, fin tips, nozzles, sting, crown, belly
-  const samplePointsLocal: Array<readonly [number, number, number]> = [
-    [0, THREE.MathUtils.clamp(cy, -0.25, 0.25), minZ],
-    [minX, wL[1], wL[2]],
-    [maxX, wR[1], wR[2]],
-    [-stabX, noz0[1] * 0.4, stabZ],
-    [stabX, noz1[1] * 0.4, stabZ],
-    [fin0[0], fin0[1], fin0[2]],
-    [fin1[0], fin1[1], fin1[2]],
-    [noz0[0], Math.min(minY, noz0[1] - 0.35), Math.max(noz0[2] + 0.2, maxZ * 0.92)],
-    [noz1[0], Math.min(minY, noz1[1] - 0.35), Math.max(noz1[2] + 0.2, maxZ * 0.92)],
-    [opts.tailLight[0], Math.min(opts.tailLight[1], cy), maxZ],
-    [0, Math.max(maxY * 0.48, 1.35), minZ * 0.34],
-    [0, minY, cz * 0.25],
-    [minX * 0.52, wL[1] - 0.15, 0.5 * (wL[2] + stabZ)],
-    [maxX * 0.52, wR[1] - 0.15, 0.5 * (wR[2] + stabZ)],
-  ];
-
-  const gearPointsLocal = opts.wheelAnchors ? opts.wheelAnchors.map((w) => [w[0], w[1], w[2]] as const) : [];
-
-  return {
-    airframeId: opts.airframeId,
-    lengthM: len,
-    spanM,
-    heightM,
-    boxMin: [minX, minY, minZ],
-    boxMax: [maxX, maxY, maxZ],
-    centerLocal: [0, cy, cz],
-    samplePointsLocal,
-    gearPointsLocal,
-  };
-}
-
-const FALLBACK_SU30_ENVELOPE = buildAirframeEnvelope({
-  airframeId: 'su30',
-  lengthM: 22.6,
-  boxMin: [-7.5, -1.75, -12.6],
-  boxMax: [7.5, 3.85, 9.5],
-  wingtips: [[-7.4, -0.11, 2.32], [7.4, -0.11, 2.32]],
-  finTips: [[-2.15, 3.8, 6.2], [2.15, 3.8, 6.2]],
-  nozzles: [[-1.2, -0.51, 6.84], [1.2, -0.51, 6.84]],
-  tailLight: [0, 0.3, 8.75],
-  wheelAnchors: [[0, -2.25, -7.65], [-2.05, -2.25, 0.85], [2.05, -2.25, 0.85]],
-});
-
-const FALLBACK_GRIPEN_ENVELOPE = buildAirframeEnvelope({
-  airframeId: 'gripen',
-  lengthM: 14.1,
-  boxMin: [-4.15, -1.25, -8.2],
-  boxMax: [4.15, 2.52, 5.7],
-  wingtips: [[-4.01, -0.19, 2.61], [4.01, -0.19, 2.61]],
-  finTips: [[-0.05, 2.47, 4.57], [0.05, 2.47, 4.57]],
-  nozzles: [[0, 0, 5.46]],
-  tailLight: [0, 2.05, 4.94],
-  wheelAnchors: [[0, -1.55, -4.35], [-1.35, -1.55, 0.85], [1.35, -1.55, 0.85]],
-});
-
-const FALLBACK_KESTREL_ENVELOPE = buildAirframeEnvelope({
-  airframeId: 'kestrel',
-  lengthM: 14.0,
-  boxMin: [-5.5, -1.1, -7.6],
-  boxMax: [5.5, 2.4, 8.6],
-  wingtips: [[-5.45, -0.02, 4.4], [5.45, -0.02, 4.4]],
-  finTips: [[-1.1, 2.2, 6.4], [1.1, 2.2, 6.4]],
-  nozzles: [[-0.56, 0, 8.2], [0.56, 0, 8.2]],
-  tailLight: [0, 0.25, 8.5],
-  wheelAnchors: [[0, -1.62, -4.4], [-1.55, -1.62, 1.35], [1.55, -1.62, 1.35]],
-});
-
-/** Deterministic fallback envelope when a GLB airframe is still streaming or running headless unit tests. */
-export function defaultAirframeEnvelope(airframeId: JetAirframeId = 'kestrel', lengthFallback = 14): AirframeEnvelope {
-  if (airframeId === 'su30') return FALLBACK_SU30_ENVELOPE;
-  if (airframeId === 'gripen') return FALLBACK_GRIPEN_ENVELOPE;
-  if (Math.abs(lengthFallback - 14) < 1) return FALLBACK_KESTREL_ENVELOPE;
-  const s = Math.max(0.5, lengthFallback / 14);
-  return buildAirframeEnvelope({
-    airframeId,
-    lengthM: lengthFallback,
-    boxMin: [-5.5 * s, -1.1 * s, -7.6 * s],
-    boxMax: [5.5 * s, 2.4 * s, 8.6 * s],
-    wingtips: [[-5.45 * s, -0.02 * s, 4.4 * s], [5.45 * s, -0.02 * s, 4.4 * s]],
-    finTips: [[-1.1 * s, 2.2 * s, 6.4 * s], [1.1 * s, 2.2 * s, 6.4 * s]],
-    nozzles: [[-0.56 * s, 0, 8.2 * s], [0.56 * s, 0, 8.2 * s]],
-    tailLight: [0, 0.25 * s, 8.5 * s],
-  });
-}
-
-/**
- * Zero-allocation evaluator projecting the solid airframe envelope through `camLocalQuat` & `lens`
- * into output screen space `sx ∈ [0..1] (L..R), sy ∈ [0..1] (T..B)`.
- */
-export function evaluateChaseEnvelopeProjection(params: {
-  envelope: AirframeEnvelope;
-  gearDown: boolean;
-  camLocalPos: THREE.Vector3;
-  camLocalInvQuat: THREE.Quaternion;
-  preWarpFovDeg: number;
-  aspect: number;
-  lensK1: number;
-  lensK2: number;
-  hudExclusions?: readonly HudSafeRect[];
-  out: ChaseFramingMetrics;
-  scratchVec?: THREE.Vector3;
-  scratchPair?: [number, number];
-}): ChaseFramingMetrics {
-  const { envelope, gearDown, camLocalPos, camLocalInvQuat, preWarpFovDeg, aspect, lensK1, lensK2, hudExclusions, out } = params;
-  const safeAspect = Math.max(0.25, aspect);
-  const tanHalf = Math.tan(THREE.MathUtils.degToRad(THREE.MathUtils.clamp(preWarpFovDeg, 10, 160) * 0.5));
-  const v = params.scratchVec ?? new THREE.Vector3();
-  const ndcOut = params.scratchPair ?? [0, 0];
-
-  let minSx = 2;
-  let maxSx = -1;
-  let minSy = 2;
-  let maxSy = -1;
-  let hudOverlap = 0;
-  let behindCamera = false;
-
-  const inspectList = (pts: ReadonlyArray<readonly [number, number, number]>): void => {
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i];
-      v.set(p[0] - camLocalPos.x, p[1] - camLocalPos.y, p[2] - camLocalPos.z).applyQuaternion(camLocalInvQuat);
-      const zDepth = -v.z;
-      if (zDepth <= 0.4) {
-        behindCamera = true;
-      }
-      const safeZ = Math.max(0.4, zDepth);
-      const sceneX = v.x / (safeZ * tanHalf * safeAspect);
-      const sceneY = v.y / (safeZ * tanHalf);
-      warpSceneNdcToOutputNdc(sceneX, sceneY, safeAspect, lensK1, lensK2, ndcOut);
-      const sx = 0.5 + 0.5 * ndcOut[0];
-      const sy = 0.5 - 0.5 * ndcOut[1];
-      if (sx < minSx) minSx = sx;
-      if (sx > maxSx) maxSx = sx;
-      if (sy < minSy) minSy = sy;
-      if (sy > maxSy) maxSy = sy;
-
-      if (hudExclusions && hudExclusions.length > 0) {
-        for (let h = 0; h < hudExclusions.length; h++) {
-          const box = hudExclusions[h];
-          const pad = 0.014;
-          if (sx > box.x0 - pad && sx < box.x1 + pad && sy > box.y0 - pad && sy < box.y1 + pad) {
-            const dx = Math.min(sx - (box.x0 - pad), box.x1 + pad - sx);
-            const dy = sy - (box.y0 - pad);
-            hudOverlap = Math.max(hudOverlap, Math.min(dx, dy));
-          }
-        }
-      }
-    }
-  };
-
-  inspectList(envelope.samplePointsLocal);
-  if (gearDown && envelope.gearPointsLocal.length > 0) {
-    inspectList(envelope.gearPointsLocal);
-  }
-
-  out.minSx = minSx;
-  out.maxSx = maxSx;
-  out.minSy = minSy;
-  out.maxSy = maxSy;
-  out.widthFrac = Math.max(0, maxSx - minSx);
-  out.heightFrac = Math.max(0, maxSy - minSy);
-  out.centerSy = 0.5 * (minSy + maxSy);
-  out.bottomClearanceFrac = 1 - maxSy;
-  out.topClearanceFrac = minSy;
-  out.hudOverlap = hudOverlap;
-  out.behindCamera = behindCamera;
-  return out;
-}
-
 /** Smooth quintic Hermite S-curve with zero 1st & 2nd derivatives at endpoints. */
 export function quinticEase(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
@@ -403,6 +181,29 @@ export function stepCriticallyDamped(
   const nextVel = (velocity - omega * temp) * exp;
   const nextVal = target + (change + temp) * exp;
   return [nextVal, nextVel];
+}
+
+function stepSpringInto(
+  current: number,
+  velocity: number,
+  target: number,
+  smoothTimeSec: number,
+  dt: number,
+  out: [number, number],
+): void {
+  if (dt <= 0) {
+    out[0] = current;
+    out[1] = velocity;
+    return;
+  }
+  const tau = Math.max(1e-4, smoothTimeSec);
+  const omega = 2.0 / tau;
+  const x = omega * dt;
+  const exp = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const change = current - target;
+  const temp = (velocity + omega * change) * dt;
+  out[1] = (velocity - omega * temp) * exp;
+  out[0] = target + (change + temp) * exp;
 }
 
 /** Interpolate vertical FOV angles in focal / tan(FOV/2) space so linear scale feels consistent. */
@@ -511,42 +312,7 @@ export function computeContinuousTangentBasis(
   outEast.crossVectors(outNorth, planetUp).normalize();
 }
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-interface TransitionSnapshot {
-  fromFlybyWeight: number;
-  toView: JetView;
-  elapsedSec: number;
-  durationSec: number;
-  aircraftRelative: boolean;
-  canopyShoulderSign: number;
-  isCanopyEnter: boolean;
-  isCanopyExit: boolean;
-  isRadialApproach: boolean;
-  fromLocalPos: THREE.Vector3;
-  fromLocalVel: THREE.Vector3;
-  fromLocalQuat: THREE.Quaternion;
-  fromOffset: THREE.Vector3;
-  fromOffsetVel: THREE.Vector3;
-  fromWorldQuat: THREE.Quaternion;
-  fromPreWarpFov: number;
-  fromDisplayedFov: number;
-  fromFovVel: number;
-  fromLensK1: number;
-  fromLensK2: number;
-  fromInteriorWeight: number;
-  fromGoproWeight: number;
-  fromHudGlassWeight: number;
-  fromExternalHudWeight: number;
-}
+const NOOP_SURFACE = (): number => 0;
 
 export class FlightCameraController {
   public view: JetView = 'chase';
@@ -585,160 +351,74 @@ export class FlightCameraController {
     chaseDistM: 21,
     chaseZoomScale: 1,
     flybySituation: 'low-pass',
-    flybyBeatName: 'approach-cross',
+    flybyBeatName: 'front-quarter-cross',
     fovKickDeg: 0,
     headOffset: { x: 0, y: 0, z: 0 },
     isCut: false,
   };
 
-  private transition: TransitionSnapshot | null = null;
-  private readonly trSlot: TransitionSnapshot = {
-    fromFlybyWeight: 0,
-    toView: 'chase',
-    elapsedSec: 0,
-    durationSec: 0.5,
-    aircraftRelative: true,
-    canopyShoulderSign: 1,
-    isCanopyEnter: false,
-    isCanopyExit: false,
-    isRadialApproach: false,
-    fromLocalPos: new THREE.Vector3(),
-    fromLocalVel: new THREE.Vector3(),
-    fromLocalQuat: new THREE.Quaternion(),
-    fromOffset: new THREE.Vector3(),
-    fromOffsetVel: new THREE.Vector3(),
-    fromWorldQuat: new THREE.Quaternion(),
-    fromPreWarpFov: 67,
-    fromDisplayedFov: 53.5,
-    fromFovVel: 0,
-    fromLensK1: 0,
-    fromLensK2: 0,
-    fromInteriorWeight: 0,
-    fromGoproWeight: 0,
-    fromHudGlassWeight: 0,
-    fromExternalHudWeight: 1,
-  };
+  // Modular Wave 1 + Wave 2 camera subsystems (zero GC)
+  private readonly chaseState: ChaseFramingState = createChaseFramingState();
+  private readonly flybyDirector = new FlybyDirector(1337);
+  private readonly transitions = new CameraTransitionBlender();
 
   private hasValidState = false;
   private pendingCutFrame = false;
+  private lastChaseTerrainSafe = false;
+  private lastEnvelope: AirframeEnvelope = defaultAirframeEnvelope('kestrel', 14);
+
+  // Pending zero-teleport fly-by spawn snapshot (applied on first update after setView('flyby'))
+  private pendingFlybySpawn = false;
+  private pendingFlybyFromInterior = false;
+  private readonly pendingFlybyOffsetM = new THREE.Vector3();
+  private readonly pendingFlybyQuat = new THREE.Quaternion();
+  private readonly pendingFlybyRelVelWorld = new THREE.Vector3();
 
   // Continuous cockpit/head spring state
-  private headQuat = new THREE.Quaternion();
-  private head = new THREE.Vector2();
-  private headVel = new THREE.Vector2();
+  private readonly headQuat = new THREE.Quaternion();
+  private readonly head = new THREE.Vector2();
+  private readonly headVel = new THREE.Vector2();
   private headDrop = 0;
   private headDropVel = 0;
   private lonShiftNow = 0;
   private aosSwayNow = 0;
   private insideFovNow = 70;
-  private goproStableUp = new THREE.Vector3(0, 1, 0);
+  private readonly goproStableUp = new THREE.Vector3(0, 1, 0);
   private goproStableUpValid = false;
 
-  // Chase dynamic framing state
-  private chaseQuat = new THREE.Quaternion();
-  private chaseTargetQuat = new THREE.Quaternion();
-  private chaseVelQuat = new THREE.Quaternion();
-  private chaseVelDir = new THREE.Vector3(0, 0, -1);
-  private chaseSafetyPullSmooth = 1.0;
-  private chaseSafetyPullVel = 0;
-  private chaseAimUpRadSmooth = -0.11;
-  private chaseAimUpRadVel = 0;
-  private chaseLeadX = 0;
-  private chaseLeadXVel = 0;
-  private chaseLeadY = 0;
-  private chaseLeadYVel = 0;
-  private chaseTerrainLiftM = 0;
-  private chaseTerrainSideM = 0;
-  private chaseTerrainArmScale = 1;
-  private chaseTerrainFovBonus = 0;
-  private chaseFramingInit = false;
+  // Global aerodynamic FOV cues
   private prevSpeedMps = 0;
+  private hasPrevSpeed = false;
   private accelFovSmooth = 0;
   private fovBoostNow = 1;
 
-  // Displayed velocity trackers for C1 interrupted transitions
-  private prevDisplayedOffset = new THREE.Vector3();
-  private prevDisplayedLocalPos = new THREE.Vector3();
-  private prevDisplayedDispFov = 53.5;
-  private hasPrevDisplayed = false;
-  private curOffsetVel = new THREE.Vector3();
-  private curLocalVel = new THREE.Vector3();
-  private curDispFovVel = 0;
-  private destOffsetVel = new THREE.Vector3();
-  private destLocalVel = new THREE.Vector3();
-  private prevDestOffset = new THREE.Vector3();
-  private prevDestLocalPos = new THREE.Vector3();
-  private hasPrevDest = false;
-
-  // CarX-inspired maneuver-aware fly-by drone state
-  private flybyActiveSit: FlybySituation = 'low-pass';
-  private flybySitDwellSec = 0;
-  private flybyBeatTimerSec = 0;
-  private flybyShotIndex = 0;
-  private flybySideSign = 1;
-  private flybyBeatNameNow = 'front-quarter-cross';
-  private flybyDesiredWorld = new THREE.Vector3();
-  private flybyPosWorld = new THREE.Vector3();
-  private flybyPreviousJet = new THREE.Vector3();
-  private flybyRelativeVelocity = new THREE.Vector3();
-  private flybyAimWorld = new THREE.Vector3();
-  private flybyTrackQuat = new THREE.Quaternion();
-  private flybyDistM = 48;
-  private flybyCenterFov = 54;
-  private flybyValid = false;
-  private flybyTrackInit = false;
-  private flybySpawnNearCurrent = false;
-  private readonly flybySpawnOffset = new THREE.Vector3();
-  private flybyTerrainSideSign = 1;
-
   // Continuous polar tangent tracking
-  private prevTanUp = new THREE.Vector3(0, 1, 0);
-  private prevTanNorth = new THREE.Vector3(0, 0, -1);
+  private readonly prevTanUp = new THREE.Vector3(0, 1, 0);
+  private readonly prevTanNorth = new THREE.Vector3(0, 0, -1);
   private hasPrevTan = false;
+
+  // Live destination mode pose & optics
   private readonly modePos = new THREE.Vector3();
   private readonly modeQuat = new THREE.Quaternion();
   private modeDispFov = 53.5;
   private modePreFov = 67;
+  private modeLensK1 = 0;
+  private modeLensK2 = 0;
   private readonly lensWeights: LensModeWeights = { chase: 1, cockpit: 0, gopro: 0, flyby: 0 };
   private readonly curLensParams: RectangularLensParams = { k1: 0, k2: 0 };
 
-  // Zero-allocation scratch objects
+  // Zero-allocation scratch objects & reusable subsystem contexts
   private readonly v1 = new THREE.Vector3();
   private readonly v2 = new THREE.Vector3();
   private readonly v3 = new THREE.Vector3();
   private readonly v4 = new THREE.Vector3();
   private readonly v5 = new THREE.Vector3();
-  private readonly v6 = new THREE.Vector3();
-  private readonly v7 = new THREE.Vector3();
-  private readonly v8 = new THREE.Vector3();
-  private readonly v9 = new THREE.Vector3();
   private readonly q1 = new THREE.Quaternion();
   private readonly q2 = new THREE.Quaternion();
-  private readonly q3 = new THREE.Quaternion();
-  private readonly q4 = new THREE.Quaternion();
-  private readonly q5 = new THREE.Quaternion();
   private readonly m1 = new THREE.Matrix4();
   private readonly e1 = new THREE.Euler(0, 0, 0, 'YXZ');
-  private readonly destLocalPos = new THREE.Vector3();
-  private readonly destLocalQuat = new THREE.Quaternion();
-  private readonly chaseHullCenter = new THREE.Vector3();
-  private readonly camLocalPosTmp = new THREE.Vector3();
-  private readonly camLocalQuatTmp = new THREE.Quaternion();
-  private readonly camLocalInvQuatTmp = new THREE.Quaternion();
-  private readonly chaseMetrics: ChaseFramingMetrics = {
-    minSx: 0.25,
-    maxSx: 0.75,
-    minSy: 0.35,
-    maxSy: 0.78,
-    widthFrac: 0.5,
-    heightFrac: 0.43,
-    centerSy: 0.56,
-    bottomClearanceFrac: 0.22,
-    topClearanceFrac: 0.35,
-    hudOverlap: 0,
-    behindCamera: false,
-  };
-  private readonly scratchPair: [number, number] = [0, 0];
+  private readonly springScratch: [number, number] = [0, 0];
+
   private readonly pilotHead = new PilotHeadMotion();
   private pilotHeadPose: PilotHeadPose = this.pilotHead.step({
     bankRad: 0,
@@ -753,12 +433,137 @@ export class FlightCameraController {
   private readonly pilotBankRight = new THREE.Vector3();
   private readonly pilotBankUp = new THREE.Vector3();
 
+  private readonly fromWeightsScratch: TransitionWeights = {
+    interior: 0,
+    gopro: 0,
+    hudGlass: 0,
+    externalHud: 1,
+    flyby: 0,
+  };
+  private readonly destWeightsScratch: TransitionWeights = {
+    interior: 0,
+    gopro: 0,
+    hudGlass: 0,
+    externalHud: 1,
+    flyby: 0,
+  };
+  private readonly trBeginScratch: TransitionBeginInput = {
+    fromView: 'chase',
+    toView: 'chase',
+    jetPosition: this.v1,
+    jetQuaternion: this.q1,
+    upm: 1,
+    displayedPos: this.state.worldPosition,
+    displayedQuat: this.state.quaternion,
+    displayedFovDeg: 53.5,
+    preWarpFovDeg: 67,
+    lensK1: 0,
+    lensK2: 0,
+    fromWeights: this.fromWeightsScratch,
+    envelope: this.lastEnvelope,
+  };
+  private readonly trFrameInScratch: TransitionFrameInput = {
+    dt: 0,
+    jetPosition: this.v1,
+    jetQuaternion: this.q1,
+    planetUp: this.v2,
+    upm: 1,
+    destWorldPos: this.modePos,
+    destWorldQuat: this.modeQuat,
+    destDisplayedFovDeg: 53.5,
+    destLensK1: 0,
+    destLensK2: 0,
+    destWeights: this.destWeightsScratch,
+    envelope: this.lastEnvelope,
+  };
+  private readonly trFrameOutScratch: TransitionFrameOutput = {
+    worldPosition: this.state.worldPosition,
+    quaternion: this.state.quaternion,
+    displayedFovDeg: 53.5,
+    preWarpFovDeg: 67,
+    lensK1: 0,
+    lensK2: 0,
+    interiorWeight: 0,
+    goproWeight: 0,
+    hudGlassWeight: 0,
+    externalHudWeight: 1,
+    flybyWeight: 0,
+    completed: true,
+  };
+
+  private readonly chaseSolveCtx: ChaseSolveContext = {
+    dt: 0,
+    timeSec: 0,
+    aspect: 16 / 9,
+    upm: 1,
+    kmPerUnit: 2657,
+    airDensity: 0,
+    speedMps: 0,
+    mach: 0,
+    gLoad: 1,
+    aoaDeg: 0,
+    boosting: false,
+    afterburnerStage: 0,
+    airbrakeActive: false,
+    cobraT: -1,
+    fbwMode: 'norm',
+    shakeTotal: 0,
+    jetPosition: this.v1,
+    jetQuaternion: this.q1,
+    jetVelocity: this.v2,
+    jetRates: this.v3,
+    jetLengthM: 14,
+    nearestCenter: null,
+    planetUp: this.v4,
+    sampleSurfaceRadius: NOOP_SURFACE,
+    lookTarget: this.head,
+    lookDragging: false,
+    orbitActive: true,
+    chaseZoomScale: 1,
+    airframeEnvelope: this.lastEnvelope,
+    gearDown: false,
+    flightLensStyle: this.flightLensStyle,
+    goproLensMode: this.goproLensMode,
+    hudExclusions: undefined,
+    fovBoostNow: 1,
+    accelFovSmooth: 0,
+  };
+
+  private readonly flybyCtx: FlybyUpdateContext = {
+    aspect: 16 / 9,
+    upm: 1,
+    kmPerUnit: 2657,
+    airDensity: 0,
+    speedMps: 0,
+    gLoad: 1,
+    aoaDeg: 0,
+    cobraT: -1,
+    jetPosition: this.v1,
+    jetQuaternion: this.q1,
+    jetVelocity: this.v2,
+    jetRates: this.v3,
+    jetLengthM: 14,
+    nearestCenter: null,
+    hasHorizon: true,
+    planetUp: this.v4,
+    sampleSurfaceRadius: NOOP_SURFACE,
+    airframeEnvelope: this.lastEnvelope,
+    flightLensStyle: this.flightLensStyle,
+    goproLensMode: this.goproLensMode,
+    reducedMotion: false,
+  };
+
+  /** Read-only access to the latest solved post-warp chase framing bounds for QA & diagnostics. */
+  public getLastChaseMetrics(): Readonly<ChaseFramingMetrics> {
+    return this.chaseState.metrics;
+  }
+
+  public get isTransitioning(): boolean {
+    return this.transitions.isActive;
+  }
+
   public resetToPose(jetPos: THREE.Vector3, jetQuat: THREE.Quaternion, worldUp: THREE.Vector3): void {
     this.headQuat.copy(jetQuat);
-    this.chaseQuat.copy(jetQuat);
-    this.chaseTargetQuat.copy(jetQuat);
-    this.chaseVelQuat.copy(jetQuat);
-    this.chaseVelDir.set(0, 0, -1).applyQuaternion(jetQuat).normalize();
     this.head.set(0, 0);
     this.headVel.set(0, 0);
     this.headDrop = 0;
@@ -766,91 +571,58 @@ export class FlightCameraController {
     this.lonShiftNow = 0;
     this.aosSwayNow = 0;
     this.pilotHead.reset();
-    this.chaseSafetyPullSmooth = 1;
-    this.chaseSafetyPullVel = 0;
-    this.chaseAimUpRadSmooth = -0.105;
-    this.chaseAimUpRadVel = 0;
-    this.chaseLeadX = 0;
-    this.chaseLeadXVel = 0;
-    this.chaseLeadY = 0;
-    this.chaseLeadYVel = 0;
-    this.chaseTerrainLiftM = 0;
-    this.chaseTerrainSideM = 0;
-    this.chaseTerrainArmScale = 1;
-    this.chaseTerrainFovBonus = 0;
-    this.chaseFramingInit = false;
+
+    resetChaseFramingState(this.chaseState, this.lastEnvelope, jetQuat);
+    this.flybyDirector.reset();
+    this.transitions.reset();
+    this.pendingFlybySpawn = false;
+    this.lastChaseTerrainSafe = false;
+
     this.prevSpeedMps = 0;
+    this.hasPrevSpeed = false;
     this.accelFovSmooth = 0;
     this.fovBoostNow = 1;
-    this.flybyValid = false;
-    this.flybyTrackInit = false;
-    this.flybyBeatTimerSec = 0;
-    this.flybySitDwellSec = 0;
-    this.flybyRelativeVelocity.set(0, 0, 0);
-    this.flybySpawnNearCurrent = false;
-    this.goproStableUp.copy(worldUp).normalize();
+
+    this.goproStableUp.copy(worldUp);
+    if (this.goproStableUp.lengthSq() > 1e-8) this.goproStableUp.normalize();
+    else this.goproStableUp.set(0, 1, 0);
     this.goproStableUpValid = true;
-    this.transition = null;
+
     this.hasValidState = false;
-    this.hasPrevDisplayed = false;
-    this.hasPrevDest = false;
-    this.curOffsetVel.set(0, 0, 0);
-    this.curLocalVel.set(0, 0, 0);
-    this.curDispFovVel = 0;
     this.pendingCutFrame = true;
     this.state.worldPosition.copy(jetPos);
     this.state.quaternion.copy(jetQuat);
+    this.state.headOffset.x = 0;
+    this.state.headOffset.y = 0;
+    this.state.headOffset.z = 0;
     this.syncStaticWeightsForView(this.view);
   }
 
   /** Transform all stored world-space positions, velocities & orientations across planet orbit/spin shifts. */
   public shiftOriginAndSpin(delta: THREE.Vector3, rot: THREE.Quaternion | null, center: THREE.Vector3): void {
-    const xformPos = (p: THREE.Vector3): void => {
-      if (rot) p.sub(center).applyQuaternion(rot).add(center);
-      else p.add(delta);
-    };
-    const xformVec = (v: THREE.Vector3): void => {
-      if (rot) v.applyQuaternion(rot);
-    };
-    const xformQuat = (q: THREE.Quaternion): void => {
-      if (rot) q.premultiply(rot).normalize();
-    };
-    xformPos(this.state.worldPosition);
-    xformQuat(this.state.quaternion);
-    xformQuat(this.headQuat);
-    xformQuat(this.chaseQuat);
-    xformQuat(this.chaseTargetQuat);
-    xformQuat(this.chaseVelQuat);
-    xformQuat(this.flybyTrackQuat);
-    xformVec(this.prevDisplayedOffset);
-    xformVec(this.prevDestOffset);
-    xformVec(this.curOffsetVel);
-    xformVec(this.destOffsetVel);
-    xformVec(this.chaseVelDir);
-    xformVec(this.goproStableUp);
-    xformVec(this.prevTanUp);
-    xformVec(this.prevTanNorth);
-    if (this.hasPrevTan) {
-      this.prevTanUp.normalize();
-      this.prevTanNorth.normalize();
+    if (rot) {
+      this.state.worldPosition.sub(center).applyQuaternion(rot).add(center);
+      this.state.quaternion.premultiply(rot).normalize();
+      this.headQuat.premultiply(rot).normalize();
+      this.goproStableUp.applyQuaternion(rot).normalize();
+      this.prevTanUp.applyQuaternion(rot);
+      this.prevTanNorth.applyQuaternion(rot);
+      if (this.hasPrevTan) {
+        this.prevTanUp.normalize();
+        this.prevTanNorth.normalize();
+      }
+      if (this.pendingFlybySpawn) {
+        this.pendingFlybyOffsetM.applyQuaternion(rot);
+        this.pendingFlybyQuat.premultiply(rot).normalize();
+        this.pendingFlybyRelVelWorld.applyQuaternion(rot);
+      }
+    } else {
+      this.state.worldPosition.add(delta);
     }
-    this.chaseVelDir.normalize();
-    this.goproStableUp.normalize();
-    if (this.flybyValid) {
-      xformPos(this.flybyPosWorld);
-      xformPos(this.flybyDesiredWorld);
-      xformPos(this.flybyAimWorld);
-      xformPos(this.flybyPreviousJet);
-      xformVec(this.flybyRelativeVelocity);
-    }
-    if (this.flybySpawnNearCurrent) {
-      xformVec(this.flybySpawnOffset);
-    }
-    if (this.transition) {
-      xformVec(this.transition.fromOffset);
-      xformVec(this.transition.fromOffsetVel);
-      xformQuat(this.transition.fromWorldQuat);
-    }
+
+    shiftChaseFramingOriginAndSpin(this.chaseState, rot);
+    this.flybyDirector.shiftOriginAndSpin(delta, rot, center);
+    this.transitions.shiftOriginAndSpin(delta, rot, center);
   }
 
   public cycleGoProLens(): GoProLensMode {
@@ -878,8 +650,7 @@ export class FlightCameraController {
 
   public setFlybySeed(seed: number): void {
     this.flybySeed = seed >>> 0;
-    this.flybyShotIndex = 0;
-    this.flybyBeatTimerSec = 0;
+    this.flybyDirector.setSeed(this.flybySeed);
   }
 
   public setView(
@@ -888,89 +659,66 @@ export class FlightCameraController {
     jetQuat: THREE.Quaternion,
     upm: number,
   ): void {
-    if (nextView === this.view && !this.transition) return;
+    if (nextView === this.view && !this.transitions.isActive) return;
 
     const prevView = this.view;
     this.view = nextView;
 
     if (!this.hasValidState) {
       if (nextView === 'flyby') {
-        this.flybyValid = false;
-        this.flybyTrackInit = false;
+        this.flybyDirector.reset();
+        this.pendingFlybySpawn = false;
       }
-      this.transition = null;
+      this.transitions.reset();
       this.syncStaticWeightsForView(nextView);
       return;
     }
 
-    const qInv = this.q5.copy(jetQuat).invert();
     const safeUpm = Math.max(1e-12, upm);
-    const curLocalPos = this.v7.subVectors(this.state.worldPosition, jetPos).divideScalar(safeUpm).applyQuaternion(qInv);
-    const curLocalQuat = qInv.clone().multiply(this.state.quaternion).normalize();
 
     if (nextView === 'flyby') {
-      // Seed flyby near the active camera so any mode -> flyby is one continuous sweep, NEVER a teleport
-      this.flybyValid = false;
-      this.flybyTrackInit = false;
-      this.flybyBeatTimerSec = 0;
-      this.flybySpawnNearCurrent = true;
-      this.flybySpawnOffset.subVectors(this.state.worldPosition, jetPos);
+      // Seed FlybyDirector seamlessly from current pose (chase) or canopy-exit shoulder (cockpit/gopro) — ZERO teleport!
+      this.pendingFlybySpawn = true;
+      this.pendingFlybyFromInterior = this.state.interiorWeight > 0.45;
+      this.pendingFlybyOffsetM.subVectors(this.state.worldPosition, jetPos).divideScalar(safeUpm);
+      this.pendingFlybyQuat.copy(this.state.quaternion).normalize();
+      this.pendingFlybyRelVelWorld.copy(this.transitions.getDisplayedOffsetVelWorld(safeUpm));
+    } else {
+      this.pendingFlybySpawn = false;
     }
 
-    const isEyeMorph =
-      (prevView === 'cockpit' && nextView === 'gopro') ||
-      (prevView === 'gopro' && nextView === 'cockpit');
-
-    const prevInt = prevView === 'cockpit' || prevView === 'gopro';
-    const nextInt = nextView === 'cockpit' || nextView === 'gopro';
-    const bothAircraftBound = prevView !== 'flyby' && nextView !== 'flyby';
-
-    const distToJetM = this.state.worldPosition.distanceTo(jetPos) / safeUpm;
-    const isRadialApproach = prevView === 'flyby' && nextView === 'chase' && distToJetM > 140;
-
-    let durationSec = 0.58;
-    if (isEyeMorph) durationSec = 0.30;
-    else if (prevInt && nextView === 'chase') durationSec = 0.56;
-    else if (prevView === 'chase' && nextInt) durationSec = 0.58;
-    else if (nextView === 'flyby') durationSec = prevInt ? 0.92 : 0.84;
-    else if (prevView === 'flyby' && nextInt) durationSec = THREE.MathUtils.clamp(0.85 + distToJetM / 220, 0.85, 1.35);
-    else if (prevView === 'flyby' && nextView === 'chase') {
-      durationSec = isRadialApproach ? 1.15 : THREE.MathUtils.clamp(0.75 + distToJetM / 200, 0.75, 1.25);
+    if (nextView === 'chase' && prevView !== 'chase') {
+      // Re-sync chase attitude frame to live aircraft orientation so the destination chase pose is immediately framed
+      this.chaseState.chaseQuat.copy(jetQuat);
+      this.chaseState.chaseTargetQuat.copy(jetQuat);
+      this.chaseState.chaseVelQuat.copy(jetQuat);
+      this.chaseState.chaseVelDir.set(0, 0, -1).applyQuaternion(jetQuat).normalize();
+      this.chaseState.hasChaseQuat = true;
+      this.chaseState.initialized = false;
     }
 
-    const prevSideSign = curLocalPos.x >= -0.05 ? 1 : -1;
-    const tr = this.trSlot;
-    tr.fromFlybyWeight = this.state.flybyWeight;
-    tr.toView = nextView;
-    tr.elapsedSec = 0;
-    tr.durationSec = durationSec;
-    tr.aircraftRelative = bothAircraftBound;
-    tr.canopyShoulderSign = prevSideSign;
-    tr.isCanopyEnter = !prevInt && nextInt;
-    tr.isCanopyExit = prevInt && !nextInt;
-    tr.isRadialApproach = isRadialApproach;
-    tr.fromLocalPos.copy(curLocalPos);
-    tr.fromLocalVel.copy(this.curLocalVel);
-    tr.fromLocalQuat.copy(curLocalQuat);
-    tr.fromOffset.subVectors(this.state.worldPosition, jetPos);
-    tr.fromOffsetVel.copy(this.curOffsetVel);
-    tr.fromWorldQuat.copy(this.state.quaternion);
-    tr.fromPreWarpFov = this.state.preWarpFovDeg;
-    tr.fromDisplayedFov = this.state.displayedFovDeg;
-    tr.fromFovVel = this.curDispFovVel;
-    tr.fromLensK1 = this.state.lensK1;
-    tr.fromLensK2 = this.state.lensK2;
-    tr.fromInteriorWeight = this.state.interiorWeight;
-    tr.fromGoproWeight = this.state.goproWeight;
-    tr.fromHudGlassWeight = this.state.hudGlassWeight;
-    tr.fromExternalHudWeight = this.state.externalHudWeight;
+    this.fromWeightsScratch.interior = this.state.interiorWeight;
+    this.fromWeightsScratch.gopro = this.state.goproWeight;
+    this.fromWeightsScratch.hudGlass = this.state.hudGlassWeight;
+    this.fromWeightsScratch.externalHud = this.state.externalHudWeight;
+    this.fromWeightsScratch.flyby = this.state.flybyWeight;
 
-    this.transition = tr;
-    this.hasPrevDest = false;
-  }
+    const b = this.trBeginScratch;
+    b.fromView = prevView;
+    b.toView = nextView;
+    b.jetPosition = jetPos;
+    b.jetQuaternion = jetQuat;
+    b.upm = safeUpm;
+    b.displayedPos = this.state.worldPosition;
+    b.displayedQuat = this.state.quaternion;
+    b.displayedFovDeg = this.state.displayedFovDeg;
+    b.preWarpFovDeg = this.state.preWarpFovDeg;
+    b.lensK1 = this.state.lensK1;
+    b.lensK2 = this.state.lensK2;
+    b.fromWeights = this.fromWeightsScratch;
+    b.envelope = this.lastEnvelope;
 
-  public get isTransitioning(): boolean {
-    return this.transition !== null;
+    this.transitions.begin(b);
   }
 
   private syncStaticWeightsForView(v: JetView): void {
@@ -990,20 +738,13 @@ export class FlightCameraController {
     this.state.overlayNear = isInterior ? 0.02 : 0.2;
   }
 
-  private interiorWeightForView(v: JetView): number {
-    return v === 'cockpit' || v === 'gopro' ? 1 : 0;
-  }
-
-  private goproWeightForView(v: JetView): number {
-    return v === 'gopro' ? 1 : 0;
-  }
-
-  private hudGlassWeightForView(v: JetView): number {
-    return v === 'cockpit' || v === 'gopro' ? 1 : 0;
-  }
-
-  private externalHudWeightForView(v: JetView): number {
-    return v === 'chase' ? 1 : 0;
+  private fillWeightsForView(v: JetView, out: TransitionWeights): void {
+    const isInterior = v === 'cockpit' || v === 'gopro';
+    out.interior = isInterior ? 1 : 0;
+    out.gopro = v === 'gopro' ? 1 : 0;
+    out.hudGlass = isInterior ? 1 : 0;
+    out.externalHud = v === 'chase' ? 1 : 0;
+    out.flyby = v === 'flyby' ? 1 : 0;
   }
 
   private activeLensStyle(ctx: FlightCameraUpdateContext): FlightLensStyle {
@@ -1021,7 +762,9 @@ export class FlightCameraController {
 
   public update(ctx: FlightCameraUpdateContext): EffectiveCameraState {
     const dt = Math.max(0, Math.min(0.25, ctx.dt));
+    const safeUpm = Math.max(1e-12, ctx.upm);
     const lensStyle = this.activeLensStyle(ctx);
+
     this.state.view = this.view;
     this.state.goproLensMode = this.goproLensMode;
     this.state.goproRollMode = this.goproRollMode;
@@ -1030,7 +773,10 @@ export class FlightCameraController {
     this.state.isCut = this.pendingCutFrame;
     this.pendingCutFrame = false;
 
-    // 1. Frame-rate-independent aerodynamic & speed acceleration FOV cue + head spring
+    const env = ctx.airframeEnvelope ?? defaultAirframeEnvelope('kestrel', ctx.jetLengthM);
+    this.lastEnvelope = env;
+
+    // 1. Frame-rate-independent aerodynamic & speed acceleration FOV cue + pilot head spring (zero GC)
     const targetBoost = computeFovBoostFactor({
       airDensity: ctx.airDensity,
       mach: ctx.mach,
@@ -1038,24 +784,38 @@ export class FlightCameraController {
       boosting: ctx.boosting,
       afterburnerStage: ctx.afterburnerStage,
     });
-    this.fovBoostNow += (targetBoost - this.fovBoostNow) * expBlend(dt, 0.28);
+    if (!this.hasValidState) {
+      this.fovBoostNow = targetBoost;
+    } else {
+      this.fovBoostNow += (targetBoost - this.fovBoostNow) * expBlend(dt, 0.28);
+    }
     this.state.fovKickDeg = (this.fovBoostNow - 1) * 55;
 
-    const rawAccel = dt > 1e-4 ? THREE.MathUtils.clamp((ctx.speedMps - this.prevSpeedMps) / dt, -110, 110) : 0;
+    const rawAccel = this.hasPrevSpeed && dt > 1e-4
+      ? THREE.MathUtils.clamp((ctx.speedMps - this.prevSpeedMps) / dt, -110, 110)
+      : 0;
     this.prevSpeedMps = ctx.speedMps;
-    this.accelFovSmooth += (THREE.MathUtils.clamp(rawAccel * 0.036, -2.5, 4.2) - this.accelFovSmooth) * expBlend(dt, 0.25);
+    this.hasPrevSpeed = true;
+    this.accelFovSmooth += (THREE.MathUtils.clamp(rawAccel * 0.032, -2.2, 3.8) - this.accelFovSmooth) * expBlend(dt, 0.25);
 
     if (ctx.mouseHeadActive && !ctx.lookDragging && ctx.nowMs - ctx.lastHeadMoveMs > 3000) {
       ctx.lookTarget.multiplyScalar(Math.exp(-1.2 * Math.max(0, dt)));
     }
     const springTau = this.view === 'gopro' ? 0.055 : 0.072;
-    [this.head.x, this.headVel.x] = stepCriticallyDamped(this.head.x, this.headVel.x, ctx.lookTarget.x, springTau, dt);
-    [this.head.y, this.headVel.y] = stepCriticallyDamped(this.head.y, this.headVel.y, ctx.lookTarget.y, springTau, dt);
+    stepSpringInto(this.head.x, this.headVel.x, ctx.lookTarget.x, springTau, dt, this.springScratch);
+    this.head.x = this.springScratch[0];
+    this.headVel.x = this.springScratch[1];
+
+    stepSpringInto(this.head.y, this.headVel.y, ctx.lookTarget.y, springTau, dt, this.springScratch);
+    this.head.y = this.springScratch[0];
+    this.headVel.y = this.springScratch[1];
 
     this.insideFovNow += (ctx.insideFovTarget - this.insideFovNow) * expBlend(dt, 0.125);
 
     const gTarget = THREE.MathUtils.clamp((ctx.gLoad - 1) * 0.011, -0.025, 0.075);
-    [this.headDrop, this.headDropVel] = stepCriticallyDamped(this.headDrop, this.headDropVel, gTarget, 0.14, dt);
+    stepSpringInto(this.headDrop, this.headDropVel, gTarget, 0.14, dt, this.springScratch);
+    this.headDrop = this.springScratch[0];
+    this.headDropVel = this.springScratch[1];
 
     const targetLonShift = THREE.MathUtils.clamp(
       ctx.throttle * 0.012 - (ctx.boosting ? 0.022 : 0) + (ctx.airbrakeActive ? 0.018 : 0),
@@ -1067,7 +827,10 @@ export class FlightCameraController {
     this.aosSwayNow += (targetAosSway - this.aosSwayNow) * expBlend(dt, 0.14);
 
     const atmosWeight = THREE.MathUtils.smoothstep(ctx.airDensity, 0.004, 0.14);
-    const aeroBuffet = atmosWeight * Math.max(ctx.buffetFactor, ctx.airDensity > 0 ? Math.min(0.45, ctx.airDensity * (ctx.speedMps / 950) ** 2 * 0.35) : 0);
+    const aeroBuffet = atmosWeight * Math.max(
+      ctx.buffetFactor,
+      ctx.airDensity > 0 ? Math.min(0.45, ctx.airDensity * (ctx.speedMps / 950) ** 2 * 0.35) : 0,
+    );
     const shakeTotal = ctx.shakeInput + aeroBuffet;
 
     const rawLagRad = this.headQuat.angleTo(ctx.jetQuaternion);
@@ -1096,183 +859,77 @@ export class FlightCameraController {
       reducedMotion: ctx.reducedMotion,
     });
 
-    this.stepChaseFilters(dt, ctx);
+    // 2. Evaluate live destination mode pose & optics via modular Wave 1 solvers
+    this.lastChaseTerrainSafe = false;
+    this.evaluateDestinationMode(this.view, dt, ctx, env, aeroBuffet, shakeTotal, lensStyle, this.modePos, this.modeQuat);
 
-    // 2. Evaluate destination mode pose LIVE
-    this.evaluateDestinationMode(this.view, dt, ctx, aeroBuffet, shakeTotal, lensStyle, this.modePos, this.modeQuat);
+    // 3. C2 linear + SO(3) angular + FOV-rate continuous 12-pair transition blending (ZERO cuts!)
+    if (this.transitions.isActive) {
+      this.fillWeightsForView(this.view, this.destWeightsScratch);
 
-    // Track destination velocity for Hermite C1 match
-    const qInv = this.q4.copy(ctx.jetQuaternion).invert();
-    const safeUpm = Math.max(1e-12, ctx.upm);
-    this.destLocalPos.subVectors(this.modePos, ctx.jetPosition).divideScalar(safeUpm).applyQuaternion(qInv);
-    this.destLocalQuat.copy(qInv).multiply(this.modeQuat).normalize();
-    const destOffset = this.v8.subVectors(this.modePos, ctx.jetPosition);
-    if (this.hasPrevDest && dt > 1e-4) {
-      this.destOffsetVel.subVectors(destOffset, this.prevDestOffset).divideScalar(dt);
-      this.destLocalVel.subVectors(this.destLocalPos, this.prevDestLocalPos).divideScalar(dt);
-      const maxLin = 2800 * ctx.upm;
-      if (this.destOffsetVel.lengthSq() > maxLin * maxLin) this.destOffsetVel.setLength(maxLin);
-      const maxLoc = 45;
-      if (this.destLocalVel.lengthSq() > maxLoc * maxLoc) this.destLocalVel.setLength(maxLoc);
-    } else {
-      this.destOffsetVel.set(0, 0, 0);
-      this.destLocalVel.set(0, 0, 0);
-    }
-    this.prevDestOffset.copy(destOffset);
-    this.prevDestLocalPos.copy(this.destLocalPos);
-    this.hasPrevDest = true;
+      const trIn = this.trFrameInScratch;
+      trIn.dt = dt;
+      trIn.jetPosition = ctx.jetPosition;
+      trIn.jetQuaternion = ctx.jetQuaternion;
+      trIn.planetUp = ctx.planetUp;
+      trIn.upm = safeUpm;
+      trIn.destWorldPos = this.modePos;
+      trIn.destWorldQuat = this.modeQuat;
+      trIn.destDisplayedFovDeg = this.modeDispFov;
+      trIn.destLensK1 = this.modeLensK1;
+      trIn.destLensK2 = this.modeLensK2;
+      trIn.destWeights = this.destWeightsScratch;
+      trIn.envelope = env;
 
-    const env = ctx.airframeEnvelope ?? defaultAirframeEnvelope('kestrel', ctx.jetLengthM);
+      this.transitions.step(trIn, this.trFrameOutScratch);
 
-    // 3. Velocity-continuous interruptible 12-pair transitions (ZERO unrequested cuts!)
-    if (this.transition) {
-      const tr = this.transition;
-      tr.elapsedSec += dt;
-      const T = Math.max(1e-3, tr.durationSec);
-      const rawT = THREE.MathUtils.clamp(tr.elapsedSec / T, 0, 1);
-      const s = quinticEase(rawT);
-
-      const destIntW = this.interiorWeightForView(tr.toView);
-      const destGopW = this.goproWeightForView(tr.toView);
-      const destHudW = this.hudGlassWeightForView(tr.toView);
-      const destExtW = this.externalHudWeightForView(tr.toView);
-
-      this.evalWeightsForView(tr.toView, this.lensWeights);
-      computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, this.flybyDistM, this.curLensParams);
-      this.curLensParams.k1 = THREE.MathUtils.lerp(tr.fromLensK1, this.curLensParams.k1, s);
-      this.curLensParams.k2 = THREE.MathUtils.lerp(tr.fromLensK2, this.curLensParams.k2, s);
-
-      // Hermite scalar coefficients for C1 start + end velocity preservation
-      const t2 = rawT * rawT;
-      const t3 = t2 * rawT;
-      const h00 = 2 * t3 - 3 * t2 + 1;
-      const h10 = t3 - 2 * t2 + rawT;
-      const h01 = -2 * t3 + 3 * t2;
-      const h11 = t3 - t2;
-
-      if (tr.aircraftRelative) {
-        // Aircraft-relative Hermite blend in local body frame
-        this.v5.set(0, 0, 0)
-          .addScaledVector(tr.fromLocalPos, h00)
-          .addScaledVector(tr.fromLocalVel, h10 * T)
-          .addScaledVector(this.destLocalPos, h01)
-          .addScaledVector(this.destLocalVel, h11 * T);
-
-        // Over-canopy shoulder arc when entering/leaving interior so we never pierce fuselage/seat
-        if (tr.isCanopyEnter || tr.isCanopyExit) {
-          const arcShape = tr.isCanopyEnter ? Math.pow(Math.sin(Math.PI * rawT), 1.45) : Math.pow(Math.sin(Math.PI * rawT), 1.6);
-          const upClear = Math.max(1.85, env.heightM * 0.42);
-          const sideClear = tr.canopyShoulderSign * (tr.isCanopyEnter ? 1.15 : 0.9);
-          this.v5.x += sideClear * arcShape;
-          this.v5.y += upClear * arcShape;
-          this.v5.z += (tr.isCanopyEnter ? 0.55 : -0.35) * arcShape;
-        }
-
-        this.q3.slerpQuaternions(tr.fromLocalQuat, this.destLocalQuat, s).normalize();
-        this.state.worldPosition.copy(this.v5).applyQuaternion(ctx.jetQuaternion).multiplyScalar(safeUpm).add(ctx.jetPosition);
-        this.state.quaternion.copy(ctx.jetQuaternion).multiply(this.q3).normalize();
-      } else {
-        // World-space Hermite sweep (flyby <-> chase / cockpit / gopro) with radial or hull clearance
-        if (tr.isRadialApproach) {
-          // Far flyby -> chase: smooth exponential radial approach sweeping outside wingspan radius
-          const relStart = this.v6.copy(tr.fromOffset);
-          const relEnd = this.v7.subVectors(this.modePos, ctx.jetPosition);
-          const r0 = Math.max(0.1 * ctx.upm, relStart.length());
-          const r1 = Math.max(0.1 * ctx.upm, relEnd.length());
-          const dir0 = relStart.normalize();
-          const dir1 = relEnd.normalize();
-          const dirInterp = this.v8.copy(dir0).lerp(dir1, s);
-          if (dirInterp.lengthSq() < 1e-6) {
-            dirInterp.crossVectors(dir0, ctx.planetUp);
-          }
-          dirInterp.normalize();
-          const rNow = r0 * Math.exp(s * Math.log(Math.max(1e-4, r1 / r0)));
-          this.state.worldPosition.copy(ctx.jetPosition).addScaledVector(dirInterp, rNow);
-        } else {
-          this.state.worldPosition.copy(ctx.jetPosition)
-            .addScaledVector(tr.fromOffset, h00)
-            .addScaledVector(tr.fromOffsetVel, h10 * T)
-            .addScaledVector(this.prevDestOffset, h01)
-            .addScaledVector(this.destOffsetVel, h11 * T);
-
-          if (tr.isCanopyEnter) {
-            // Final approach arches cleanly over canopy glass/shoulder
-            const liftM = Math.sin(Math.PI * rawT) * Math.max(2.1, env.heightM * 0.45);
-            this.v9.set(tr.canopyShoulderSign * 1.1 * Math.sin(Math.PI * rawT), liftM, 0).applyQuaternion(ctx.jetQuaternion).multiplyScalar(safeUpm);
-            this.state.worldPosition.add(this.v9);
-          }
-        }
-
-        // Minimum hull avoidance radius whenever camera is transitioning externally
-        const destExtWeight = 1 - destIntW;
-        const extMix = THREE.MathUtils.lerp(1 - tr.fromInteriorWeight, destExtWeight, s);
-        if (extMix > 0.25) {
-          const minHullM = (Math.max(9.0, env.spanM * 0.62) + Math.max(0, 1 - extMix) * 2.0) * smoothStepSimple(extMix, 0.25, 0.75);
-          const relJet = this.v6.subVectors(this.state.worldPosition, ctx.jetPosition);
-          const distM = relJet.length() / safeUpm;
-          if (distM > 1e-4 && distM < minHullM) {
-            const pushDir = relJet.divideScalar(distM * safeUpm);
-            this.state.worldPosition.copy(ctx.jetPosition).addScaledVector(pushDir, minHullM * safeUpm);
-          }
-        }
-
-        this.state.quaternion.slerpQuaternions(tr.fromWorldQuat, this.modeQuat, s).normalize();
-      }
-
-      // Compute velocity-continuous displayed FOV + compute preWarpFov from blended lens curvature
-      const dispFovHermite = THREE.MathUtils.clamp(
-        h00 * tr.fromDisplayedFov + h10 * T * tr.fromFovVel + h01 * this.modeDispFov,
-        16,
-        118,
-      );
-      this.state.displayedFovDeg = lerpFocalFovDeg(dispFovHermite, this.modeDispFov, s * 0.25);
-      this.state.preWarpFovDeg = solvePreWarpFovDeg(this.state.displayedFovDeg, this.curLensParams.k1, this.curLensParams.k2);
-      this.state.interiorWeight = THREE.MathUtils.lerp(tr.fromInteriorWeight, destIntW, s);
-      this.state.goproWeight = THREE.MathUtils.lerp(tr.fromGoproWeight, destGopW, s);
-      this.state.hudGlassWeight = THREE.MathUtils.lerp(tr.fromHudGlassWeight, destHudW, s);
-      this.state.externalHudWeight = THREE.MathUtils.lerp(tr.fromExternalHudWeight, destExtW, s);
-      this.state.flybyWeight = THREE.MathUtils.lerp(tr.fromFlybyWeight, this.lensWeights.flyby, s);
-
-      if (rawT >= 1) this.transition = null;
+      this.state.displayedFovDeg = this.trFrameOutScratch.displayedFovDeg;
+      this.state.preWarpFovDeg = this.trFrameOutScratch.preWarpFovDeg;
+      this.state.lensK1 = this.trFrameOutScratch.lensK1;
+      this.state.lensK2 = this.trFrameOutScratch.lensK2;
+      this.state.interiorWeight = this.trFrameOutScratch.interiorWeight;
+      this.state.goproWeight = this.trFrameOutScratch.goproWeight;
+      this.state.hudGlassWeight = this.trFrameOutScratch.hudGlassWeight;
+      this.state.externalHudWeight = this.trFrameOutScratch.externalHudWeight;
+      this.state.flybyWeight = this.trFrameOutScratch.flybyWeight;
     } else {
       this.state.worldPosition.copy(this.modePos);
       this.state.quaternion.copy(this.modeQuat);
-      this.evalWeightsForView(this.view, this.lensWeights);
-      computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, this.flybyDistM, this.curLensParams);
+      this.state.displayedFovDeg = this.modeDispFov;
+      this.state.preWarpFovDeg = this.modePreFov;
+      this.state.lensK1 = this.modeLensK1;
+      this.state.lensK2 = this.modeLensK2;
       this.finalizeCompletedStateWeights();
     }
 
     this.hasValidState = true;
 
-    // 4. Exterior/transition vs interior terrain clearance (after blend so zero transitions dip underground!)
-    this.enforceTerrainClearance(ctx, env);
-
-    // Update current displayed velocities for any subsequent interruption
-    const displayedOffset = this.v8.subVectors(this.state.worldPosition, ctx.jetPosition);
-    const nowLocal = this.v7.copy(displayedOffset).divideScalar(safeUpm).applyQuaternion(qInv);
-    if (this.hasPrevDisplayed && dt > 1e-4) {
-      this.curOffsetVel.subVectors(displayedOffset, this.prevDisplayedOffset).divideScalar(dt);
-      this.curLocalVel.subVectors(nowLocal, this.prevDisplayedLocalPos).divideScalar(dt);
-      const maxW = 2800 * ctx.upm;
-      if (this.curOffsetVel.lengthSq() > maxW * maxW) this.curOffsetVel.setLength(maxW);
-      if (this.curLocalVel.lengthSq() > 2500) this.curLocalVel.setLength(50);
-      this.curDispFovVel = THREE.MathUtils.clamp((this.state.displayedFovDeg - this.prevDisplayedDispFov) / dt, -140, 140);
-    } else {
-      this.curOffsetVel.set(0, 0, 0);
-      this.curLocalVel.set(0, 0, 0);
-      this.curDispFovVel = 0;
+    // 4. Terrain clearance:
+    // Resting chase is ALREADY terrain-safe & post-avoidance whole-aircraft re-solved inside ChaseFraming.ts,
+    // so NEVER overwrite resting chase orientation! Keep enforceTerrainClearance active for transitions & other views.
+    if (this.transitions.isActive || this.view !== 'chase' || !this.lastChaseTerrainSafe) {
+      this.enforceTerrainClearance(ctx, env);
     }
-    this.prevDisplayedOffset.copy(displayedOffset);
-    this.prevDisplayedLocalPos.copy(nowLocal);
-    this.prevDisplayedDispFov = this.state.displayedFovDeg;
-    this.hasPrevDisplayed = true;
 
-    // 5. Coordinate ALL dependent optical/overlay/visibility parameters on the SAME effective state
-    const eyeWorld = this.v5.copy(ctx.eyeLocal).applyQuaternion(ctx.jetQuaternion).multiplyScalar(safeUpm).add(ctx.jetPosition);
+    // 5. Record final displayed pose & FOV for C2 velocity-continuous future transitions / mid-flight interruptions
+    this.transitions.recordDisplayedSample(
+      dt,
+      ctx.jetPosition,
+      ctx.jetQuaternion,
+      safeUpm,
+      this.state.worldPosition,
+      this.state.quaternion,
+      this.state.displayedFovDeg,
+    );
+
+    // 6. Synchronize ALL dependent optical/overlay/visibility parameters on the SAME EffectiveCameraState
+    const eyeWorld = this.v5
+      .copy(ctx.eyeLocal)
+      .applyQuaternion(ctx.jetQuaternion)
+      .multiplyScalar(safeUpm)
+      .add(ctx.jetPosition);
     const camToEyeM = this.state.worldPosition.distanceTo(eyeWorld) / safeUpm;
 
-    this.state.lensK1 = this.curLensParams.k1;
-    this.state.lensK2 = this.curLensParams.k2;
     this.state.goproProjectionWeight = 0; // Unified under rectangular polynomial (lensK1, lensK2) across all 4 modes
     this.state.helmetWeight = this.state.goproWeight * THREE.MathUtils.smoothstep(this.state.interiorWeight, 0.72, 0.98);
     this.state.canopyInsideWeight = this.state.interiorWeight;
@@ -1285,8 +942,8 @@ export class FlightCameraController {
     this.state.actionCamVibration = this.state.goproWeight * ctx.vibration;
     const gopBaseExp = ctx.airDensity > 0 ? 0.89 : 1.12;
     this.state.exposureTargetBias = THREE.MathUtils.lerp(0.98, gopBaseExp, this.state.goproWeight);
-    this.state.flybySituation = this.flybyActiveSit;
-    this.state.flybyBeatName = this.flybyBeatNameNow;
+    this.state.flybySituation = this.flybyDirector.currentSituation;
+    this.state.flybyBeatName = this.flybyDirector.currentBeatName;
 
     const camDistAboveGround = ctx.nearestCenter
       ? Math.max(0, this.state.worldPosition.distanceTo(ctx.nearestCenter) - ctx.sampleSurfaceRadius(this.state.worldPosition))
@@ -1299,72 +956,25 @@ export class FlightCameraController {
   }
 
   private finalizeCompletedStateWeights(): void {
-    this.state.preWarpFovDeg = this.modePreFov;
-    this.state.displayedFovDeg = this.modeDispFov;
-    this.state.interiorWeight = this.interiorWeightForView(this.view);
-    this.state.goproWeight = this.goproWeightForView(this.view);
-    this.state.hudGlassWeight = this.hudGlassWeightForView(this.view);
-    this.state.externalHudWeight = this.externalHudWeightForView(this.view);
+    const isInterior = this.view === 'cockpit' || this.view === 'gopro';
+    this.state.interiorWeight = isInterior ? 1 : 0;
+    this.state.goproWeight = this.view === 'gopro' ? 1 : 0;
+    this.state.hudGlassWeight = isInterior ? 1 : 0;
+    this.state.externalHudWeight = this.view === 'chase' ? 1 : 0;
     this.state.flybyWeight = this.view === 'flyby' ? 1 : 0;
-  }
-
-  private stepChaseFilters(dt: number, ctx: FlightCameraUpdateContext): void {
-    const absAoa = Math.abs(ctx.aoaDeg);
-    const velLenSq = ctx.jetVelocity.lengthSq();
-    const velBlendBase =
-      ctx.airDensity > 0.02 && ctx.speedMps > 25 && velLenSq > 1e-12
-        ? THREE.MathUtils.smoothstep(absAoa, 8, 34) * (ctx.cobraT >= 0 ? 0.80 : ctx.fbwMode === 'psm' ? 0.65 : 0.45)
-        : 0;
-
-    this.chaseTargetQuat.copy(ctx.jetQuaternion);
-    if (velBlendBase > 0.005 && velLenSq > 1e-12) {
-      const jetFwd = this.v1.set(0, 0, -1).applyQuaternion(ctx.jetQuaternion);
-      const velDirNow = this.v2.copy(ctx.jetVelocity).normalize();
-      this.chaseVelDir.lerp(velDirNow, expBlend(dt, 0.05)).normalize();
-      const dotFV = THREE.MathUtils.clamp(jetFwd.dot(this.chaseVelDir), -1, 1);
-
-      const antiparallelFade = THREE.MathUtils.smoothstep(dotFV, -0.99, -0.78);
-      const effBlend = velBlendBase * antiparallelFade;
-      if (effBlend > 0.002) {
-        if (dotFV < -0.985) {
-          const rightAxis = this.v3.set(1, 0, 0).applyQuaternion(ctx.jetQuaternion).normalize();
-          this.q1.setFromAxisAngle(rightAxis, Math.PI * 0.96);
-        } else {
-          this.q1.setFromUnitVectors(jetFwd, this.chaseVelDir);
-        }
-        this.chaseVelQuat.copy(this.q1).multiply(ctx.jetQuaternion).normalize();
-        this.chaseTargetQuat.slerp(this.chaseVelQuat, effBlend);
-      }
-    }
-
-    const chaseRotTau = ctx.cobraT >= 0 ? 0.22 : 0.14;
-    this.chaseQuat.slerp(this.chaseTargetQuat, expBlend(dt, chaseRotTau)).normalize();
-
-    if (!ctx.lookDragging && this.view === 'chase') {
-      ctx.lookTarget.multiplyScalar(Math.exp(-1.8 * dt));
-    }
-
-    // Directional lead during turns & pitch-G maneuvers (opens turning space ahead of nose)
-    const env = ctx.airframeEnvelope ?? defaultAirframeEnvelope('kestrel', ctx.jetLengthM);
-    const turnScale = THREE.MathUtils.clamp(env.spanM * 0.16, 1.0, 2.8);
-    const leadTargetX = THREE.MathUtils.clamp((ctx.jetRates.z * 0.38 - ctx.jetRates.y * 0.72) * turnScale, -turnScale, turnScale);
-    const leadTargetY = THREE.MathUtils.clamp((ctx.gLoad - 1) * 0.11 - ctx.jetRates.x * 0.45, -0.9, 1.3);
-    [this.chaseLeadX, this.chaseLeadXVel] = stepCriticallyDamped(this.chaseLeadX, this.chaseLeadXVel, leadTargetX, 0.19, dt);
-    [this.chaseLeadY, this.chaseLeadYVel] = stepCriticallyDamped(this.chaseLeadY, this.chaseLeadYVel, leadTargetY, 0.19, dt);
   }
 
   private evaluateDestinationMode(
     targetView: JetView,
     dt: number,
     ctx: FlightCameraUpdateContext,
+    env: AirframeEnvelope,
     aeroBuffet: number,
     shakeTotal: number,
     lensStyle: FlightLensStyle,
     outPos: THREE.Vector3,
     outQuat: THREE.Quaternion,
   ): void {
-    const env = ctx.airframeEnvelope ?? defaultAirframeEnvelope('kestrel', ctx.jetLengthM);
-
     if (targetView === 'cockpit') {
       const turn = Math.abs(Math.sin(this.head.x));
       const back = Math.max(0, -Math.cos(this.head.x));
@@ -1379,7 +989,9 @@ export class FlightCameraController {
         -this.headDrop * 0.55 + bio.offsetPosLocal.y + 0.045 * back + 0.025 * Math.max(0, this.head.y) + tremorY,
         0.045 * turn - 0.035 * Math.max(0, this.head.y) + this.lonShiftNow * 0.7 + bio.offsetPosLocal.z,
       );
-      this.state.headOffset = { x: lean.x, y: lean.y, z: lean.z };
+      this.state.headOffset.x = lean.x;
+      this.state.headOffset.y = lean.y;
+      this.state.headOffset.z = lean.z;
 
       const eyeWorld = this.v2.copy(ctx.eyeLocal).add(lean).applyQuaternion(ctx.jetQuaternion).multiplyScalar(ctx.upm);
       outPos.copy(ctx.jetPosition).add(eyeWorld);
@@ -1393,10 +1005,12 @@ export class FlightCameraController {
 
       this.evalWeightsForView('cockpit', this.lensWeights);
       computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, 50, this.curLensParams);
+      this.modeLensK1 = this.curLensParams.k1;
+      this.modeLensK2 = this.curLensParams.k2;
 
       const cockpitBoost = 1 + (this.fovBoostNow - 1) * 0.42;
       this.modeDispFov = computeResponsiveFovDeg(this.insideFovNow * 0.94, cockpitBoost, ctx.aspect, 98);
-      this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.curLensParams.k1, this.curLensParams.k2, 118);
+      this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.modeLensK1, this.modeLensK2, 118);
 
       const rotShakeAmp = shakeTotal * 0.0028;
       if (rotShakeAmp > 1e-5) {
@@ -1421,12 +1035,15 @@ export class FlightCameraController {
       const bio = this.pilotHeadPose;
       const freeLookActive = ctx.lookDragging || ctx.mouseHeadActive || Math.hypot(ctx.lookTarget.x, ctx.lookTarget.y) > 0.08;
       const bioGazeScale = freeLookActive ? 0.12 : 0.72;
+
       const lean = this.v1.set(
         mountDeltaX - Math.sin(this.head.x) * 0.08 + this.aosSwayNow * 0.45 + bio.offsetPosLocal.x * 0.7 + tremorX,
         mountDeltaY - this.headDrop * 0.45 + bio.offsetPosLocal.y * 0.7 + 0.035 * back + 0.02 * Math.max(0, this.head.y) + tremorY,
         mountDeltaZ + 0.035 * turn - 0.03 * Math.max(0, this.head.y) + this.lonShiftNow * 0.55 + bio.offsetPosLocal.z * 0.7,
       );
-      this.state.headOffset = { x: lean.x, y: lean.y, z: lean.z };
+      this.state.headOffset.x = lean.x;
+      this.state.headOffset.y = lean.y;
+      this.state.headOffset.z = lean.z;
 
       const eyeWorld = this.v2.copy(ctx.eyeLocal).add(lean).applyQuaternion(ctx.jetQuaternion).multiplyScalar(ctx.upm);
       outPos.copy(ctx.jetPosition).add(eyeWorld);
@@ -1460,11 +1077,13 @@ export class FlightCameraController {
 
       this.evalWeightsForView('gopro', this.lensWeights);
       computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, 50, this.curLensParams);
+      this.modeLensK1 = this.curLensParams.k1;
+      this.modeLensK2 = this.curLensParams.k2;
 
       const goproBoost = 1 + (this.fovBoostNow - 1) * 0.35;
       const centerBase = this.goproLensMode === 'superview' ? 74 : this.goproLensMode === 'wide' ? 76 : 80;
       this.modeDispFov = computeResponsiveFovDeg(centerBase * (this.insideFovNow / 74), goproBoost, ctx.aspect, 96);
-      this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.curLensParams.k1, this.curLensParams.k2, 122);
+      this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.modeLensK1, this.modeLensK2, 122);
 
       const goproShakeAmp = (shakeTotal * 0.45 + (ctx.boosting ? 0.08 : 0)) * 0.0018;
       if (goproShakeAmp > 1e-5) {
@@ -1476,602 +1095,107 @@ export class FlightCameraController {
     }
 
     if (targetView === 'chase') {
-      this.evaluateChase(dt, ctx, env, aeroBuffet, shakeTotal, lensStyle, outPos, outQuat);
+      this.state.headOffset.x = 0;
+      this.state.headOffset.y = 0;
+      this.state.headOffset.z = 0;
+
+      const c = this.chaseSolveCtx;
+      c.dt = dt;
+      c.timeSec = ctx.timeSec;
+      c.aspect = ctx.aspect;
+      c.upm = ctx.upm;
+      c.kmPerUnit = ctx.kmPerUnit;
+      c.airDensity = ctx.airDensity;
+      c.speedMps = ctx.speedMps;
+      c.mach = ctx.mach;
+      c.gLoad = ctx.gLoad;
+      c.aoaDeg = ctx.aoaDeg;
+      c.boosting = ctx.boosting;
+      c.afterburnerStage = ctx.afterburnerStage;
+      c.airbrakeActive = ctx.airbrakeActive;
+      c.cobraT = ctx.cobraT;
+      c.fbwMode = ctx.fbwMode;
+      c.shakeTotal = shakeTotal;
+      c.jetPosition = ctx.jetPosition;
+      c.jetQuaternion = ctx.jetQuaternion;
+      c.jetVelocity = ctx.jetVelocity;
+      c.jetRates = ctx.jetRates;
+      c.jetLengthM = ctx.jetLengthM;
+      c.nearestCenter = ctx.nearestCenter;
+      c.planetUp = ctx.planetUp;
+      c.sampleSurfaceRadius = ctx.sampleSurfaceRadius;
+      c.lookTarget = ctx.lookTarget;
+      c.lookDragging = ctx.lookDragging;
+      c.orbitActive = this.view === 'chase';
+      c.chaseZoomScale = this.state.chaseZoomScale;
+      c.airframeEnvelope = env;
+      c.gearDown = ctx.gearDown;
+      c.flightLensStyle = lensStyle;
+      c.goproLensMode = this.goproLensMode;
+      c.hudExclusions = ctx.hudExclusions;
+      c.fovBoostNow = this.fovBoostNow;
+      c.accelFovSmooth = this.accelFovSmooth;
+
+      const res = solveChaseCameraFrame(this.chaseState, c, outPos, outQuat);
+      this.modeDispFov = res.displayedFovDeg;
+      this.modePreFov = res.preWarpFovDeg;
+      this.modeLensK1 = res.lensK1;
+      this.modeLensK2 = res.lensK2;
+      this.state.chaseDistM = res.chaseDistM;
+      this.lastChaseTerrainSafe = res.terrainSafe;
       return;
     }
 
-    this.state.headOffset = { x: 0, y: 0, z: 0 };
-    this.evaluateFlyby(dt, ctx, env, lensStyle, outPos, outQuat);
-  }
+    // targetView === 'flyby': delegate directly to CarX two-trajectory FlybyDirector
+    this.state.headOffset.x = 0;
+    this.state.headOffset.y = 0;
+    this.state.headOffset.z = 0;
 
-  private evaluateChase(
-    dt: number,
-    ctx: FlightCameraUpdateContext,
-    env: AirframeEnvelope,
-    _aeroBuffet: number,
-    shakeTotal: number,
-    lensStyle: FlightLensStyle,
-    outPos: THREE.Vector3,
-    outQuat: THREE.Quaternion,
-  ): void {
-    this.state.headOffset = { x: 0, y: 0, z: 0 };
-    const safeAspect = Math.max(0.35, ctx.aspect);
-    const absAoa = Math.abs(ctx.aoaDeg);
-    const cobraFrac = ctx.cobraT >= 0 ? THREE.MathUtils.smoothstep(absAoa, 18, 65) : 0;
-    const orbitYaw = this.view === 'chase' ? ctx.lookTarget.x : 0;
-    const orbitPitch = this.view === 'chase' ? ctx.lookTarget.y * 0.8 : 0;
-
-    this.evalWeightsForView('chase', this.lensWeights);
-    computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, 50, this.curLensParams);
-    const k1 = this.curLensParams.k1;
-    const k2 = this.curLensParams.k2;
-
-    // 1. Dynamic FOV responds strictly to speed/accel/boost/braking, angular maneuver anticipation, & terrain relief
-    const speedGlow = THREE.MathUtils.clamp((this.fovBoostNow - 1) * 28, -2, 8);
-    const brakeTrim = ctx.airbrakeActive ? -2.8 : 0;
-    const rateMag = Math.hypot(ctx.jetRates.x, ctx.jetRates.y, ctx.jetRates.z);
-    const maneuverFov = THREE.MathUtils.clamp(
-      Math.max(0, rateMag - 0.16) * 3.4 + Math.max(0, ctx.gLoad - 2.2) * 0.9 + cobraFrac * 5.2,
-      0,
-      8.0,
-    );
-    const rawCenterFov = 53.5 + speedGlow + this.accelFovSmooth + brakeTrim + maneuverFov + this.chaseTerrainFovBonus;
-    const centerFovDeg = computeResponsiveFovDeg(rawCenterFov, 1, safeAspect, 78);
-    const preWarpFovDeg = solvePreWarpFovDeg(centerFovDeg, k1, k2, 108);
-
-    // 2. Analytic envelope-adapted base distance (scales identically across Su-30, Gripen, Kestrel & portrait/ultrawide)
-    const userZoom = THREE.MathUtils.clamp(ctx.chaseZoomScale ?? 1, 0.55, 2.8);
-    const tanCenterH = Math.tan(THREE.MathUtils.degToRad(centerFovDeg * 0.5)) * safeAspect;
-    const targetSpanFrac = safeAspect < 1.1 ? 0.56 : 0.49;
-    const wingCenterZ = env.samplePointsLocal[1]?.[2] ?? (env.centerLocal[2] + env.lengthM * 0.14);
-    const spanFitDist = (0.5 * env.spanM) / Math.max(0.14, targetSpanFrac * tanCenterH) + Math.max(0, wingCenterZ - env.centerLocal[2]);
-    const minTailDist = Math.max(env.boxMax[2] - env.centerLocal[2] + Math.max(4.4, env.heightM * 0.82), env.lengthM * 0.72);
-    const baseArmM = THREE.MathUtils.clamp(Math.max(spanFitDist, minTailDist), 12.0, 68.0) * userZoom;
-
-    const jetInvQuat = this.q3.copy(ctx.jetQuaternion).invert();
-    const hullCenter = this.chaseHullCenter.fromArray(env.centerLocal).applyQuaternion(ctx.jetQuaternion)
-      .multiplyScalar(ctx.upm).add(ctx.jetPosition);
-
-    // Decoupled chase position (orbit around aircraft center in chase frame) + independent aim-target look
-    // More positive aimUpM pitches camera up (lowering aircraft on screen); smaller/negative aimUpM lifts aircraft up.
-    const composeLocalChasePose = (
-      pullScale: number,
-      aimUpOffsetM: number,
-      sideShiftM: number,
-      liftShiftM: number,
-      armScale: number,
-    ): void => {
-      const armDist = baseArmM * pullScale * armScale;
-      const elevOffsetM = armDist * 0.21;
-
-      // Orbit yaw & pitch move the chase arm in the chase frame without fighting aim framing
-      this.e1.set(orbitPitch - 0.04 * cobraFrac, orbitYaw, 0, 'YXZ');
-      this.q1.setFromEuler(this.e1);
-      const armFrame = this.q4.copy(this.chaseQuat).multiply(this.q1).normalize();
-
-      const camOffsetWorld = this.v1
-        .set(this.chaseLeadX + sideShiftM, elevOffsetM + this.chaseLeadY, armDist)
-        .applyQuaternion(armFrame)
-        .multiplyScalar(ctx.upm);
-      outPos.copy(hullCenter).add(camOffsetWorld).addScaledVector(ctx.planetUp, liftShiftM * ctx.upm);
-
-      const aimTargetWorld = this.v2
-        .set(this.chaseLeadX, aimUpOffsetM + this.chaseLeadY, 0)
-        .applyQuaternion(this.chaseQuat)
-        .multiplyScalar(ctx.upm)
-        .add(hullCenter);
-
-      // Compute camera orientation looking from outPos -> aimTargetWorld while preserving armFrame's roll/up
-      const camDir = this.v3.subVectors(aimTargetWorld, outPos);
-      if (camDir.lengthSq() > (0.001 * ctx.upm) ** 2) camDir.normalize();
-      else camDir.set(0, 0, -1).applyQuaternion(armFrame);
-      const armUp = this.v5.set(0, 1, 0).applyQuaternion(armFrame).normalize();
-      this.m1.lookAt(this.v6.set(0, 0, 0), camDir, armUp);
-      outQuat.setFromRotationMatrix(this.m1);
-
-      this.camLocalPosTmp.subVectors(outPos, ctx.jetPosition).divideScalar(Math.max(1e-12, ctx.upm)).applyQuaternion(jetInvQuat);
-      this.camLocalQuatTmp.copy(jetInvQuat).multiply(outQuat).normalize();
-      this.camLocalInvQuatTmp.copy(this.camLocalQuatTmp).invert();
-    };
-
-    // First-frame instantaneous fixed-point fit so frame 1 is immediately whole-aircraft safe!
-    if (!this.chaseFramingInit) {
-      let fitPull = 1.0;
-      let fitAimUpM = THREE.MathUtils.clamp(env.heightM * 0.28, 1.0, 2.6);
-      for (let iter = 0; iter < 5; iter++) {
-        composeLocalChasePose(fitPull, fitAimUpM, 0, 0, 1);
-        const m = evaluateChaseEnvelopeProjection({
-          envelope: env,
-          gearDown: !!ctx.gearDown,
-          camLocalPos: this.camLocalPosTmp,
-          camLocalInvQuat: this.camLocalInvQuatTmp,
-          preWarpFovDeg,
-          aspect: safeAspect,
-          lensK1: k1,
-          lensK2: k2,
-          hudExclusions: ctx.hudExclusions,
-          out: this.chaseMetrics,
-          scratchVec: this.v4,
-          scratchPair: this.scratchPair,
-        });
-        const desiredW = safeAspect < 1.1 ? 0.56 : 0.49;
-        if (m.behindCamera || m.maxSy > 0.90 || m.hudOverlap > 0.005 || m.widthFrac > desiredW + 0.03) {
-          const factor = Math.max(
-            m.behindCamera ? 1.45 : 1.0,
-            m.widthFrac / Math.max(0.25, desiredW),
-            m.hudOverlap > 0.005 ? 1.09 : 1.0,
-          );
-          fitPull = THREE.MathUtils.clamp(fitPull * THREE.MathUtils.clamp(factor, 1.0, 1.35), 0.85, 2.2);
-        } else if (m.maxSy < 0.82 && m.minSy > 0.18 && m.hudOverlap === 0 && m.widthFrac < desiredW - 0.04) {
-          const shrink = THREE.MathUtils.clamp(m.widthFrac / Math.max(0.25, desiredW), 0.84, 1.0);
-          fitPull = THREE.MathUtils.clamp(fitPull * shrink, 0.84, 2.2);
-        }
-        // Lower aimUpM (aim slightly lower) to lift aircraft up toward centerSy in [0.55, 0.59] & keep maxSy <= 0.87
-        const errY = Math.max(m.centerSy - 0.57, m.maxSy - 0.86);
-        if (Math.abs(errY) > 0.012) {
-          fitAimUpM = THREE.MathUtils.clamp(fitAimUpM - errY * baseArmM * fitPull * 0.65, -4.5, 4.5);
-        }
-      }
-      this.chaseSafetyPullSmooth = fitPull;
-      this.chaseAimUpRadSmooth = fitAimUpM;
-      this.chaseFramingInit = true;
-    }
-
-    // 3. Terrain-First Avoidance: (1) Lift along up FIRST -> (2) Ridge lateral clear SECOND -> (3) Arm compress + FOV last
-    let desiredLiftM = 0;
-    let desiredSideM = 0;
-    let desiredArmScale = 1.0;
-    let desiredTerrainFov = 0;
-
-    if (ctx.nearestCenter) {
-      const kmN = Math.max(1e-9, ctx.kmPerUnit);
-      const minClearM = Math.max(12.0, env.heightM * 1.5);
-      const minClearUnits = (minClearM / 1000) / kmN;
-
-      composeLocalChasePose(this.chaseSafetyPullSmooth, this.chaseAimUpRadSmooth, 0, 0, 1);
-      const camR = outPos.distanceTo(ctx.nearestCenter);
-      const surfR = ctx.sampleSurfaceRadius(outPos);
-      let midDeficitUnits = 0;
-      for (const f of [0.4, 0.72]) {
-        this.v2.lerpVectors(ctx.jetPosition, outPos, f);
-        const mSurf = ctx.sampleSurfaceRadius(this.v2);
-        const mClear = 0.0065 / kmN;
-        midDeficitUnits = Math.max(midDeficitUnits, mSurf + mClear - this.v2.distanceTo(ctx.nearestCenter));
-      }
-      const deficitUnits = Math.max(surfR + minClearUnits - camR, midDeficitUnits);
-      const deficitM = Math.max(0, deficitUnits * kmN * 1000);
-
-      if (deficitM > 0.2) {
-        const fullArm = baseArmM * this.chaseSafetyPullSmooth;
-        const maxLift = fullArm * 0.58;
-        desiredLiftM = Math.min(maxLift, deficitM * 1.15);
-
-        if (deficitM > maxLift * 0.75) {
-          const camRight = this.v4.set(1, 0, 0).applyQuaternion(outQuat).normalize();
-          const probeDistUnits = (Math.min(14, env.spanM * 0.95) / 1000) / kmN;
-          const rL = ctx.sampleSurfaceRadius(this.v2.copy(outPos).addScaledVector(camRight, -probeDistUnits));
-          const rR = ctx.sampleSurfaceRadius(this.v3.copy(outPos).addScaledVector(camRight, probeDistUnits));
-          const diffM = (rR - rL) * kmN * 1000;
-          if (Math.abs(diffM) > 2.5) {
-            this.flybyTerrainSideSign = diffM < 0 ? 1 : -1;
-          }
-          desiredSideM = this.flybyTerrainSideSign * Math.min(12, env.spanM * 0.75);
-        }
-
-        const remainingM = Math.max(0, deficitM - desiredLiftM * 0.85);
-        if (remainingM > 2.5) {
-          desiredArmScale = THREE.MathUtils.clamp(1 - remainingM / Math.max(8, fullArm), 0.54, 1.0);
-          desiredTerrainFov = THREE.MathUtils.clamp((1 - desiredArmScale) * 32, 0, 18);
-        }
-      }
-    }
-
-    this.chaseTerrainLiftM += (desiredLiftM - this.chaseTerrainLiftM) * expBlend(dt, 0.14);
-    this.chaseTerrainSideM += (desiredSideM - this.chaseTerrainSideM) * expBlend(dt, 0.20);
-    this.chaseTerrainArmScale += (desiredArmScale - this.chaseTerrainArmScale) * expBlend(dt, 0.12);
-    this.chaseTerrainFovBonus += (desiredTerrainFov - this.chaseTerrainFovBonus) * expBlend(dt, 0.14);
-
-    // 4. Evaluate final screen-space envelope projection & smoothly adjust orthogonal safety guards (deadbanded)
-    composeLocalChasePose(
-      this.chaseSafetyPullSmooth,
-      this.chaseAimUpRadSmooth,
-      this.chaseTerrainSideM,
-      this.chaseTerrainLiftM,
-      this.chaseTerrainArmScale,
-    );
-
-    const metrics = evaluateChaseEnvelopeProjection({
-      envelope: env,
-      gearDown: !!ctx.gearDown,
-      camLocalPos: this.camLocalPosTmp,
-      camLocalInvQuat: this.camLocalInvQuatTmp,
-      preWarpFovDeg,
-      aspect: safeAspect,
-      lensK1: k1,
-      lensK2: k2,
-      hudExclusions: ctx.hudExclusions,
-      out: this.chaseMetrics,
-      scratchVec: this.v4,
-      scratchPair: this.scratchPair,
-    });
-
-    const maxSpanTarget = safeAspect < 1.1 ? 0.64 : 0.57;
-    const minSpanTarget = safeAspect < 1.1 ? 0.44 : 0.45;
-    const edgeViolation =
-      metrics.behindCamera ||
-      metrics.minSx < 0.06 ||
-      metrics.maxSx > 0.94 ||
-      metrics.minSy < 0.11 ||
-      metrics.maxSy > 0.935 ||
-      metrics.hudOverlap > 0.008;
-
-    let targetPull = this.chaseSafetyPullSmooth;
-    if (edgeViolation || metrics.widthFrac > maxSpanTarget) {
-      const ratioW = metrics.widthFrac / Math.max(0.25, safeAspect < 1.1 ? 0.56 : 0.51);
-      const hudBump = metrics.hudOverlap > 0.008 ? 1 + Math.min(0.22, metrics.hudOverlap * 2.2) : 1;
-      const sideOrTopBump = 1 + 2 * Math.max(0, 0.06 - metrics.minSx, metrics.maxSx - 0.94, 0.11 - metrics.minSy);
-      const bottomBump = metrics.maxSy > 0.925 ? 1 + (metrics.maxSy - 0.90) * 1.6 : 1;
-      targetPull = THREE.MathUtils.clamp(
-        this.chaseSafetyPullSmooth * Math.max(ratioW, hudBump, sideOrTopBump, bottomBump, metrics.behindCamera ? 1.35 : 1.0),
-        0.85,
-        2.2,
+    if (this.pendingFlybySpawn) {
+      const safeUpm = Math.max(1e-12, ctx.upm);
+      const spawnWorldPos = this.v1.copy(ctx.jetPosition).addScaledVector(this.pendingFlybyOffsetM, safeUpm);
+      this.flybyDirector.spawnFromCameraPose(
+        spawnWorldPos,
+        this.pendingFlybyQuat,
+        ctx.jetPosition,
+        ctx.jetQuaternion,
+        ctx.planetUp,
+        env,
+        safeUpm,
+        this.pendingFlybyFromInterior,
+        this.pendingFlybyRelVelWorld,
       );
-    } else if (
-      metrics.widthFrac < minSpanTarget &&
-      metrics.maxSy < 0.83 &&
-      metrics.hudOverlap === 0 &&
-      this.chaseSafetyPullSmooth > 1.01
-    ) {
-      targetPull = THREE.MathUtils.clamp(
-        this.chaseSafetyPullSmooth * (metrics.widthFrac / minSpanTarget),
-        1.0,
-        2.2,
-      );
+      this.pendingFlybySpawn = false;
     }
 
-    const pullTau = targetPull > this.chaseSafetyPullSmooth ? 0.075 : 0.85;
-    [this.chaseSafetyPullSmooth, this.chaseSafetyPullVel] = stepCriticallyDamped(
-      this.chaseSafetyPullSmooth,
-      this.chaseSafetyPullVel,
-      targetPull,
-      pullTau,
-      dt,
-    );
+    const fc = this.flybyCtx;
+    fc.aspect = ctx.aspect;
+    fc.upm = ctx.upm;
+    fc.kmPerUnit = ctx.kmPerUnit;
+    fc.airDensity = ctx.airDensity;
+    fc.speedMps = ctx.speedMps;
+    fc.gLoad = ctx.gLoad;
+    fc.aoaDeg = ctx.aoaDeg;
+    fc.cobraT = ctx.cobraT;
+    fc.jetPosition = ctx.jetPosition;
+    fc.jetQuaternion = ctx.jetQuaternion;
+    fc.jetVelocity = ctx.jetVelocity;
+    fc.jetRates = ctx.jetRates;
+    fc.jetLengthM = ctx.jetLengthM;
+    fc.nearestCenter = ctx.nearestCenter;
+    fc.hasHorizon = ctx.hasHorizon;
+    fc.planetUp = ctx.planetUp;
+    fc.sampleSurfaceRadius = ctx.sampleSurfaceRadius;
+    fc.airframeEnvelope = env;
+    fc.flightLensStyle = lensStyle;
+    fc.goproLensMode = this.goproLensMode;
+    fc.reducedMotion = ctx.reducedMotion;
 
-    // Center Y & bottom clearance regulator (aimUpM controls target height cleanly)
-    let aimTargetM = this.chaseAimUpRadSmooth;
-    const stepGainM = Math.max(4, baseArmM * this.chaseSafetyPullSmooth * 0.55);
-    if (metrics.maxSy > 0.91 || metrics.centerSy > 0.61) {
-      const push = Math.max(metrics.maxSy - 0.89, metrics.centerSy - 0.58);
-      aimTargetM = THREE.MathUtils.clamp(this.chaseAimUpRadSmooth - push * stepGainM, -5.0, 5.0);
-    } else if (metrics.centerSy < 0.53 && metrics.maxSy < 0.82 && metrics.minSy > 0.16) {
-      aimTargetM = THREE.MathUtils.clamp(this.chaseAimUpRadSmooth + (0.55 - metrics.centerSy) * stepGainM * 0.8, -5.0, 5.0);
-    }
-    const aimTau = aimTargetM < this.chaseAimUpRadSmooth ? 0.085 : 0.45;
-    [this.chaseAimUpRadSmooth, this.chaseAimUpRadVel] = stepCriticallyDamped(
-      this.chaseAimUpRadSmooth,
-      this.chaseAimUpRadVel,
-      aimTargetM,
-      aimTau,
-      dt,
-    );
-
-    this.modeDispFov = centerFovDeg;
-    this.modePreFov = preWarpFovDeg;
-    this.state.chaseDistM = baseArmM * this.chaseSafetyPullSmooth * this.chaseTerrainArmScale;
-
-    const chaseShakeAmp = (shakeTotal * 0.72 + (ctx.boosting ? 0.14 : 0)) * 0.002;
-    if (chaseShakeAmp > 1e-5) {
-      const t = ctx.timeSec * 31;
-      this.q2.setFromAxisAngle(this.v3.set(1, 0, 0), Math.sin(t) * Math.sin(t * 0.37) * chaseShakeAmp);
-      outQuat.multiply(this.q2);
-      this.q2.setFromAxisAngle(this.v3.set(0, 1, 0), Math.sin(t * 1.3 + 1) * Math.sin(t * 0.29) * chaseShakeAmp);
-      outQuat.multiply(this.q2).normalize();
-    }
-  }
-
-  private classifyFlybySituation(ctx: FlightCameraUpdateContext): FlybySituation {
-    if (!ctx.hasHorizon || ctx.airDensity < 0.025) return 'space-limb';
-    if (ctx.cobraT >= 0 || Math.abs(ctx.aoaDeg) > 24) return 'cobra-high-aoa';
-    const jetUp = this.v8.set(0, 1, 0).applyQuaternion(ctx.jetQuaternion);
-    const jetFwd = this.v9.set(0, 0, -1).applyQuaternion(ctx.jetQuaternion);
-    const slope = Math.abs(jetFwd.dot(ctx.planetUp));
-    if (slope > 0.62) return 'vertical-climb';
-    const upright = jetUp.dot(ctx.planetUp);
-    if (Math.abs(ctx.jetRates.z) > 0.65 || upright < 0.35) return 'roll-stunt';
-    const aglM = ctx.nearestCenter
-      ? Math.max(0, (ctx.jetPosition.distanceTo(ctx.nearestCenter) - ctx.sampleSurfaceRadius(ctx.jetPosition)) * Math.max(1e-9, ctx.kmPerUnit) * 1000)
-      : 1000;
-    if ((Math.abs(ctx.gLoad) > 1.75 || Math.abs(ctx.jetRates.y) > 0.22 || upright < 0.85) && aglM < 1800) {
-      return 'canyon-turn';
-    }
-    return 'low-pass';
-  }
-
-  private evaluateFlyby(
-    dt: number,
-    ctx: FlightCameraUpdateContext,
-    env: AirframeEnvelope,
-    lensStyle: FlightLensStyle,
-    outPos: THREE.Vector3,
-    outQuat: THREE.Quaternion,
-  ): void {
-    const upm = Math.max(1e-12, ctx.upm);
-    const firstShotFrame = !this.flybyValid;
-    // Carry the rig with the aircraft before springing toward the next shot offset.
-    if (this.flybyValid) {
-      const jetTravel = this.v6.subVectors(ctx.jetPosition, this.flybyPreviousJet);
-      this.flybyPosWorld.add(jetTravel);
-      this.flybyAimWorld.add(jetTravel);
-    }
-    this.flybyPreviousJet.copy(ctx.jetPosition);
-    const velWorldMps = this.v1.copy(ctx.jetVelocity).divideScalar(upm);
-    const spdMps = velWorldMps.length();
-    const fwd = spdMps > 8
-      ? this.v2.copy(velWorldMps).divideScalar(spdMps)
-      : this.v3.set(0, 0, -1).applyQuaternion(ctx.jetQuaternion).normalize();
-
-    const up = this.v4.copy(ctx.planetUp).normalize();
-    const right = this.v5.crossVectors(fwd, up);
-    if (right.lengthSq() < 1e-6) {
-      right.set(1, 0, 0).applyQuaternion(ctx.jetQuaternion);
-      right.addScaledVector(up, -right.dot(up));
-    }
-    right.normalize();
-
-    // 1. Situation classification with hysteresis dwell (1.6s, immediate interrupt for Cobra/space)
-    const candidateSit = this.classifyFlybySituation(ctx);
-    this.flybySitDwellSec += dt;
-    const urgent = candidateSit === 'cobra-high-aoa' || candidateSit === 'space-limb';
-    if (candidateSit !== this.flybyActiveSit && (urgent || this.flybySitDwellSec > 1.6)) {
-      this.flybyActiveSit = candidateSit;
-      this.flybySitDwellSec = 0;
-    }
-
-    // 2. Seeded CarX choreography beat timeline (~21.5s cycle without harsh cuts)
-    this.flybyBeatTimerSec += dt;
-    if (!this.flybyValid || this.flybyBeatTimerSec > 21.5) {
-      this.flybyBeatTimerSec = 0;
-      this.flybyShotIndex += 1;
-      const rng = mulberry32(this.flybySeed + this.flybyShotIndex * 97);
-      this.flybySideSign = rng() > 0.45 ? 1 : -1;
-
-      if (!this.flybyValid && this.flybySpawnNearCurrent) {
-        // Spawn initial drone position smoothly near active camera to keep mode transition continuous!
-        this.flybyPosWorld.copy(ctx.jetPosition).add(this.flybySpawnOffset);
-        const rel = this.v6.subVectors(this.flybyPosWorld, ctx.jetPosition);
-        this.flybySideSign = rel.dot(right) >= 0 ? 1 : -1;
-        this.flybyRelativeVelocity.set(0, 0, 0);
-        this.flybySpawnNearCurrent = false;
-        this.flybyValid = true;
-      } else if (!this.flybyValid) {
-        const initDistUnits = Math.max(env.spanM * 2.2, 42) * upm;
-        this.flybyPosWorld.copy(ctx.jetPosition)
-          .addScaledVector(fwd, initDistUnits * 1.15)
-          .addScaledVector(right, this.flybySideSign * initDistUnits * 0.72)
-          .addScaledVector(up, initDistUnits * 0.28);
-        this.flybyRelativeVelocity.set(0, 0, 0);
-        this.flybyValid = true;
-      }
-    }
-
-    const t = this.flybyBeatTimerSec;
-    const side = this.flybySideSign;
-    const spanScale = Math.max(1.0, env.spanM / 12.0);
-    const minMissForSlewM = Math.max(env.lengthM * 1.4, Math.min(72, spdMps / 2.8));
-
-    // Desired beat offset `(aheadM, sideM, upM)` + drone travel speed fraction `velRatio` + FOV
-    let aheadM = 0;
-    let sideM = 28 * spanScale * side;
-    let upM = 8;
-    let velRatio = 0.85;
-    let aimLeadSec = 0.08;
-    let desiredCenterFov = 54;
-    let dutchRad = 0;
-
-    if (this.flybyActiveSit === 'cobra-high-aoa') {
-      // Wide beam-quarter + slight upward oblique orbit outside pitch plane
-      this.flybyBeatNameNow = 'cobra-showcase';
-      const phase = (t % 7) / 7;
-      aheadM = THREE.MathUtils.lerp(24, -14, phase) * spanScale;
-      sideM = 34 * spanScale * side;
-      upM = THREE.MathUtils.lerp(14, 22, Math.sin(Math.PI * phase));
-      velRatio = 0.92;
-      aimLeadSec = 0.02;
-      desiredCenterFov = 58;
-      dutchRad = -0.10 * side;
-    } else if (this.flybyActiveSit === 'roll-stunt') {
-      // Climbs outside maneuver plane so rolling wings & horizon twist read unmistakably
-      this.flybyBeatNameNow = 'roll-outside-plane';
-      const sweep = Math.sin(t * 0.75);
-      aheadM = THREE.MathUtils.lerp(-22, 18, 0.5 + 0.5 * sweep) * spanScale;
-      sideM = 30 * spanScale * side;
-      upM = 20 + 6 * Math.cos(t * 0.6);
-      velRatio = 0.94;
-      aimLeadSec = 0.06;
-      desiredCenterFov = 56;
-      dutchRad = 0.14 * side * sweep;
-    } else if (this.flybyActiveSit === 'vertical-climb') {
-      this.flybyBeatNameNow = 'vertical-climb-arc';
-      aheadM = -16 * spanScale;
-      sideM = 32 * spanScale * side;
-      upM = 6;
-      velRatio = 0.96;
-      aimLeadSec = 0.10;
-      desiredCenterFov = 56;
-    } else if (this.flybyActiveSit === 'space-limb') {
-      // Orbit showcase: wide curved limb frame behind/beside sunlit fighter
-      this.flybyBeatNameNow = 'space-limb-pan';
-      const theta = t * 0.25;
-      aheadM = Math.sin(theta) * 32 * spanScale;
-      sideM = Math.cos(theta) * 38 * spanScale * side;
-      upM = 16;
-      velRatio = 0.985;
-      aimLeadSec = 0.03;
-      desiredCenterFov = 52;
-    } else if (this.flybyActiveSit === 'canyon-turn') {
-      // Sweeping outer apex CarX bend: reveals turn silhouette + rushing ridges underneath
-      this.flybyBeatNameNow = 'canyon-apex-sweep';
-      const turnDir = ctx.jetRates.z >= 0 ? -1 : 1;
-      aheadM = THREE.MathUtils.lerp(-26, 22, (t % 8) / 8) * spanScale;
-      sideM = 32 * spanScale * turnDir;
-      upM = 14 + 5 * Math.sin(t * 0.7);
-      velRatio = 0.94;
-      aimLeadSec = 0.11;
-      desiredCenterFov = 55;
-      dutchRad = 0.12 * turnDir;
-    } else {
-      // 4-Beat CarX Choreography Cycle (~21.5 s continuous drone film!)
-      if (t < 3.2) {
-        // Beat 0 (0-3.2s): Strong front-quarter cross -> jet sweeps across lens exposing dorsal paint & wing planform
-        this.flybyBeatNameNow = 'front-quarter-cross';
-        const u = THREE.MathUtils.smoothstep(t, 0, 3.2);
-        const startAhead = Math.max(48, Math.min(95, spdMps * 0.36));
-        aheadM = THREE.MathUtils.lerp(startAhead, -18 * spanScale, u);
-        sideM = THREE.MathUtils.lerp(24 * spanScale * side, 20 * spanScale * side, u);
-        upM = THREE.MathUtils.lerp(13, 18, Math.sin(Math.PI * u));
-        velRatio = THREE.MathUtils.lerp(0.45, 0.88, u);
-        aimLeadSec = 0.08;
-        desiredCenterFov = 54;
-        dutchRad = -0.10 * side * (1 - u);
-      } else if (t < 7.5) {
-        // Beat 1 (3.2-7.5s): Trailing low depth-layer chase (ridges/clouds race by beneath wing)
-        this.flybyBeatNameNow = 'depth-layer-trail';
-        const u = (t - 3.2) / 4.3;
-        aheadM = THREE.MathUtils.lerp(-22, -32, u) * spanScale;
-        sideM = THREE.MathUtils.lerp(22, 16, u) * spanScale * side;
-        upM = THREE.MathUtils.lerp(16, 7.5, THREE.MathUtils.smoothstep(u, 0, 0.7));
-        velRatio = 0.96;
-        aimLeadSec = 0.12;
-        desiredCenterFov = 56;
-        dutchRad = 0.08 * side;
-      } else if (t < 13.8) {
-        // Beat 2 (7.5-13.8s): Real overtake! Pulls wing-to-wing briefly showing canopy/livery, then moves ahead into front-quarter
-        this.flybyBeatNameNow = 'overtake-front-quarter';
-        const u = THREE.MathUtils.smoothstep(t, 7.5, 13.8);
-        aheadM = THREE.MathUtils.lerp(-28, 34, u) * spanScale;
-        sideM = THREE.MathUtils.lerp(18, 22, Math.sin(Math.PI * u * 0.6)) * spanScale * side;
-        upM = THREE.MathUtils.lerp(7.5, 11.5, u);
-        velRatio = 1.03; // Drone briefly outpaces to reveal canopy & nose cleanly!
-        aimLeadSec = THREE.MathUtils.lerp(0.10, -0.02, u);
-        desiredCenterFov = THREE.MathUtils.lerp(56, 51, u);
-        dutchRad = -0.09 * side * u;
-      } else {
-        // Beat 3 (13.8-21.5s): Overhead crest reveal, drops beside, then lets jet streak away wide
-        this.flybyBeatNameNow = 'overhead-wide-exit';
-        const u = (t - 13.8) / 7.7;
-        const arcU = THREE.MathUtils.smoothstep(u, 0, 0.55);
-        const exitU = THREE.MathUtils.smoothstep(u, 0.45, 1.0);
-        aheadM = THREE.MathUtils.lerp(28, -58, exitU) * spanScale;
-        sideM = THREE.MathUtils.lerp(22, 34, u) * spanScale * side;
-        upM = THREE.MathUtils.lerp(12, 38, Math.sin(Math.PI * arcU * 0.85)) - exitU * 14;
-        velRatio = THREE.MathUtils.lerp(0.95, 0.62, exitU);
-        aimLeadSec = THREE.MathUtils.lerp(0.02, 0.15, exitU);
-        desiredCenterFov = THREE.MathUtils.lerp(51, 58, exitU);
-        dutchRad = 0.07 * side * (1 - exitU);
-      }
-    }
-
-    // Clamp lateral miss distance when slow drone pan risk rises: v_rel / miss <= 1.35 rad/s
-    const vRelMps = Math.abs(1 - velRatio) * spdMps;
-    const minSafeMiss = Math.max(minMissForSlewM * 0.72, Math.min(68, vRelMps / 1.35));
-    if (Math.hypot(sideM, upM) < minSafeMiss && aheadM < 12 && aheadM > -12) {
-      sideM = (Math.sign(sideM) || side) * Math.sqrt(Math.max(100, minSafeMiss * minSafeMiss - upM * upM));
-    }
-
-    // Compute desired world waypoint around live jet
-    this.flybyDesiredWorld.copy(ctx.jetPosition)
-      .addScaledVector(fwd, aheadM * upm)
-      .addScaledVector(right, sideM * upm)
-      .addScaledVector(up, upM * upm);
-
-    // Multi-point terrain & camera-to-jet LOS obstacle recovery BEFORE moving drone
-    if (ctx.nearestCenter) {
-      const kmN = Math.max(1e-9, ctx.kmPerUnit);
-      const minCamClearUnits = (Math.max(12, env.heightM * 1.6) / 1000) / kmN;
-      const surfD = ctx.sampleSurfaceRadius(this.flybyDesiredWorld);
-      const curD = this.flybyDesiredWorld.distanceTo(ctx.nearestCenter);
-      if (curD < surfD + minCamClearUnits) {
-        this.flybyDesiredWorld.addScaledVector(up, surfD + minCamClearUnits - curD);
-      }
-      // Line-of-sight 3-point terrain check from camera to jet
-      const losClearUnits = (5.0 / 1000) / kmN;
-      let maxLosDeficit = 0;
-      for (const f of [0.25, 0.5, 0.75]) {
-        this.v6.lerpVectors(this.flybyDesiredWorld, ctx.jetPosition, f);
-        const midSurf = ctx.sampleSurfaceRadius(this.v6);
-        maxLosDeficit = Math.max(maxLosDeficit, midSurf + losClearUnits - this.v6.distanceTo(ctx.nearestCenter));
-      }
-      if (maxLosDeficit > 0) {
-        this.flybyDesiredWorld.addScaledVector(up, maxLosDeficit * 1.45);
-      }
-    }
-
-    // Decoupled spring-damper drone motion with feed-forward velocity
-    const driftMps = THREE.MathUtils.clamp((velRatio - 1) * spdMps, -18, 18);
-    const ffVel = this.v6.copy(fwd).multiplyScalar(driftMps * upm);
-    const posErr = this.v7.subVectors(this.flybyDesiredWorld, this.flybyPosWorld);
-    const omegaPos = 3.2;
-    const accel = posErr.multiplyScalar(omegaPos * omegaPos).addScaledVector(this.v8.subVectors(ffVel, this.flybyRelativeVelocity), 2 * omegaPos * 0.92);
-    this.flybyRelativeVelocity.addScaledVector(accel, dt);
-    this.flybyPosWorld.addScaledVector(this.flybyRelativeVelocity, dt);
-
-    // Ensure final flybyPosWorld never dives inside wingspan hull radius of the jet itself
-    const relJet = this.v7.subVectors(this.flybyPosWorld, ctx.jetPosition);
-    const curJetDistM = relJet.length() / upm;
-    const minHullClearM = Math.max(13, env.spanM * 0.95);
-    if (curJetDistM > 1e-4 && curJetDistM < minHullClearM) {
-      this.flybyPosWorld.copy(ctx.jetPosition).addScaledVector(relJet.divideScalar(curJetDistM * upm), minHullClearM * upm);
-    }
-
-    this.flybyDistM = this.flybyPosWorld.distanceTo(ctx.jetPosition) / upm;
-    outPos.copy(this.flybyPosWorld);
-
-    // Decoupled predictive aim point (gives leading space in frame + crisp tracking)
-    const leadLimitM = Math.min(env.lengthM * 0.45, this.flybyDistM * 0.16);
-    const leadM = THREE.MathUtils.clamp(spdMps * aimLeadSec, -leadLimitM, leadLimitM);
-    const desiredAim = this.v6.copy(ctx.jetPosition).addScaledVector(fwd, leadM * upm);
-    if (!this.flybyTrackInit) {
-      this.flybyAimWorld.copy(desiredAim);
-    } else {
-      this.flybyAimWorld.lerp(desiredAim, expBlend(dt, 0.14));
-    }
-
-    const lookFwd = this.v7.subVectors(this.flybyAimWorld, outPos);
-    if (lookFwd.lengthSq() > (0.001 * upm) ** 2) lookFwd.normalize();
-    else lookFwd.copy(fwd);
-
-    // Horizon-consistent planet up + tasteful <= 14° Dutch roll cant
-    const orthoUp = this.v8.copy(up).addScaledVector(lookFwd, -up.dot(lookFwd));
-    if (orthoUp.lengthSq() > 1e-6) orthoUp.normalize();
-    else orthoUp.set(0, 1, 0).applyQuaternion(ctx.jetQuaternion);
-
-    if (Math.abs(dutchRad) > 1e-4) {
-      this.q2.setFromAxisAngle(lookFwd, THREE.MathUtils.clamp(dutchRad, -0.24, 0.24));
-      orthoUp.applyQuaternion(this.q2).normalize();
-    }
-
-    this.m1.lookAt(this.v9.set(0, 0, 0), lookFwd, orthoUp);
-    this.q1.setFromRotationMatrix(this.m1);
-
-    if (!this.flybyTrackInit) {
-      this.flybyTrackQuat.copy(this.q1);
-      this.flybyTrackInit = true;
-    } else {
-      const ang = this.flybyTrackQuat.angleTo(this.q1);
-      const maxSlew = THREE.MathUtils.degToRad(150) * dt;
-      const frac = ang > 1e-5 ? Math.min(1, maxSlew / ang) : 1;
-      this.flybyTrackQuat.slerp(this.q1, Math.min(frac, expBlend(dt, 0.06))).normalize();
-    }
-
-    outQuat.copy(this.flybyTrackQuat);
-    this.evalWeightsForView('flyby', this.lensWeights);
-    computeRectangularLensParams(this.lensWeights, this.goproLensMode, lensStyle, this.flybyDistM, this.curLensParams);
-
-    this.flybyCenterFov = firstShotFrame ? desiredCenterFov :
-      THREE.MathUtils.lerp(this.flybyCenterFov, desiredCenterFov, expBlend(dt, 0.22));
-    this.modeDispFov = computeResponsiveFovDeg(this.flybyCenterFov, 1, ctx.aspect, 76);
-    this.modePreFov = solvePreWarpFovDeg(this.modeDispFov, this.curLensParams.k1, this.curLensParams.k2, 104);
+    const flyRes = this.flybyDirector.update(dt, fc, outPos, outQuat);
+    this.modeDispFov = flyRes.displayedFovDeg;
+    this.modePreFov = flyRes.preWarpFovDeg;
+    this.modeLensK1 = flyRes.lensK1;
+    this.modeLensK2 = flyRes.lensK2;
   }
 
   private enforceTerrainClearance(ctx: FlightCameraUpdateContext, env: AirframeEnvelope): void {
@@ -2086,10 +1210,14 @@ export class FlightCameraController {
     const minAllowedDist = camSurfR + minClearUnits;
 
     if (camDist < minAllowedDist) {
-      this.v1.subVectors(this.state.worldPosition, ctx.nearestCenter).normalize();
+      this.v1.subVectors(this.state.worldPosition, ctx.nearestCenter);
+      if (this.v1.lengthSq() > 1e-12) this.v1.normalize();
+      else this.v1.copy(ctx.planetUp);
       this.state.worldPosition.addScaledVector(this.v1, minAllowedDist - camDist);
 
-      if (!isPrimarilyInterior && this.state.worldPosition.distanceToSquared(ctx.jetPosition) > 1e-8) {
+      const safeUpm = Math.max(1e-12, ctx.upm);
+      const distToJetM = this.state.worldPosition.distanceTo(ctx.jetPosition) / safeUpm;
+      if (!isPrimarilyInterior && distToJetM > 1.0) {
         const curFwd = this.v2.set(0, 0, -1).applyQuaternion(this.state.quaternion).normalize();
         const desiredFwd = this.v3.subVectors(ctx.jetPosition, this.state.worldPosition).normalize();
         if (curFwd.dot(desiredFwd) > -0.9) {
@@ -2120,9 +1248,4 @@ export class FlightCameraController {
     this.prevTanNorth.copy(outNorth);
     this.hasPrevTan = true;
   }
-}
-
-function smoothStepSimple(x: number, edge0: number, edge1: number): number {
-  const t = THREE.MathUtils.clamp((x - edge0) / Math.max(1e-5, edge1 - edge0), 0, 1);
-  return t * t * (3 - 2 * t);
 }

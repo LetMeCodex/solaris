@@ -31,6 +31,7 @@ import {
 import {
   FlightCameraController,
   computeSphericalHorizonMetrics,
+  type ChaseFramingMetrics,
   type EffectiveCameraState,
   type FlightLensStyle,
   type GoProLensMode,
@@ -288,6 +289,8 @@ export class JetController {
   public onCameraPlaced: ((eff: EffectiveCameraState, aspect: number) => void) | null = null;
   /** The full screen-space symbology (ladder, tapes) instead of the minimal overlay. */
   public fullHud = false;
+  /** When true, HUD corner exclusions are disabled (for HUD-on vs HUD-off framing QA & clean view). */
+  public hudHidden = false;
   /** The pilot's head offset (computed authoritatively by FlightCameraController). */
   private smoke = new ExhaustSmoke();
   private wasBoosting = false;
@@ -429,6 +432,11 @@ export class JetController {
   ];
   private cachedHudW = 0;
   private cachedHudH = 0;
+  private cachedHudBottomInset = -1;
+  private cachedHudTopInset = -1;
+  private hudInsetMeasuredAt = -1000;
+  private measuredBottomInset = 28;
+  private measuredTopInset = 0;
   private shake = 0;
   private wasSupersonic = false;
   private heat = 0;
@@ -1151,6 +1159,10 @@ export class JetController {
     return this.flightCamera.state;
   }
 
+  public getChaseFramingMetrics(): Readonly<ChaseFramingMetrics> {
+    return this.flightCamera.getLastChaseMetrics();
+  }
+
   public cycleGoProLens(): GoProLensMode {
     const next = this.flightCamera.cycleGoProLens();
     this.radio(`GOPRO LENS · ${next.toUpperCase()}`, 2.0);
@@ -1419,6 +1431,7 @@ export class JetController {
           if (isDouble) {
             this.look.set(0, 0);
             this.insideFov = 76;
+            if (this.view === 'chase') this.chaseZoomScale = 1.0;
             this.lastTapTime = 0;
           } else {
             this.lastTapTime = now;
@@ -3844,20 +3857,61 @@ export class JetController {
     }
   }
 
+  private measureHudInsets(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : 0;
+    if (now - this.hudInsetMeasuredAt < 400 && this.hudInsetMeasuredAt >= 0) return;
+    this.hudInsetMeasuredAt = now;
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      this.measuredBottomInset = 28;
+      this.measuredTopInset = 0;
+      return;
+    }
+    let safeBottom = 0;
+    let safeTop = 0;
+    if (typeof getComputedStyle !== 'undefined') {
+      const cs = getComputedStyle(document.documentElement);
+      const pb = parseFloat(cs.scrollPaddingBottom);
+      const pt = parseFloat(cs.scrollPaddingTop);
+      if (Number.isFinite(pb)) safeBottom = pb;
+      if (Number.isFinite(pt)) safeTop = pt;
+    }
+    let creditsH = 0;
+    const el = document.querySelector<HTMLElement>('.photoreal-attribution');
+    if (el && el.style.display !== 'none') {
+      const rect = el.getBoundingClientRect();
+      const fromBottom = rect.height > 0 ? Math.max(0, Math.ceil(window.innerHeight - rect.top)) : 0;
+      creditsH = Math.max(el.offsetHeight, fromBottom);
+    }
+    this.measuredBottomInset = Math.round(creditsH + safeBottom);
+    this.measuredTopInset = Math.round(safeTop);
+  }
+
   private activeHudExclusions(width: number, height: number): readonly HudSafeRect[] | undefined {
-    if (!this.fullHud || width < 320 || height < 240) return undefined;
-    if (width !== this.cachedHudW || height !== this.cachedHudH) {
+    // Both ordinary default HUD (!fullHud) and full HUD (fullHud) render the lower-left LOC
+    // and lower-right FLT tactical panels; only suppress exclusions when HUD is explicitly hidden.
+    if (this.hudHidden || width < 320 || height < 240) return undefined;
+    this.measureHudInsets();
+    const bottomInset = this.measuredBottomInset;
+    const topInset = this.measuredTopInset;
+    if (
+      width !== this.cachedHudW ||
+      height !== this.cachedHudH ||
+      bottomInset !== this.cachedHudBottomInset ||
+      topInset !== this.cachedHudTopInset
+    ) {
       this.cachedHudW = width;
       this.cachedHudH = height;
-      const zones = tacticalExclusionZones(width, height, 0, 0);
+      this.cachedHudBottomInset = bottomInset;
+      this.cachedHudTopInset = topInset;
+      const zones = tacticalExclusionZones(width, height, bottomInset, topInset);
       for (let i = 0; i < 2; i++) {
         const z = zones[i];
         const dst = this.hudSafeRects[i];
         if (z) {
-          dst.x0 = z.l / width;
-          dst.y0 = z.t / height;
-          dst.x1 = z.r / width;
-          dst.y1 = z.b / height;
+          dst.x0 = THREE.MathUtils.clamp(z.l / width, 0, 1);
+          dst.y0 = THREE.MathUtils.clamp(z.t / height, 0, 1);
+          dst.x1 = THREE.MathUtils.clamp(z.r / width, 0, 1);
+          dst.y1 = THREE.MathUtils.clamp(z.b / height, 0, 1);
         } else {
           dst.x0 = 0;
           dst.y0 = 0;

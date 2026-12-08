@@ -16,14 +16,14 @@ export interface LensModeWeights {
   flyby: number;
 }
 
-export const CHASE_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.09, k2: 0.25 };
-export const COCKPIT_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.06, k2: 0.19 };
-export const FLYBY_NEAR_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.11, k2: 0.28 };
-export const FLYBY_FAR_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.04, k2: 0.14 };
+export const CHASE_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.11, k2: 0.27 };
+export const COCKPIT_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.08, k2: 0.21 };
+export const FLYBY_NEAR_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.12, k2: 0.29 };
+export const FLYBY_FAR_LENS_PARAMS: Readonly<RectangularLensParams> = { k1: 0.05, k2: 0.15 };
 
 export const GOPRO_LENS_PARAMS: Readonly<Record<GoProLensMode, RectangularLensParams>> = {
-  superview: { k1: 0.22, k2: 0.46 },
-  wide: { k1: 0.11, k2: 0.26 },
+  superview: { k1: 0.24, k2: 0.46 },
+  wide: { k1: 0.13, k2: 0.28 },
   linear: { k1: 0, k2: 0 },
 };
 
@@ -147,14 +147,16 @@ export function warpSceneNdcToOutputNdc(
   let u = THREE.MathUtils.lerp(denom, 1, THREE.MathUtils.clamp(r2s, 0, 1));
   if (r2s > 1) u = 1 / Math.pow(r2s, 0.28);
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const u2 = u * u;
     const r2 = r2s * u2;
     const poly = 1 + k1 * r2 + k2 * r2 * r2;
     const f = u * poly - denom;
     const df = 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2;
     if (df <= 1e-5) break;
-    u = Math.max(0.05, u - f / df);
+    const step = f / df;
+    u = Math.max(0.05, u - step);
+    if (Math.abs(step) <= 1e-12) break;
   }
 
   out[0] = sceneNdcX * u;
@@ -201,5 +203,105 @@ export function weightsForSingleView(view: JetView): LensModeWeights {
     cockpit: view === 'cockpit' ? 1 : 0,
     gopro: view === 'gopro' ? 1 : 0,
     flyby: view === 'flyby' ? 1 : 0,
+  };
+}
+
+export interface LensParityReport {
+  aspect: number;
+  k1: number;
+  k2: number;
+  monotonic: boolean;
+  minRadialSlope: number;
+  maxCornerErr: number;
+  maxRoundTripErr: number;
+  maxGlslFormulaErr: number;
+  allInBounds: boolean;
+}
+
+/**
+ * Pure verification helper checking strict radial monotonicity, exact `(±1, ±1)` 4-corner mapping,
+ * in-bounds `[−1, 1]²` full-canvas fill, CPU forward↔inverse round-trip precision, and algebraic
+ * parity with `LensShader`'s GLSL warp across a 9×9 grid (including all 4 corners).
+ */
+export function checkLensMonotonicityAndParity(
+  aspect: number,
+  k1: number,
+  k2: number,
+): LensParityReport {
+  const safeAspect = Math.max(0.25, aspect);
+  const clampedK1 = THREE.MathUtils.clamp(Number.isFinite(k1) ? k1 : 0, 0, 0.65);
+  const clampedK2 = THREE.MathUtils.clamp(Number.isFinite(k2) ? k2 : 0, 0, 0.85);
+  const denom = Math.max(1e-4, 1 + clampedK1 + clampedK2);
+
+  // 1. Strict radial monotonicity on r ∈ [0, 1]: d(r * S(r^2)) / dr > 0 everywhere
+  let monotonic = true;
+  let minRadialSlope = Infinity;
+  let prevMappedR = -1;
+  const radialSteps = 64;
+  for (let i = 0; i <= radialSteps; i++) {
+    const r = i / radialSteps;
+    const r2 = r * r;
+    const mappedR = (r * (1 + clampedK1 * r2 + clampedK2 * r2 * r2)) / denom;
+    const slope = (1 + 3 * clampedK1 * r2 + 5 * clampedK2 * r2 * r2) / denom;
+    if (slope < minRadialSlope) minRadialSlope = slope;
+    if (slope <= 0 || (i > 0 && mappedR <= prevMappedR)) {
+      monotonic = false;
+    }
+    prevMappedR = mappedR;
+  }
+
+  // 2. 9x9 grid including all 4 corners: round-trip accuracy, bounds, and exact GLSL formula parity
+  const scenePt: [number, number] = [0, 0];
+  const roundPt: [number, number] = [0, 0];
+  let maxCornerErr = 0;
+  let maxRoundTripErr = 0;
+  let maxGlslFormulaErr = 0;
+  let allInBounds = true;
+
+  for (let iy = 0; iy < 9; iy++) {
+    const oy = -1 + (2 * iy) / 8;
+    for (let ix = 0; ix < 9; ix++) {
+      const ox = -1 + (2 * ix) / 8;
+      warpOutputNdcToSceneNdc(ox, oy, safeAspect, clampedK1, clampedK2, scenePt);
+      warpSceneNdcToOutputNdc(scenePt[0], scenePt[1], safeAspect, clampedK1, clampedK2, roundPt);
+
+      const rtErr = Math.hypot(roundPt[0] - ox, roundPt[1] - oy);
+      if (rtErr > maxRoundTripErr) maxRoundTripErr = rtErr;
+
+      if (Math.abs(scenePt[0]) > 1 + 1e-6 || Math.abs(scenePt[1]) > 1 + 1e-6) {
+        allInBounds = false;
+      }
+
+      if ((ix === 0 || ix === 8) && (iy === 0 || iy === 8)) {
+        const cErr = Math.hypot(scenePt[0] - ox, scenePt[1] - oy);
+        if (cErr > maxCornerErr) maxCornerErr = cErr;
+      }
+
+      // Mirror LensShader GLSL algebra verbatim (vUv -> p -> r2 -> ps -> uv -> sceneNdc)
+      const vUvX = ox * 0.5 + 0.5;
+      const vUvY = oy * 0.5 + 0.5;
+      const px = (vUvX - 0.5) * safeAspect * 2.0;
+      const py = (vUvY - 0.5) * 2.0;
+      const r2Glsl = (px * px + py * py) / (safeAspect * safeAspect + 1.0);
+      const scaleGlsl = (1.0 + clampedK1 * r2Glsl + clampedK2 * r2Glsl * r2Glsl) / Math.max(1e-4, 1.0 + clampedK1 + clampedK2);
+      const uvX = (px * scaleGlsl) / (safeAspect * 2.0) + 0.5;
+      const uvY = (py * scaleGlsl) / 2.0 + 0.5;
+      const glslNdcX = THREE.MathUtils.clamp(uvX, 0, 1) * 2.0 - 1.0;
+      const glslNdcY = THREE.MathUtils.clamp(uvY, 0, 1) * 2.0 - 1.0;
+      const glslErr = Math.hypot(glslNdcX - scenePt[0], glslNdcY - scenePt[1]);
+      if (glslErr > maxGlslFormulaErr) maxGlslFormulaErr = glslErr;
+    }
+  }
+
+  return {
+    aspect: safeAspect,
+    k1: clampedK1,
+    k2: clampedK2,
+    monotonic,
+    minRadialSlope,
+    maxCornerErr,
+    maxRoundTripErr,
+    maxGlslFormulaErr,
+    allInBounds,
   };
 }

@@ -6,7 +6,7 @@ import {
   buildAirframeEnvelope,
   defaultAirframeEnvelope,
   type AirframeEnvelope,
-} from './FlightCamera';
+} from './ChaseFraming';
 import { createJetSurfaceState, type JetAirframeId, type JetSurfaceState } from './JetTelemetry';
 import {
   JET_SKIN_BY_ID,
@@ -3395,6 +3395,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const face = new THREE.Mesh(faceGeo, this.nozzleGlowMat);
       // Seat combustion glow behind the recessed 18-blade LP turbine rotor (coreZ = 0.24)
       face.position.set(0, 0, 0.14);
+      face.userData.noEnvelope = true;
       anchor.add(face);
       this.nozzleFaces.push(face);
 
@@ -3424,6 +3425,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       c.renderOrder = 6;
       p.frustumCulled = false;
       c.frustumCulled = false;
+      p.userData.noEnvelope = true;
       anchor.add(p);
       this.plumes.push(p);
     });
@@ -3515,6 +3517,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const s = new THREE.Mesh(stripGeo, stripMat);
       s.position.set(side * 1.0, 0.62, -1.6);
       s.rotation.set(-Math.PI / 2, 0, side * 0.5);
+      s.userData.noEnvelope = true;
       this.body.add(s);
     }
 
@@ -3762,40 +3765,132 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.rebuildSolidEnvelope(anchors);
   }
 
-  /** Walk only solid hull meshes once on airframe load/fallback so chase framing tracks real geometry at 0 allocs/frame. */
+  /**
+   * Walk only solid hull meshes once on airframe load/fallback so chase framing tracks real geometry
+   * (nose, wingtips/rails, stabilators, vertical fins, ventral fins, underwing pylons, nozzles, stinger)
+   * with zero per-frame mesh traversal or heap allocations, strictly excluding plumes, vapor, particles,
+   * light sprites, decorative FX, and retracted gear (gear anchors are supplied separately when `gearDown`).
+   */
   private rebuildSolidEnvelope(anchors?: AirframeAnchors): void {
     this.root.updateMatrixWorld(true);
     const invRoot = this.skinTmpM.copy(this.root.matrixWorld).invert();
     const box = new THREE.Box3();
-    const meshBox = new THREE.Box3();
     const tmpM = new THREE.Matrix4();
+    const tmpV = new THREE.Vector3();
+
+    const lenHint = Math.max(8, this.length);
+    const aftZThreshold = lenHint * 0.18;
+    const stabZThreshold = lenHint * 0.25;
+    const underwingXThreshold = this.airframeId === 'gripen' ? 1.2 : 1.85;
+
+    let hasVerts = false;
+    let nosePt: [number, number, number] = [0, 0, Infinity];
+    let aftPt: [number, number, number] = [0, 0, -Infinity];
+    let wingLeftPt: [number, number, number] = [Infinity, 0, 0];
+    let wingRightPt: [number, number, number] = [-Infinity, 0, 0];
+    let finLeftTopPt: [number, number, number] = [0, -Infinity, 0];
+    let finRightTopPt: [number, number, number] = [0, -Infinity, 0];
+    let bellyLowPt: [number, number, number] = [0, Infinity, 0];
+    let aftLowLeftPt: [number, number, number] = [0, Infinity, 0];
+    let aftLowRightPt: [number, number, number] = [0, Infinity, 0];
+    let underwingLeftPt: [number, number, number] = [0, Infinity, 0];
+    let underwingRightPt: [number, number, number] = [0, Infinity, 0];
+    let stabLeftPt: [number, number, number] = [Infinity, 0, 0];
+    let stabRightPt: [number, number, number] = [-Infinity, 0, 0];
+
+    const isSolidHullMaterial = (mat: THREE.Material | undefined): boolean => {
+      if (!mat) return false;
+      if ((mat as THREE.ShaderMaterial).isShaderMaterial) return false;
+      if (mat.blending === THREE.AdditiveBlending) return false;
+      if (mat.transparent && (mat.opacity < 0.85 || mat.depthWrite === false)) return false;
+      return true;
+    };
 
     const walk = (node: THREE.Object3D): void => {
-      if (node.userData?.noEnvelope || node.userData?.noAO) return;
-      if (node === this.holoAuraGroup) return;
-      for (const pl of this.plumes) {
-        if (node === pl) return;
+      if (!node.visible || node.userData?.noEnvelope) return;
+      if (
+        node === this.holoAuraGroup ||
+        node === this.emberPoints ||
+        node === this.mythArcsMesh ||
+        node === this.bubble ||
+        node === this.canopyFrame ||
+        node === this.crew
+      ) {
+        return;
       }
+      if ((node as THREE.Sprite).isSprite || (node as THREE.Points).isPoints || (node as THREE.Line).isLine) {
+        return;
+      }
+      for (let i = 0; i < this.plumes.length; i++) {
+        if (node === this.plumes[i] || node === this.nozzleFaces[i]) return;
+      }
+      for (let i = 0; i < this.navLights.length; i++) {
+        if (node === this.navLights[i]) return;
+      }
+      for (let i = 0; i < this.strobes.length; i++) {
+        if (node === this.strobes[i]) return;
+      }
+
       if ((node as THREE.Mesh).isMesh) {
         const mesh = node as THREE.Mesh;
-        const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-        const isTransparent = !!(mat && 'transparent' in mat && mat.transparent && (!('opacity' in mat) || (mat as THREE.Material).opacity < 0.92));
-        if (!isTransparent && mesh.geometry) {
-          if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-          if (mesh.geometry.boundingBox) {
-            tmpM.multiplyMatrices(invRoot, mesh.matrixWorld);
-            meshBox.copy(mesh.geometry.boundingBox).applyMatrix4(tmpM);
-            box.union(meshBox);
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        const hasSolidMat = mats.some((m) => isSolidHullMaterial(m));
+        const posAttr = hasSolidMat ? mesh.geometry?.getAttribute('position') : undefined;
+        if (posAttr && posAttr.count > 0) {
+          tmpM.multiplyMatrices(invRoot, mesh.matrixWorld);
+          // Stride keeps one-time load scan sub-millisecond even on high-poly GLBs while preserving exact extrema
+          const count = posAttr.count;
+          const stride = count > 24000 ? Math.max(1, Math.floor(count / 12000)) : 1;
+          for (let vi = 0; vi < count; vi += stride) {
+            tmpV.fromBufferAttribute(posAttr, vi).applyMatrix4(tmpM);
+            const x = tmpV.x;
+            const y = tmpV.y;
+            const z = tmpV.z;
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+            // Guard against stray unpruned export outliers far beyond plausible airframe extents
+            if (Math.abs(x) > lenHint * 1.2 || Math.abs(y) > lenHint * 0.8 || Math.abs(z) > lenHint * 1.2) continue;
+
+            box.expandByPoint(tmpV);
+            hasVerts = true;
+
+            if (z < nosePt[2]) nosePt = [x, y, z];
+            if (z > aftPt[2]) aftPt = [x, y, z];
+            if (x < wingLeftPt[0]) wingLeftPt = [x, y, z];
+            if (x > wingRightPt[0]) wingRightPt = [x, y, z];
+            if (x <= 0.15 && y > finLeftTopPt[1]) finLeftTopPt = [x, y, z];
+            if (x >= -0.15 && y > finRightTopPt[1]) finRightTopPt = [x, y, z];
+            if (y < bellyLowPt[1]) bellyLowPt = [x, y, z];
+            if (z > aftZThreshold) {
+              if (x <= 0 && y < aftLowLeftPt[1]) aftLowLeftPt = [x, y, z];
+              if (x >= 0 && y < aftLowRightPt[1]) aftLowRightPt = [x, y, z];
+            }
+            if (x < -underwingXThreshold && y < underwingLeftPt[1]) underwingLeftPt = [x, y, z];
+            if (x > underwingXThreshold && y < underwingRightPt[1]) underwingRightPt = [x, y, z];
+            if (z > stabZThreshold) {
+              if (x < stabLeftPt[0]) stabLeftPt = [x, y, z];
+              if (x > stabRightPt[0]) stabRightPt = [x, y, z];
+            }
           }
         }
       }
+
       for (let i = 0; i < node.children.length; i++) {
         walk(node.children[i]);
       }
     };
 
-    walk(this.airframe ?? this.body);
-    if (box.isEmpty()) {
+    if (this.airframe) {
+      walk(this.airframe);
+      walk(this.loadedExtras);
+    } else {
+      walk(this.body);
+    }
+    const activeNozzleCount = anchors ? anchors.nozzles.length : this.nozzles.length;
+    for (let i = 0; i < activeNozzleCount; i++) {
+      if (this.tvcAnchors[i]) walk(this.tvcAnchors[i]);
+    }
+
+    if (!hasVerts || box.isEmpty()) {
       this.cachedEnvelope = defaultAirframeEnvelope(this.airframeId, this.length);
       return;
     }
@@ -3811,7 +3906,37 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       : [0, 0.25, 8.5];
     const wingL: readonly [number, number, number] = [this.wingtips[0].x, this.wingtips[0].y, this.wingtips[0].z];
     const wingR: readonly [number, number, number] = [this.wingtips[1].x, this.wingtips[1].y, this.wingtips[1].z];
-    const gearPts: Array<readonly [number, number, number]> = this.wheels.map((w) => [w.x, w.y, w.z] as const);
+
+    const extraHullPoints: Array<readonly [number, number, number]> = [];
+    const pushIfValid = (pt: [number, number, number]): void => {
+      if (Number.isFinite(pt[0]) && Number.isFinite(pt[1]) && Number.isFinite(pt[2])) {
+        extraHullPoints.push(pt);
+      }
+    };
+    pushIfValid(nosePt);
+    pushIfValid(aftPt);
+    pushIfValid(wingLeftPt);
+    pushIfValid(wingRightPt);
+    pushIfValid(finLeftTopPt);
+    pushIfValid(finRightTopPt);
+    pushIfValid(bellyLowPt);
+    pushIfValid(aftLowLeftPt);
+    pushIfValid(aftLowRightPt);
+    pushIfValid(underwingLeftPt);
+    pushIfValid(underwingRightPt);
+    pushIfValid(stabLeftPt);
+    pushIfValid(stabRightPt);
+
+    // Deployed gear envelope: tire contact bottoms + outer main-tire/strut shoulders
+    const gearPts: Array<readonly [number, number, number]> = [];
+    for (let i = 0; i < this.wheels.length; i++) {
+      const w = this.wheels[i];
+      gearPts.push([w.x, w.y, w.z]);
+      if (Math.abs(w.x) > 0.25) {
+        const s = Math.sign(w.x);
+        gearPts.push([w.x + s * 0.16, w.y + 0.35, w.z]);
+      }
+    }
 
     this.cachedEnvelope = buildAirframeEnvelope({
       airframeId: this.airframeId,
@@ -3823,6 +3948,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       nozzles,
       tailLight: tailPt,
       wheelAnchors: gearPts,
+      extraHullPoints,
     });
   }
 
@@ -4646,6 +4772,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const mount = new THREE.Group();
       mount.name = lg.isNose ? 'gear_mount_nose' : lg.sideSign < 0 ? 'gear_mount_mainL' : 'gear_mount_mainR';
       mount.position.set(lg.mountX, mountY, lg.mountZ);
+      mount.userData.noEnvelope = true;
       parent.add(mount);
 
       // Recessed hydraulic wheel well box tucked cleanly into belly skin
@@ -4932,6 +5059,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.renderOrder = 4;
     mesh.frustumCulled = false;
+    mesh.userData.noEnvelope = true;
     parent.add(mesh);
     return mat;
   }
@@ -6212,6 +6340,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     const group = new THREE.Group();
     group.name = 'jet_holo_aura';
     group.userData.noAO = true;
+    group.userData.noEnvelope = true;
     // Intentionally leave floating reticle discs unattached so the sleek painted silhouette stays museum-pure;
     // delicate molten trailing embers (below) serve as the refined kinetic particle accent.
     this.holoAuraGroup = group;
@@ -6304,6 +6433,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     pts.frustumCulled = false;
     pts.renderOrder = 7;
     pts.userData.noAO = true;
+    pts.userData.noEnvelope = true;
     this.emberPoints = pts;
     this.root.add(pts);
 

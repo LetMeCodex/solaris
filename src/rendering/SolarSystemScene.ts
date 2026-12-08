@@ -218,6 +218,10 @@ export class SkyProbeIBL {
     this.faceIndex = 0;
   }
 
+  public isPrimed(): boolean {
+    return this.primed;
+  }
+
   public getEnvironmentTexture(): THREE.Texture | null {
     return this.pmremTarget?.texture ?? null;
   }
@@ -355,6 +359,16 @@ export class SkyProbeIBL {
     this.cleanQuad.dispose();
   }
 }
+
+const FLIGHT_LENS_OVERRIDE = Object.freeze({
+  distortion: 0,
+  fisheyeMask: 0,
+  edgeBlur: 0,
+  chromatic: 0.00028,
+  vignette: 0.06,
+  grain: 0.0012,
+});
+const EMPTY_LABELS: never[] = [];
 
 export interface TelemetryData {
   speedKmS: number;
@@ -495,10 +509,24 @@ export class SolarSystemScene {
   private readonly heatHazeNozzles: [THREE.Vector3, THREE.Vector3] = [new THREE.Vector3(), new THREE.Vector3()];
   private readonly heatHazeSingleNozzle: [THREE.Vector3] = [this.heatHazeNozzles[0]];
   private readonly heatHazeBackDir = new THREE.Vector3(0, 0, 1);
+  private readonly heatHazeOpts = {
+    throttle: 0,
+    abStage: 0 as 0 | 1 | 2 | 3,
+    airDensity: 0,
+    speedMps: 0,
+    insideCockpit: false,
+    deltaSec: 0,
+  };
+  private readonly tmpNdcOut: [number, number] = [0, 0];
   private readonly skyProbeSunDir = new THREE.Vector3();
   private readonly skyProbeUp = new THREE.Vector3();
   private readonly shadowFocusTmp = new THREE.Vector3();
   private readonly skyProbeExclude: Array<THREE.Object3D | null | undefined> = [];
+  private readonly skyProbeNonEarthGroups: THREE.Object3D[] = [];
+  private skyProbePlanetBundleCount = -1;
+  private skyProbeFrameCounter = 0;
+  private jetTransitionActive = false;
+  private pendingPerfResize = false;
 
   // Google Maps–style surface imagery streaming and landmark navigation
   public explorer: PlanetaryExplorer;
@@ -715,16 +743,14 @@ export class SolarSystemScene {
     // 8K maps only on capable GPUs (each is ~170 MB of video memory and a long upload)
     texPipeline.setMaxTextureSize(perf.settings.hiRes8k ? this.renderer.capabilities.maxTextureSize : 4096);
     // The adaptive resolution: redraw the targets at the new size when the governor steps
+    // (deferred during active flight camera transitions to guarantee zero mid-transition RT reallocation stalls)
     this.unsubscribePerf = perf.onChange(() => {
       if (this.disposed || !this.container) return;
-      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
-      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-      const dpr = perf.pixelRatio(2, w, h);
-      if (dpr !== this.lastPixelRatio) {
-        this.lastPixelRatio = dpr;
-        this.renderer.setPixelRatio(dpr);
+      if (this.jet.active && this.jetTransitionActive) {
+        this.pendingPerfResize = true;
+        return;
       }
-      this.lens.refreshResolution();
+      this.applyPerfResolution();
     });
     this.planetBundles.get('Sun')?.bodyGroup.add(this.sunGlint);
     // Real 3D Earth: Google's photorealistic tiles, where a key is configured (.env.local)
@@ -1855,43 +1881,57 @@ export class SolarSystemScene {
       const k1 = this.jet.landing ? 0 : (jt.lensK1 ?? 0);
       const k2 = this.jet.landing ? 0 : (jt.lensK2 ?? 0);
       const flybyW = this.jet.landing ? 0 : (jt.flybyWeight ?? (jt.view === 'flyby' ? 1 : 0));
+      const midInterior = 4 * interiorW * (1 - interiorW);
+      const midGoPro = 4 * goproW * (1 - goproW);
+      const midFlyby = 4 * flybyW * (1 - flybyW);
+      const transitionMid = Math.min(1, Math.max(midInterior, midGoPro, midFlyby));
+      this.jetTransitionActive = transitionMid > 0.02;
+      if (!this.jetTransitionActive && this.pendingPerfResize) {
+        this.pendingPerfResize = false;
+        this.applyPerfResolution();
+      }
       const cam = this.cameraRig.camera;
       if (jt.isCameraCut) this.lens.resetTemporalHistory();
       this.lens.setFlightLens(k1, k2, !this.jet.landing);
-      this.lens.setShutterScale(jt.isCameraCut ? 0 : 1 - 0.88 * flybyW);
+      // Suppress rotational motion blur on cuts, during fly-by close passes, and mid-transition
+      const flybyShutterGate = Math.max(0, 1 - flybyW * 1.15);
+      this.lens.setShutterScale(jt.isCameraCut ? 0 : flybyShutterGate * (1 - transitionMid));
       this.lens.setProjection(projW, cam.aspect, (jt.preWarpFovDeg ?? cam.fov) * 0.5);
-      // Speed blur, canopy sun, god rays and optical flare run BEFORE LensShader (scene NDC space)
-      this.lens.setSpeedBlur(jt.blur, jt.blurNdc.x, jt.blurNdc.y);
-      // Clean optical grade in flight: corners stay bright and crisp without portrait grain/vignette; curvature comes from uLensK1/uLensK2
+      // Speed blur runs BEFORE OverlayPass (world only): suppress on cuts, fly-by, and rapid transitions
+      const speedBlurGate = jt.isCameraCut ? 0 : Math.max(0, 1 - flybyW * 1.25) * (1 - 0.75 * transitionMid);
+      this.lens.setSpeedBlur(jt.blur * speedBlurGate, jt.blurNdc.x, jt.blurNdc.y);
+      // Clean optical grade in flight (zero-GC frozen constant): corners stay bright and crisp without
+      // circular mask or portrait grain/vignette across cinematic, clean, and fisheye profiles
       this.lens.setLensOverride(
-        this.lens.profile.name === 'cinematic'
-          ? { distortion: 0, edgeBlur: 0, chromatic: 0.00028, vignette: 0.06, grain: 0.0012 }
-          : null,
+        this.lens.profile.name === 'clean' ? null : FLIGHT_LENS_OVERRIDE,
       );
       this.lens.setGoProOpticsBlend(goproW);
-      const ssMax = perf.tier === 'high' ? 1.4 : perf.tier === 'medium' ? 1.2 : 1;
-      const wantSs = goproW > 0.04 ? 1 + (ssMax - 1) * THREE.MathUtils.clamp((perf.scale - 0.85) / 0.15, 0, 1) : 1;
-      this.lens.setSupersample(wantSs);
+      // Keep flight supersample constant (1.0) across all 4 modes so mode switches NEVER reallocate
+      // composer/bloom/SMAA/GTAO/cloud render targets mid-transition (eliminates 100–200 ms GPU stalls).
       this.lens.setActionCam(goproW, jt.vibration, now * 0.001);
       this.lens.setCanopySun(jt.canopySun.x, jt.canopySun.y, jt.canopySun.k, interiorW);
-      // Helmet pass runs AFTER LensShader, so map the sun smudge into post-warp output NDC
-      const [hSunX, hSunY] = this.lens.sceneToOutputNdc(jt.canopySun.x, jt.canopySun.y, w / Math.max(1, h));
+      // Helmet pass runs AFTER LensShader, so map the sun smudge into post-warp output NDC (zero GC)
+      const [hSunX, hSunY] = this.lens.sceneToOutputNdc(
+        jt.canopySun.x,
+        jt.canopySun.y,
+        w / Math.max(1, h),
+        this.tmpNdcOut,
+      );
       this.lens.setHelmet(helmetW, hSunX, hSunY, jt.canopySun.k, now * 0.001, this.jet.weather.cloudInside);
       // Exhaust thermal heat-haze refraction behind active jet nozzles (zero GC allocations)
       const nozCount = this.jet.fillNozzleOverlayPositions(this.heatHazeNozzles, this.heatHazeBackDir);
       if (nozCount > 0) {
+        this.heatHazeOpts.throttle = jt.throttle;
+        this.heatHazeOpts.abStage = jt.abStage ?? 0;
+        this.heatHazeOpts.airDensity = jt.airDensity;
+        this.heatHazeOpts.speedMps = jt.speedMps;
+        this.heatHazeOpts.insideCockpit = interiorW > 0.35;
+        this.heatHazeOpts.deltaSec = deltaSec;
         this.heatHaze.updateNozzles(
           this.jet.overlayCamera,
           nozCount === 1 ? this.heatHazeSingleNozzle : this.heatHazeNozzles,
           this.heatHazeBackDir,
-          {
-            throttle: jt.throttle,
-            abStage: jt.abStage ?? 0,
-            airDensity: jt.airDensity,
-            speedMps: jt.speedMps,
-            insideCockpit: interiorW > 0.35,
-            deltaSec,
-          },
+          this.heatHazeOpts,
         );
       } else {
         this.heatHaze.enabled = false;
@@ -2000,7 +2040,7 @@ export class SolarSystemScene {
     }
     (this.labels as ScreenLabels & { setSurfaceProximity?: (closeOrLanded: boolean) => void }).setSurfaceProximity?.(nearPlanetarySurface);
     this.labels.update(
-      this.jet.active || hangarActive ? [] : this.surface.isActive() ? this.surface.labelItems() : this.explorer.featureLabels(this.cameraRig.camera),
+      this.jet.active || hangarActive ? EMPTY_LABELS : this.surface.isActive() ? this.surface.labelItems() : this.explorer.featureLabels(this.cameraRig.camera),
       this.cameraRig.camera,
       this.container.clientWidth,
       this.container.clientHeight
@@ -2209,12 +2249,25 @@ export class SolarSystemScene {
 
   // --- Jet mode ---
 
+  /** Apply performance-governor DPR and composer target sizes cleanly. */
+  private applyPerfResolution(): void {
+    if (this.disposed || !this.container) return;
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const dpr = perf.pixelRatio(2, w, h);
+    if (dpr !== this.lastPixelRatio) {
+      this.lastPixelRatio = dpr;
+      this.renderer.setPixelRatio(dpr);
+    }
+    this.lens.refreshResolution();
+  }
+
   /** Scene NDC → screen pixels through the lens, for the jet's HUD. */
   private jetToScreen = (x: number, y: number): { x: number; y: number } | null => {
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
     const aspect = w / Math.max(1, h);
-    const [ox, oy] = this.lens.sceneToOutputNdc(x, y, aspect);
+    const [ox, oy] = this.lens.sceneToOutputNdc(x, y, aspect, this.tmpNdcOut);
     if (this.lens.isMasked(ox, oy, aspect)) return null;
     return { x: (ox * 0.5 + 0.5) * w, y: (-oy * 0.5 + 0.5) * h };
   };
@@ -2246,8 +2299,12 @@ export class SolarSystemScene {
     this.clock.isPaused = false;
     this.cameraRig.suspended = true;
     this.lens.setOverlay(this.jet.overlayScene, this.jet.overlayCamera);
+    this.lens.setSupersample(1);
     this.lens.setHeatHazePass(this.heatHaze);
     this.skyProbe.invalidate();
+    this.skyProbeFrameCounter = 0;
+    this.jetTransitionActive = false;
+    this.pendingPerfResize = false;
     this.jetAnisoApplied = false;
     this.applyMaxAnisotropy(this.jet.overlayScene);
     if (this.shadowRig) {
@@ -3021,62 +3078,77 @@ export class SolarSystemScene {
           this.lens.setOpticalSun(0, 0, 0);
         }
       }
-      // The jet's reflections: mirrors/MFDs/groundCover + amortized 128x128 HalfFloat Sky-Probe PMREM IBL
+      // The jet's reflections: mirrors/MFDs/groundCover + paced 128x128 HalfFloat Sky-Probe PMREM IBL
       if (this.jet.active) {
-        this.jet.captureEnvironment(this.renderer, this.scene);
-        const jt = this.jet.telemetry;
-        const earthBundle = this.planetBundles.get('Earth');
-        const kmPerUnit = earthBundle ? earthBundle.definition.physical.meanRadiusKm / Math.max(1e-4, earthBundle.visualRadius) : KM_PER_UNIT;
-        const altUnits = Math.max(1e-5, jt.altKm / Math.max(1e-4, kmPerUnit));
-        this.skyProbeSunDir.copy(SUN_WORLD.value);
-        if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
-        else this.skyProbeSunDir.set(0, 1, 0);
-        if (jt.nearest === 'Earth' && earthBundle) {
-          earthBundle.bodyGroup.getWorldPosition(this.skyProbeUp).negate();
-          if (this.skyProbeUp.lengthSq() > 1e-8) this.skyProbeUp.normalize();
-          else this.skyProbeUp.set(0, 1, 0);
-        } else {
-          this.skyProbeUp.set(0, 1, 0);
+        const needPrime = !this.skyProbe.isPrimed();
+        if (needPrime || !this.jetTransitionActive) {
+          this.jet.captureEnvironment(this.renderer, this.scene);
         }
-        const inAir = jt.airDensity > 0.02;
-        const cloudCover = this.lens.clouds.enabled ? Math.min(1, Math.max(0.25, this.lens.clouds.layer?.cover ?? 0.45)) : 0;
-        this.skyProbeExclude.length = 0;
-        this.skyProbeExclude.push(
-          this.photoreal?.tiles.group,
-          this.terrain?.group,
-          this.city?.group,
-          this.surfaceCover?.group,
-          this.asteroidBelt.mesh,
-          this.orbitLinesGroup,
-        );
-        // In daylight air, exclude 41k Hipparcos stars and distant non-Earth/non-Sun planets during 128x128 capture
-        if (inAir && this.jet.sunElevation > -0.02) {
-          this.skyProbeExclude.push(this.starfield.group);
-          for (const [name, bundle] of this.planetBundles) {
-            if (name !== 'Earth' && name !== 'Sun') this.skyProbeExclude.push(bundle.bodyGroup);
+        const skyProbeStride = perf.tier === 'high' ? 3 : perf.tier === 'medium' ? 5 : 10;
+        const dueForFace = needPrime || (!this.jetTransitionActive && (this.skyProbeFrameCounter % skyProbeStride === 0));
+        this.skyProbeFrameCounter++;
+        if (dueForFace) {
+          const jt = this.jet.telemetry;
+          const earthBundle = this.planetBundles.get('Earth');
+          const kmPerUnit = earthBundle ? earthBundle.definition.physical.meanRadiusKm / Math.max(1e-4, earthBundle.visualRadius) : KM_PER_UNIT;
+          const altUnits = Math.max(1e-5, jt.altKm / Math.max(1e-4, kmPerUnit));
+          this.skyProbeSunDir.copy(SUN_WORLD.value);
+          if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
+          else this.skyProbeSunDir.set(0, 1, 0);
+          if (jt.nearest === 'Earth' && earthBundle) {
+            earthBundle.bodyGroup.getWorldPosition(this.skyProbeUp).negate();
+            if (this.skyProbeUp.lengthSq() > 1e-8) this.skyProbeUp.normalize();
+            else this.skyProbeUp.set(0, 1, 0);
+          } else {
+            this.skyProbeUp.set(0, 1, 0);
           }
-        }
-        // Temporarily swap Earth's 590k-tri fineGlobe back to coarseGlobe during 128x128 cube capture (50x faster!)
-        const swappedFine = Boolean(earthBundle && this.coarseGlobe && earthBundle.surfaceMesh.geometry === this.fineGlobe);
-        if (swappedFine && earthBundle && this.coarseGlobe) {
-          earthBundle.surfaceMesh.geometry = this.coarseGlobe;
-        }
-        try {
-          this.skyProbe.update(
-            this.renderer,
-            this.scene,
-            this.jet.overlayScene,
-            altUnits,
-            this.skyProbeSunDir,
-            this.skyProbeUp,
-            this.jet.sunElevation,
-            inAir,
-            cloudCover,
-            this.skyProbeExclude,
+          const inAir = jt.airDensity > 0.02;
+          const cloudCover = this.lens.clouds.enabled ? Math.min(1, Math.max(0.25, this.lens.clouds.layer?.cover ?? 0.45)) : 0;
+          this.skyProbeExclude.length = 0;
+          this.skyProbeExclude.push(
+            this.photoreal?.tiles.group,
+            this.terrain?.group,
+            this.city?.group,
+            this.surfaceCover?.group,
+            this.asteroidBelt.mesh,
+            this.orbitLinesGroup,
           );
-        } finally {
-          if (swappedFine && earthBundle && this.fineGlobe) {
-            earthBundle.surfaceMesh.geometry = this.fineGlobe;
+          // In daylight air, exclude 41k Hipparcos stars and distant non-Earth/non-Sun planets during 128x128 capture
+          if (inAir && this.jet.sunElevation > -0.02) {
+            this.skyProbeExclude.push(this.starfield.group);
+            if (this.skyProbePlanetBundleCount !== this.planetBundles.size) {
+              this.skyProbeNonEarthGroups.length = 0;
+              for (const [name, bundle] of this.planetBundles) {
+                if (name !== 'Earth' && name !== 'Sun') this.skyProbeNonEarthGroups.push(bundle.bodyGroup);
+              }
+              this.skyProbePlanetBundleCount = this.planetBundles.size;
+            }
+            for (let i = 0; i < this.skyProbeNonEarthGroups.length; i++) {
+              this.skyProbeExclude.push(this.skyProbeNonEarthGroups[i]);
+            }
+          }
+          // Temporarily swap Earth's 590k-tri fineGlobe back to coarseGlobe during 128x128 cube capture (50x faster!)
+          const swappedFine = Boolean(earthBundle && this.coarseGlobe && earthBundle.surfaceMesh.geometry === this.fineGlobe);
+          if (swappedFine && earthBundle && this.coarseGlobe) {
+            earthBundle.surfaceMesh.geometry = this.coarseGlobe;
+          }
+          try {
+            this.skyProbe.update(
+              this.renderer,
+              this.scene,
+              this.jet.overlayScene,
+              altUnits,
+              this.skyProbeSunDir,
+              this.skyProbeUp,
+              this.jet.sunElevation,
+              inAir,
+              cloudCover,
+              this.skyProbeExclude,
+            );
+          } finally {
+            if (swappedFine && earthBundle && this.fineGlobe) {
+              earthBundle.surfaceMesh.geometry = this.fineGlobe;
+            }
           }
         }
       } else if (this.surface.isActive()) this.updateSurfaceCover();

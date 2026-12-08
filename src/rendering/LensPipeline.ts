@@ -702,62 +702,69 @@ const LensShader = {
 
     // Lateral chromatic aberration: red focuses slightly outside, blue slightly inside
     vec3 sampleChromatic(vec2 uv, vec2 dir, float amount) {
-      float r = texture2D(tDiffuse, uv + dir * amount).r;
+      float r = texture2D(tDiffuse, clamp(uv + dir * amount, vec2(0.0), vec2(1.0))).r;
       float g = texture2D(tDiffuse, uv).g;
-      float b = texture2D(tDiffuse, uv - dir * amount).b;
+      float b = texture2D(tDiffuse, clamp(uv - dir * amount, vec2(0.0), vec2(1.0))).b;
       return vec3(r, g, b);
     }
 
     void main() {
-      float aspect = uResolution.x / uResolution.y;
+      float aspect = max(0.25, uResolution.x / max(1.0, uResolution.y));
       vec2 p = (vUv - 0.5) * vec2(aspect, 1.0) * 2.0;
       float r2 = dot(p, p) / (aspect * aspect + 1.0);
 
-      // 1. Projection (barrel distortion or action-camera rectilinear-center + curved-edge)
-      vec2 psBarrel;
+      // 1. Projection: unified rectangular polynomial in flight (exact 4-corner fill), or legacy profile warp
+      vec2 ps;
       if (uFlightLens) {
-        psBarrel = p * (1.0 + uLensK1 * r2 + uLensK2 * r2 * r2) / max(1e-4, 1.0 + uLensK1 + uLensK2);
+        ps = p * (1.0 + uLensK1 * r2 + uLensK2 * r2 * r2) / max(1e-4, 1.0 + uLensK1 + uLensK2);
       } else {
-        psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
-      }
-      vec2 ps = psBarrel;
-      if (uProj > 0.001) {
-        float rho = length(p);
-        float th = min(atan(uProjK * rho) + uProjA * pow(max(rho - uProjR0, 0.0), 2.0), 1.53);
-        vec2 psProj = rho > 1e-5 ? p * (tan(th) / (uSrcTan * rho)) : p * (uProjK / uSrcTan);
-        ps = mix(psBarrel, psProj, clamp(uProj, 0.0, 1.0));
+        vec2 psBarrel = p * (1.0 + uDistortion * r2) / (1.0 + uDistortion);
+        ps = psBarrel;
+        if (uProj > 0.001) {
+          float rho = length(p);
+          float th = min(atan(uProjK * rho) + uProjA * pow(max(rho - uProjR0, 0.0), 2.0), 1.53);
+          vec2 psProj = rho > 1e-5 ? p * (tan(th) / (uSrcTan * rho)) : p * (uProjK / uSrcTan);
+          ps = mix(psBarrel, psProj, clamp(uProj, 0.0, 1.0));
+        }
       }
       vec2 uv = ps / (vec2(aspect, 1.0) * 2.0) + 0.5;
+      if (uFlightLens) {
+        uv = clamp(uv, vec2(0.0), vec2(1.0));
+      }
 
       vec2 radial = (uv - 0.5);
       float ca = uChromatic * r2;
 
-      // 2. Rotational motion blur via view-ray re-projection
-      vec2 ndc = uv * 2.0 - 1.0;
-      vec4 world = uCurrInvViewProj * vec4(ndc, 1.0, 1.0);
-      world /= world.w;
-      vec4 prevClip = uPrevViewProj * vec4(world.xyz, 1.0);
-      vec2 prevUv = (prevClip.w > 0.0) ? (prevClip.xy / prevClip.w) * 0.5 + 0.5 : uv;
-      vec2 velocity = (uv - prevUv) * uShutter;
-      float vLen = length(velocity);
-      if (vLen > 0.035) velocity *= 0.035 / vLen;
-
+      // 2. Rotational motion blur via view-ray re-projection (strictly bypassed when uShutter <= 0.001)
       vec3 color;
-      if (length(velocity * uResolution) > 0.75) {
-        color = vec3(0.0);
-        const int STEPS = 14;
-        float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-        for (int i = 0; i < STEPS; i++) {
-          float t = (float(i) + 0.5 + jitter) / float(STEPS) - 0.5;
-          color += sampleChromatic(uv + velocity * t, radial, ca);
+      if (uShutter > 0.001) {
+        vec2 ndc = uv * 2.0 - 1.0;
+        vec4 world = uCurrInvViewProj * vec4(ndc, 1.0, 1.0);
+        world /= world.w;
+        vec4 prevClip = uPrevViewProj * vec4(world.xyz, 1.0);
+        vec2 prevUv = (prevClip.w > 0.0) ? (prevClip.xy / prevClip.w) * 0.5 + 0.5 : uv;
+        vec2 velocity = (uv - prevUv) * uShutter;
+        float vLen = length(velocity);
+        if (vLen > 0.035) velocity *= 0.035 / vLen;
+
+        if (length(velocity * uResolution) > 0.75) {
+          color = vec3(0.0);
+          const int STEPS = 14;
+          float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+          for (int i = 0; i < STEPS; i++) {
+            float t = (float(i) + 0.5 + jitter) / float(STEPS) - 0.5;
+            color += sampleChromatic(clamp(uv + velocity * t, vec2(0.0), vec2(1.0)), radial, ca);
+          }
+          color /= float(STEPS);
+        } else {
+          color = sampleChromatic(uv, radial, ca);
         }
-        color /= float(STEPS);
       } else {
         color = sampleChromatic(uv, radial, ca);
       }
 
-      // 3. Off-axis softness: a small disc blur that grows towards the corners
-      float blurPx = uEdgeBlur * smoothstep(0.25, 1.0, r2);
+      // 3. Off-axis softness: disabled in flight so all 4 corners stay razor-sharp
+      float blurPx = uFlightLens ? 0.0 : uEdgeBlur * smoothstep(0.25, 1.0, r2);
       if (blurPx > 0.3) {
         vec2 texel = blurPx / uResolution;
         vec3 acc = color;
@@ -770,14 +777,14 @@ const LensShader = {
         color = acc / 7.0;
       }
 
-      if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) color = vec3(0.0);
+      if (!uFlightLens && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) color = vec3(0.0);
 
       // 4. Natural vignetting (cos^4-like fall-off)
       float vig = 1.0 - uVignette * smoothstep(0.15, 1.05, r2);
       color *= vig;
 
-      // 5. Circular image circle for the fisheye lens
-      if (uFisheyeMask > 0.0) {
+      // 5. Circular image circle for non-flight observatory fisheye lens only
+      if (!uFlightLens && uFisheyeMask > 0.0) {
         float rho = length(p);
         color *= 1.0 - smoothstep(uFisheyeMask - 0.05, uFisheyeMask, rho);
       }
@@ -1075,7 +1082,7 @@ const SpeedBlurShader = {
       for (int i = 0; i < 12; i++) {
         float t = float(i) / 11.0;
         float wi = 1.0 - t * 0.6;
-        acc += texture2D(tDiffuse, vUv - d * k * t) * wi;
+        acc += texture2D(tDiffuse, clamp(vUv - d * k * t, vec2(0.0), vec2(1.0))) * wi;
         w += wi;
       }
       gl_FragColor = acc / w;
@@ -1320,6 +1327,10 @@ export class LensPipeline {
   private lastWidth = 0;
   private lastHeight = 0;
   private lastPixelRatio = 0;
+  private lastRw = 0;
+  private lastRh = 0;
+  private lastAoWidth = 0;
+  private lastAoHeight = 0;
   private contextLost = false;
   private readonly onContextLostBound: (e: Event) => void;
   private readonly onContextRestoredBound: () => void;
@@ -1484,12 +1495,36 @@ export class LensPipeline {
     this.applyProfileUniforms();
   }
 
-  /** Optical values for a camera that brings its own lens (jet mode's GoPro), or null. */
+  /** Optical values for a camera that brings its own lens (jet mode), or null. */
   private override: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null = null;
+  private readonly effOptics = {
+    distortion: 0,
+    fisheyeMask: 0,
+    chromatic: 0,
+    edgeBlur: 0,
+    vignette: 0,
+    grain: 0,
+  };
   private goproOpticsBlend = 0;
   private flightLensActive = false;
   private flightLensK1 = 0;
   private flightLensK2 = 0;
+
+  private static overridesEqual(
+    a: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null,
+    b: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.distortion === b.distortion &&
+      a.fisheyeMask === b.fisheyeMask &&
+      a.chromatic === b.chromatic &&
+      a.edgeBlur === b.edgeBlur &&
+      a.vignette === b.vignette &&
+      a.grain === b.grain
+    );
+  }
 
   /** Continuously blend GoPro optical signature [0..1] without frame-history resets. */
   public setGoProOpticsBlend(weight: number): void {
@@ -1499,20 +1534,27 @@ export class LensPipeline {
     this.applyProfileUniforms();
   }
 
-  /** The profile's optics with any camera override or continuous GoPro blend applied. */
-  private optics(): LensProfile {
-    const base = this.override ? { ...this.profile, ...this.override } : this.profile;
+  /** Populate pre-allocated `effOptics` with zero per-frame heap allocations. */
+  private resolveOptics(): typeof this.effOptics {
+    const p = this.profile;
+    const o = this.override;
+    const e = this.effOptics;
+    e.distortion = o?.distortion ?? p.distortion;
+    e.fisheyeMask = o?.fisheyeMask ?? p.fisheyeMask;
+    e.chromatic = o?.chromatic ?? p.chromatic;
+    e.edgeBlur = o?.edgeBlur ?? p.edgeBlur;
+    e.vignette = o?.vignette ?? p.vignette;
+    e.grain = o?.grain ?? p.grain;
     const g = this.goproOpticsBlend;
-    if (g <= 0.001 || this.override) return base;
-    return {
-      ...base,
-      distortion: THREE.MathUtils.lerp(base.distortion, 0, g),
-      fisheyeMask: THREE.MathUtils.lerp(base.fisheyeMask, 0, g),
-      chromatic: THREE.MathUtils.lerp(base.chromatic, 0.00040, g),
-      edgeBlur: THREE.MathUtils.lerp(base.edgeBlur, 0.0, g),
-      vignette: THREE.MathUtils.lerp(base.vignette, 0.06, g),
-      grain: THREE.MathUtils.lerp(base.grain, 0.0012, g),
-    };
+    if (g > 0.001 && !o) {
+      e.distortion = THREE.MathUtils.lerp(e.distortion, 0, g);
+      e.fisheyeMask = THREE.MathUtils.lerp(e.fisheyeMask, 0, g);
+      e.chromatic = THREE.MathUtils.lerp(e.chromatic, 0.00040, g);
+      e.edgeBlur = THREE.MathUtils.lerp(e.edgeBlur, 0.0, g);
+      e.vignette = THREE.MathUtils.lerp(e.vignette, 0.06, g);
+      e.grain = THREE.MathUtils.lerp(e.grain, 0.0012, g);
+    }
+    return e;
   }
 
   /**
@@ -1520,8 +1562,7 @@ export class LensPipeline {
    * while an overlay is drawn, so this works with the clean profile too.
    */
   public setLensOverride(o: Partial<Pick<LensProfile, 'distortion' | 'fisheyeMask' | 'chromatic' | 'edgeBlur' | 'vignette' | 'grain'>> | null): void {
-    const same = JSON.stringify(o) === JSON.stringify(this.override);
-    if (same) return;
+    if (LensPipeline.overridesEqual(o, this.override)) return;
     this.override = o;
     this.applyProfileUniforms();
     this.hasPrev = false;
@@ -1530,12 +1571,25 @@ export class LensPipeline {
   private applyProfileUniforms(): void {
     const k = this.effectScale;
     const u = this.lensPass.uniforms;
-    u.uDistortion.value = this.optics().distortion * k;
-    u.uFisheyeMask.value = k > 0.5 ? this.optics().fisheyeMask : 0;
-    u.uChromatic.value = this.optics().chromatic * k;
-    u.uEdgeBlur.value = this.optics().edgeBlur * k;
-    u.uVignette.value = this.optics().vignette * (0.35 + 0.65 * k);
-    u.uGrain.value = this.optics().grain * k;
+    const opt = this.resolveOptics();
+    if (this.flightLensActive) {
+      // Unified flight optics: curvature comes strictly from (uLensK1, uLensK2); zero circular mask,
+      // zero edge blur, zero heavy portrait vignette/grain across cinematic, clean, and fisheye profiles.
+      const cleanProfile = this.profile.name === 'clean';
+      u.uDistortion.value = 0;
+      u.uFisheyeMask.value = 0;
+      u.uEdgeBlur.value = 0;
+      u.uChromatic.value = cleanProfile ? 0 : Math.min(opt.chromatic, 0.00040) * k;
+      u.uVignette.value = cleanProfile ? 0 : Math.min(opt.vignette, 0.06) * (0.35 + 0.65 * k);
+      u.uGrain.value = cleanProfile ? 0 : Math.min(opt.grain, 0.0012) * k;
+    } else {
+      u.uDistortion.value = opt.distortion * k;
+      u.uFisheyeMask.value = k > 0.5 ? opt.fisheyeMask : 0;
+      u.uChromatic.value = opt.chromatic * k;
+      u.uEdgeBlur.value = opt.edgeBlur * k;
+      u.uVignette.value = opt.vignette * (0.35 + 0.65 * k);
+      u.uGrain.value = opt.grain * k;
+    }
     // Physical HDR bloom threshold >= 1.05 keeps daylight sky & clouds razor-sharp with zero milky veil
     this.bloomPass.strength = this.profile.bloomStrength * k * this.bloomGain;
     this.bloomPass.threshold = Math.max(1.05, this.bloomThresholdOverride ?? this.profile.bloomThreshold);
@@ -1630,10 +1684,20 @@ export class LensPipeline {
     this.lensPass.uniforms.uResolution.value.set(rw, rh);
     this.casPass.setSize(rw, rh);
     this.fxaaPass.uniforms.resolution.value.set(1 / rw, 1 / rh);
-    this.heatHazePass?.setSize?.(rw, rh);
+    if (rw !== this.lastRw || rh !== this.lastRh) {
+      this.lastRw = rw;
+      this.lastRh = rh;
+      this.heatHazePass?.setSize?.(rw, rh);
+    }
     if (this.aoPass) {
       const aoPr = Math.min(1, pr);
-      this.aoPass.setSize(Math.max(1, Math.round(w * aoPr)), Math.max(1, Math.round(h * aoPr)));
+      const aoW = Math.max(1, Math.round(w * aoPr));
+      const aoH = Math.max(1, Math.round(h * aoPr));
+      if (aoW !== this.lastAoWidth || aoH !== this.lastAoHeight) {
+        this.lastAoWidth = aoW;
+        this.lastAoHeight = aoH;
+        this.aoPass.setSize(aoW, aoH);
+      }
     }
   }
 
@@ -1674,6 +1738,7 @@ export class LensPipeline {
    * reprojection history. Pass `active = false` when returning to non-flight observatory views.
    */
   public setFlightLens(k1: number, k2: number, active = true): void {
+    const activeChanged = active !== this.flightLensActive;
     this.flightLensActive = active;
     this.flightLensK1 = active ? THREE.MathUtils.clamp(k1, 0, 0.65) : 0;
     this.flightLensK2 = active ? THREE.MathUtils.clamp(k2, 0, 0.85) : 0;
@@ -1681,6 +1746,13 @@ export class LensPipeline {
     u.uLensK1.value = this.flightLensK1;
     u.uFlightLens.value = active;
     u.uLensK2.value = this.flightLensK2;
+    if (active) {
+      this.projWeight = 0;
+      u.uProj.value = 0;
+    }
+    if (activeChanged) {
+      this.applyProfileUniforms();
+    }
   }
 
   private activeRadialPoly(kOut: [number, number]): void {
@@ -1689,24 +1761,26 @@ export class LensPipeline {
       kOut[1] = this.flightLensK2;
       return;
     }
-    kOut[0] = this.optics().distortion * this.effectScale;
+    kOut[0] = this.resolveOptics().distortion * this.effectScale;
     kOut[1] = 0;
   }
 
   private readonly tmpPoly: [number, number] = [0, 0];
+  private readonly tmpIterNdc: [number, number] = [0, 0];
 
   /** Map a click in output NDC to the NDC the scene was rendered at (inverse of continuous lens warp + projection). */
-  public outputToSceneNdc(x: number, y: number, aspect: number): [number, number] {
+  public outputToSceneNdc(x: number, y: number, aspect: number, out?: [number, number]): [number, number] {
+    const dest = out ?? [0, 0];
     this.activeRadialPoly(this.tmpPoly);
     const k1 = this.tmpPoly[0];
     const k2 = this.tmpPoly[1];
-    const [sbx, sby] = warpOutputNdcToSceneNdc(x, y, aspect, k1, k2);
-    if (this.projWeight <= 0.001) return [sbx, sby];
+    warpOutputNdcToSceneNdc(x, y, aspect, k1, k2, dest);
+    if (this.flightLensActive || this.projWeight <= 0.001) return dest;
     const safeAspect = Math.max(0.25, aspect);
     const px = x * safeAspect;
     const py = y;
-    const bx = sbx * safeAspect;
-    const by = sby;
+    const bx = dest[0] * safeAspect;
+    const by = dest[1];
     const u = this.lensPass.uniforms;
     const rho = Math.hypot(px, py);
     const k = u.uProjK.value;
@@ -1717,26 +1791,31 @@ export class LensPipeline {
     const sProj = rho > 1e-5 ? Math.tan(th) / (srcTan * rho) : k / srcTan;
     const sx = bx + (px * sProj - bx) * this.projWeight;
     const sy = by + (py * sProj - by) * this.projWeight;
-    return [sx / safeAspect, sy];
+    dest[0] = sx / safeAspect;
+    dest[1] = sy;
+    return dest;
   }
 
   /** Where a point rendered at scene NDC appears on screen after continuous lens warp + projection (for HUD markers). */
-  public sceneToOutputNdc(x: number, y: number, aspect: number): [number, number] {
+  public sceneToOutputNdc(x: number, y: number, aspect: number, out?: [number, number]): [number, number] {
+    const dest = out ?? [0, 0];
     this.activeRadialPoly(this.tmpPoly);
     const k1 = this.tmpPoly[0];
     const k2 = this.tmpPoly[1];
-    if (this.projWeight <= 0.001) {
-      return warpSceneNdcToOutputNdc(x, y, aspect, k1, k2);
+    if (this.flightLensActive || this.projWeight <= 0.001) {
+      return warpSceneNdcToOutputNdc(x, y, aspect, k1, k2, dest);
     }
     const safeAspect = Math.max(0.25, aspect);
     let ox = x * safeAspect;
     let oy = y;
     for (let i = 0; i < 6; i++) {
-      const [sx, sy] = this.outputToSceneNdc(ox / safeAspect, oy, safeAspect);
-      ox += x * safeAspect - sx * safeAspect;
-      oy += y - sy;
+      this.outputToSceneNdc(ox / safeAspect, oy, safeAspect, this.tmpIterNdc);
+      ox += x * safeAspect - this.tmpIterNdc[0] * safeAspect;
+      oy += y - this.tmpIterNdc[1];
     }
-    return [ox / safeAspect, oy];
+    dest[0] = ox / safeAspect;
+    dest[1] = oy;
+    return dest;
   }
 
   public resetTemporalHistory(): void {
@@ -1750,8 +1829,10 @@ export class LensPipeline {
 
   /** True if the output NDC point lies outside the fisheye image circle. */
   public isMasked(x: number, y: number, aspect: number): boolean {
-    if (this.optics().fisheyeMask <= 0 || this.effectScale <= 0.5) return false;
-    return Math.hypot(x * aspect, y) > this.optics().fisheyeMask;
+    if (this.flightLensActive) return false;
+    const mask = this.resolveOptics().fisheyeMask;
+    if (mask <= 0 || this.effectScale <= 0.5) return false;
+    return Math.hypot(x * aspect, y) > mask;
   }
 
   /**
@@ -1816,9 +1897,14 @@ export class LensPipeline {
    * `srcHalfFovDeg` the rendering camera's vertical half angle.
    */
   public setProjection(weightOrOn: boolean | number, aspect = 1, srcHalfFovDeg = 60): void {
+    const u = this.lensPass.uniforms;
+    if (this.flightLensActive) {
+      this.projWeight = 0;
+      u.uProj.value = 0;
+      return;
+    }
     const w = typeof weightOrOn === 'boolean' ? (weightOrOn ? 1 : 0) : THREE.MathUtils.clamp(weightOrOn, 0, 1);
     this.projWeight = w;
-    const u = this.lensPass.uniforms;
     u.uProj.value = w;
     if (w <= 0.001) return;
     const d = THREE.MathUtils.degToRad;
