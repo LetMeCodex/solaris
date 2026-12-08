@@ -94,7 +94,6 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     const t0 = performance.now();
     let lastStage = '';
     let aircraftSaid = false;
-    let cacheSaid = false;
     let lastTiles = 0;
     let lastTileSay = 0;
     const TOUR = ['cockpit', 'gopro', 'flyby'] as const;
@@ -134,10 +133,6 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
         spawnTilesReady: false,
       };
       const airframeName = sc?.jet.airframe.anchors.name ?? AIRFRAMES[chosenAirframe()].anchors.name;
-      if (r.localCacheActive && !cacheSaid) {
-        cacheSaid = true;
-        say('tile accelerator  python instant 3d-tiles cache online (<2 ms hits)');
-      }
       if (r.aircraft && !aircraftSaid) {
         aircraftSaid = true;
         say(`airframe  ${airframeName} glTF decoded · cockpit lit · displays live`);
@@ -158,12 +153,10 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       else quietSince = 0;
       const settled = quietSince > 0 && now - quietSince > 700;
       const enoughTiles = Boolean(r.spawnTilesReady) || (r.tilesVisible >= targetDetailed * 2 && r.detailedTiles >= targetDetailed);
-      // Wait for full 3D landmark readiness (normal connections finish in ~4-7s with 30-75 tiles);
-      // 28s safety cap exists solely for offline/degraded networks.
-      const timedOut = startedAt > 0 && now - startedAt > 28000;
+      // Crisp launch readiness (normal connections finish in ~3-7s; 16s safety cap for slow links)
+      const timedOut = startedAt > 0 && now - startedAt > 16000;
       // Hold the camera steady on the launch landmark while tiles stream in so the frustum NEVER thrashes!
-      // Only touch cockpit/GoPro views briefly AFTER the spawn city/mountain is already cached in LRU.
-      if (sc && r.aircraft && r.jet && (enoughTiles || settled || (startedAt > 0 && now - startedAt > 25000)) && tourStep < TOUR.length && now - tourAt > 120) {
+      if (sc && r.aircraft && r.jet && (enoughTiles || settled || (startedAt > 0 && now - startedAt > 14000)) && tourStep < TOUR.length && now - tourAt > 120) {
         if (tourStep === -1) tourHome = sc.jet.view;
         tourStep++;
         tourAt = now;
@@ -191,7 +184,7 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       const items: PreflightItem[] = [
         { label: 'OBSERVATORY', detail: load.done ? 'textures · shaders ready' : `${Math.round(load.progress * 100)}% · ${load.stage}`, done: load.done },
         { label: 'AIRFRAME', detail: r.aircraft ? `${airframeName} · cockpit lit` : `loading ${airframeName}`, done: r.aircraft },
-        { label: 'EARTH 3D', detail: !streaming ? 'waiting for the observatory' : ready ? `${r.tilesVisible} tiles over ${start}${r.localCacheActive ? ` · ${r.localCacheHits ?? 0} cache hits` : ''}` : `${r.tilesVisible} in · ${r.tilesPending} streaming${r.localCacheActive ? ' · python cache' : ''}`, done: ready },
+        { label: 'EARTH 3D', detail: !streaming ? 'waiting for the observatory' : ready ? `${r.tilesVisible} tiles over ${start}` : `${r.tilesVisible} in · ${r.tilesPending} streaming`, done: ready },
         { label: 'SKY', detail: r.jet ? 'live weather · Sun at this hour' : 'standing by', done: r.jet && ready },
       ];
       if (ready && log[log.length - 1]?.indexOf('cleared') === -1) say(`ready  ${r.tilesVisible} tiles · cleared for take-off`);

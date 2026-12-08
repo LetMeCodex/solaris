@@ -79,8 +79,8 @@ void main() {
   }
 
   float r = length((vUv - uSun) * vec2(uAspect, 1.0));
-  // Smooth Mie forward-scatter angular falloff: dramatic golden shafts near sun, zero haze away from sun
-  float radialFalloff = exp(-r * 2.25) * (0.45 + 0.55 * exp(-r * 0.90));
+  // Expansive Mie forward-scatter crepuscular reach: vivid golden shafts streaming across the whole sky
+  float radialFalloff = exp(-r * 1.32) * (0.55 + 0.45 * exp(-r * 0.52));
   vec3 rays = (acc / float(N)) * radialFalloff * uK;
 
   // Fuse smoothly with 3D volumetric shadowLength field (R=shadowLenNorm, G=sunlitScatter, B=hazeTrans, A=cloudT):
@@ -220,9 +220,9 @@ export class GodRaysPass extends Pass {
   public set(ndcX: number, ndcY: number, k: number, aspect: number, warm = 0): void {
     this.mat.uniforms.uSun.value.set(ndcX * 0.5 + 0.5, ndcY * 0.5 + 0.5);
     const w = THREE.MathUtils.clamp(warm, 0, 1);
-    // Stronger, warmer crepuscular shafts during golden hour; restrained clarity at high noon (zero washout)
-    this.mat.uniforms.uK.value = Math.max(0, k) * THREE.MathUtils.lerp(0.20, 0.38, w);
-    this.mat.uniforms.uThreshold.value = THREE.MathUtils.lerp(2.25, 1.40, w);
+    // Luminous, dramatic crepuscular shafts in daylight AND molten golden hour (zero milky washout)
+    this.mat.uniforms.uK.value = Math.max(0, k) * THREE.MathUtils.lerp(0.48, 0.82, w);
+    this.mat.uniforms.uThreshold.value = THREE.MathUtils.lerp(1.38, 0.88, w);
     this.mat.uniforms.uWarm.value = w;
     this.mat.uniforms.uAspect.value = Math.max(0.25, aspect);
   }

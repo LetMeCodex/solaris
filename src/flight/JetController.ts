@@ -3890,6 +3890,10 @@ export class JetController {
         }
         const botAmbientDark = THREE.MathUtils.clamp(1 - lit * 1.15, 0, 1);
         const botWorldTint = nearest.name === 'Mars' ? 0xe08056 : nearest.name === 'Saturn' ? 0xf2d9a0 : nearest.name === 'Neptune' ? 0x4da8ff : 0x74beff;
+        const placeNow = nearest.name === 'Earth' && altKm < 80 ? placeNameAt(this.subLat, this.subLon, altKm) : null;
+        const weatherStr = this.telemetry.weather || 'Clear';
+        const stormScore = /storm|thunder|squall/i.test(weatherStr) ? 0.85 : /rain|snow/i.test(weatherStr) ? 0.35 : 0;
+        const cloudScore = /overcast|storm/i.test(weatherStr) ? 0.85 : /cloud|fog|mist/i.test(weatherStr) ? 0.55 : 0.25;
         this.botTraffic.update({
           // Freeze bot drift while held behind FlyPreloader so local bots greet you right at ENGAGE!
           dt: this.hold ? 0.0001 : dt,
@@ -3897,6 +3901,14 @@ export class JetController {
           bodiesByName: this.botWorldMap,
           nearestBody: nearestBotBody,
           player: playerObs,
+          world: {
+            sunElevation: this.subSunUp,
+            cloudCover: nearest.name === 'Earth' ? cloudScore : 0,
+            stormIntensity: nearest.name === 'Earth' ? stormScore : 0,
+            weatherLabel: weatherStr,
+            landmarkName: placeNow?.title || this.telemetry.landingName || nearest.name,
+          },
+          sunDirWorld: sunDir,
           cameraWorldPos: camera.position,
           projectDir: (dir: THREE.Vector3) => this.projectDir(dir, camera, toScreen),
           ambientDarkness: botAmbientDark,
@@ -4426,9 +4438,8 @@ export class JetController {
       const interiorGlow = isCutscene ? 0 : camState.interiorWeight;
       t.canopySun = { x: sc.x, y: sc.y, k: interiorGlow > 0.01 && onScreen ? Math.min(1, this.flare.inView * 1.4 + 0.15) * this.lastLit * interiorGlow : 0 };
       // God rays: in air, the Sun in front (even a little off the frame), above the horizon
-      const near = sc.z > 0 && Math.abs(sc.x) < 1.8 && Math.abs(sc.y) < 1.8;
-      const airK = Math.min(1, t.airDensity * 6);
-      t.sunNdc = { x: sc.x, y: sc.y, k: near ? this.lastLit * airK * Math.max(0, 1 - Math.hypot(sc.x, sc.y) / 2.2) : 0 };
+      const near = sc.z > 0 && Math.abs(sc.x) < 2.2 && Math.abs(sc.y) < 2.2;
+      t.sunNdc = { x: sc.x, y: sc.y, k: near ? this.lastLit * Math.max(0, 1 - Math.hypot(sc.x, sc.y) / 2.75) : 0 };
       // Signed G-effect: +5..+9 G greys/blacks out; -1.8..-3.8 G induces arterial redout (cockpit pilot eyes only)
       const cockpitWeight = isCutscene ? 0 : THREE.MathUtils.clamp(camState.interiorWeight * (1 - camState.goproWeight * 0.5), 0, 1);
       const activeGWindow = cockpitWeight > 0.1 && t.airDensity > 0;

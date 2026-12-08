@@ -596,9 +596,9 @@ export const LENS_PROFILES: Record<LensProfileName, LensProfile> = {
     vignette: 0.12,
     grain: 0.0018,
     shutter: 0,
-    bloomStrength: 0.24,
-    bloomRadius: 0.56,
-    bloomThreshold: 1.18,
+    bloomStrength: 0.36,
+    bloomRadius: 0.66,
+    bloomThreshold: 1.06,
   },
   fisheye: {
     name: 'fisheye',
@@ -954,9 +954,9 @@ const CanopyShader = {
         vec2 d = p - sp;
         float r = length(d);
         float ang = atan(d.y, d.x);
-        // Subtle physical polycarbonate veiling glare localized around the Sun (real ghosts/halo
+        // Luminous optical solar glare veil localized around the Sun (real ghosts/halo
         // come from image-based TakramLensFlarePass after OverlayPass — zero synthetic rings here).
-        col += sunCol * k * (exp(-r * 7.8) * 0.16 + exp(-r * 2.6) * 0.020);
+        col += sunCol * k * (exp(-r * 6.2) * 0.18 + exp(-r * 2.3) * 0.026);
         // Micro-polishing scratches localized tightly around sun glare
         float arcs = 0.0;
         for (int i = 0; i < 2; i++) {

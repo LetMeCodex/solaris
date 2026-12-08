@@ -4,6 +4,11 @@ import { JET_SKIN_BY_ID } from '../JetSkins';
 import { BOT_ROSTER } from './BotRoster';
 import { BotAircraftPool } from './BotAircraftPool';
 import { computePlanetEnuFrame, latLonAltToWorld, stepBotFlightAI } from './BotFlightAI';
+import {
+  WorldBlackboard,
+  buildPersonaTraits,
+  createInitialMentalState,
+} from './BotMind';
 import type {
   BotChatterEvent,
   BotPilotProfile,
@@ -12,6 +17,7 @@ import type {
   BotTelemetryContact,
   BotWorldBody,
   PlayerObservation,
+  WorldPerception,
 } from './BotTypes';
 
 export type ProjectDirectionFn = (
@@ -24,11 +30,12 @@ export interface BotTrafficUpdateInput {
   bodiesByName: ReadonlyMap<string, BotWorldBody>;
   nearestBody: BotWorldBody;
   player: PlayerObservation;
+  world: WorldPerception;
+  sunDirWorld?: THREE.Vector3;
   cameraWorldPos: THREE.Vector3;
   projectDir: ProjectDirectionFn;
   ambientDarkness: number;
   worldTintHex: number;
-  /** Suppress HUD labels in cinematic fly-by camera mode while keeping 3D bots flying live! */
   suppressHudContacts?: boolean;
 }
 
@@ -39,6 +46,7 @@ export interface BotTrafficSnapshot {
   activeOnCurrentWorld: number;
   rendered3D: number;
   wingmenCount: number;
+  activeSocialEvents: number;
   nearestCallsign: string | null;
   nearestDistKm: number | null;
   bots: Array<{
@@ -48,6 +56,9 @@ export interface BotTrafficSnapshot {
     skin: string;
     personality: string;
     reaction: string;
+    mood: string;
+    thought: string;
+    partner: string | null;
     stuntKind: string;
     bodyName: string;
     distKm: number;
@@ -56,8 +67,8 @@ export interface BotTrafficSnapshot {
 }
 
 const MAX_HUD_CONTACTS = 8;
-const CHATTER_DISPLAY_SEC = 5.6;
-const CHATTER_MIN_GAP_SEC = 6.5;
+const CHATTER_DISPLAY_SEC = 5.4;
+const CHATTER_MIN_GAP_SEC = 4.2;
 
 const _vEast = new THREE.Vector3();
 const _vNorth = new THREE.Vector3();
@@ -71,18 +82,16 @@ const _vPlayerRightHoriz = new THREE.Vector3();
 const _vBotFwdHoriz = new THREE.Vector3();
 
 /**
- * Ground-up Living Air & Solar-System AI Traffic Manager.
+ * Ground-up Living Earth & Solar-System Emergent AI Traffic Manager.
  *
- * Simulates 34 distinct named AI pilots flying across Earth's cities/mountains/stratosphere
- * and every major Solar System world (Moon, Mars, Venus, Jupiter, Saturn's Rings, Mercury,
- * Neptune). Guarantees 6 lively multi-airframe, multi-skin local encounters wherever the
- * player flies, reacts dynamically to the player (wing-rock salutes, echelon wingman
- * formation, stunt showoffs/mirroring, admiring orbits, evasive collision breaks), renders
- * up to 6 nearest bots with real 3D Solaris `JetModel` meshes + contrails + strobes in
- * `overlayScene`, and exports clean HUD IFF contacts + cockpit MFD radar vectors + chatter.
+ * Powers 34 autonomous pilots with Dave Mark's Infinite Axis Utility System (IAUS),
+ * Big-Five pilot traits, dynamic emotional drives, episodic memory, Shared World
+ * Blackboard (bot-to-bot dogfights, squadrons, drag races, 2-turn conversations),
+ * live weather/Sun/landmark awareness, and zero-stall 60 FPS procedural 3D aircraft.
  */
 export class BotTrafficManager {
   public readonly pool: BotAircraftPool;
+  public readonly blackboard = new WorldBlackboard();
   public enabled = true;
   public showLabels = true;
 
@@ -96,18 +105,26 @@ export class BotTrafficManager {
   private hasSeededLocal = false;
   private lastChatterAt = -99;
   private readonly sortedNearby: BotRuntimeState[] = [];
+  private readonly botById = new Map<string, BotRuntimeState>();
 
   constructor(options?: { loadExternalGlbs?: boolean }) {
-    this.pool = new BotAircraftPool(options?.loadExternalGlbs ?? true);
+    this.pool = new BotAircraftPool(options?.loadExternalGlbs ?? false);
     BOT_ROSTER.forEach((profile, i) => {
-      this.bots.push(this.createRuntimeState(profile, i));
+      const bot = this.createRuntimeState(profile, i);
+      this.bots.push(bot);
+      this.botById.set(profile.id, bot);
     });
   }
 
   private createRuntimeState(profile: BotPilotProfile, index: number): BotRuntimeState {
     const side: 1 | -1 = index % 2 === 0 ? 1 : -1;
+    const seed = index * 1.6180339887 + 0.42;
+    const traits = buildPersonaTraits(profile, seed);
     return {
       profile,
+      traits,
+      mind: createInitialMentalState(traits),
+      memory: [],
       position: new THREE.Vector3(),
       velocity: new THREE.Vector3(),
       quaternion: new THREE.Quaternion(),
@@ -131,6 +148,10 @@ export class BotTrafficManager {
       reactionTimer: 0,
       reactionDuration: 0,
       reactionCooldown: 1.2 + (index % 5) * 0.6,
+      nextDecisionAt: 1.0 + (index % 6) * 0.45,
+      partnerBotId: null,
+      activeEventId: null,
+      activityRole: 'none',
       stuntKind: 'none',
       stuntProgress: 0,
       stuntDuration: 0,
@@ -141,16 +162,15 @@ export class BotTrafficManager {
       wingmanSide: side,
       wingmanAbeamM: 42 + (index % 3) * 14,
       wingmanAftM: 28 + (index % 3) * 12,
-      wingmanAltOffsetM: (index % 2 === 0 ? 1 : -1) * (6 + (index % 3) * 4),
+      wingmanAltOffsetM: (index % 2 === 0 ? 1 : -1) * (4 + (index % 3) * 3),
       distanceToPlayerM: Infinity,
       greetedThisEncounter: false,
       initialized: false,
       surfaces: createJetSurfaceState(),
-      seed: index * 1.6180339887 + 0.42,
+      seed,
     };
   }
 
-  /** Shift all bots and contrail ribbons cleanly during floating-origin rebasing or world spin. */
   public shiftOriginAndSpin(delta: THREE.Vector3, rot: THREE.Quaternion | null, centre: THREE.Vector3): void {
     for (const bot of this.bots) {
       if (!bot.initialized) continue;
@@ -166,13 +186,10 @@ export class BotTrafficManager {
       if (rot) this.lastLocalSeedPos.sub(centre).applyQuaternion(rot).add(centre);
       else this.lastLocalSeedPos.add(delta);
     }
+    this.blackboard.shift(delta, rot, centre);
     this.pool.shift(delta, rot, centre);
   }
 
-  /**
-   * Immediately stage the 6 dynamic local encounter pilots in scenic, varied, non-colliding
-   * positions right around the player's current airspace (works on Earth AND any Solar System planet!).
-   */
   public reseedAroundPlayer(body: BotWorldBody, player: PlayerObservation): void {
     const mpu = (body.radiusKm * 1000) / Math.max(body.radius, 1e-6);
     const invMpu = 1 / Math.max(mpu, 1e-6);
@@ -188,26 +205,25 @@ export class BotTrafficManager {
 
     const playerHeadingRad = Math.atan2(_vPlayerFwdHoriz.dot(_vEast), _vPlayerFwdHoriz.dot(_vNorth));
 
-    // Curated immediate visual staging offsets around player: (fwdM, rightM, altDeltaM, headingOffsetDeg, speedMul)
-    // Placed right in the player's forward sightline so multiple distinct jets & skins are immediately visible on ENGAGE!
+    // Staged right in the player's natural chase & cockpit sightline!
     const staging: ReadonlyArray<[number, number, number, number, number]> = [
-      [76, 38, -2, 0, 1.0],         // VIPER-2 (Su-30 Flame Phantom): starboard echelon wingman right in chase frame!
-      [112, -48, 2, 0, 1.0],        // KITSUNE-4 (Gripen Aurora Jade): ahead-port rocking wings in greeting!
-      [165, -24, 6, -3, 1.02],      // SHIVA-1 (Su-30 Myth Sovereign): ahead performing live barrel roll across the sky!
-      [185, 68, -14, 4, 1.02],      // ASTRAL-7 (Kestrel Plasma Ion): ahead-right weaving canyon/skyline flight!
-      [440, 48, 42, -22, 1.24],     // LYRA-9 (Gripen Nebula Prism): high contrail cruiser crossing upper sky!
-      [125, 86, 4, -4, 1.0],        // VALKYRIE-3 (Su-30 Stock Naval): starboard scenic escort!
+      [74, 38, -2, 0, 1.0],         // VIPER-2 (Su-30 Flame Phantom): starboard wingman!
+      [110, -48, 2, 0, 1.0],        // KITSUNE-4 (Gripen Aurora Jade): ahead-port rocking wings in greeting!
+      [170, -24, 6, -3, 1.04],      // SHIVA-1 (Su-30 Myth Sovereign): playful duel / barrel roll ace!
+      [190, 68, -10, 4, 1.04],      // ASTRAL-7 (Kestrel Plasma Ion): agile canyon/skyline runner!
+      [340, 42, 24, -18, 1.18],     // LYRA-9 (Gripen Nebula Prism): high-speed prism cruiser!
+      [145, 92, 4, -5, 1.02],       // VALKYRIE-3 (Su-30 Stock Naval): sociable squad leader!
     ];
 
     let slotIdx = 0;
-    // anchorAltKm is AGL above local oblate terrain/surface so it works identically at Sea Level, Grand Canyon, and Everest!
     const baseAltKm = Math.max(isSpace ? Math.max(8, body.radiusKm * 0.01) : 0.38, player.altKm);
 
-    // Anchor dynamic local bots 4.5 km AHEAD of the player's flight heading so they cruise WITH your vista!
     const leadKm = isSpace ? Math.max(35, body.radiusKm * 0.03) : 4.5;
     const leadLatDeg = (leadKm / Math.max(body.radiusKm, 100)) * (180 / Math.PI) * Math.cos(playerHeadingRad);
     const cosLat = Math.max(0.22, Math.cos((player.lat * Math.PI) / 180));
     const leadLonDeg = ((leadKm / Math.max(body.radiusKm, 100)) * (180 / Math.PI) * Math.sin(playerHeadingRad)) / cosLat;
+
+    this.blackboard.clear();
 
     for (const bot of this.bots) {
       if (!bot.profile.dynamicLocal) continue;
@@ -238,7 +254,6 @@ export class BotTrafficManager {
       bot.quaternion.copy(player.quaternion);
       bot.velocity.copy(_vPlayerFwdHoriz).multiplyScalar(bot.speedMps * invMpu);
 
-      // Keep safely above true oblate terrain/surface radius (NEVER clamp up to equatorial body.radius!)
       let surfR = body.radius;
       if (body.sampleSurfaceRadius) {
         const sr = body.sampleSurfaceRadius(bot.position);
@@ -250,33 +265,36 @@ export class BotTrafficManager {
         bot.position.copy(body.center).addScaledVector(_vUp, floorR);
       }
 
-      // Immediately assign living, complementary first-impression behaviors across the 6 local pilots!
+      bot.partnerBotId = null;
+      bot.activeEventId = null;
+      bot.activityRole = 'none';
       bot.greetedThisEncounter = slotIdx === 1 || slotIdx === 3;
       bot.reactionTimer = 0;
       bot.stuntKind = 'none';
       bot.stuntProgress = 0;
+      bot.nextDecisionAt = 1.8 + slotIdx * 0.85;
+
       if (slotIdx === 1) {
-        // VIPER-2: right on starboard wing in formation (then breaks into stunts!)
         bot.reaction = 'form-up-wingman';
-        bot.reactionDuration = 16;
+        bot.reactionDuration = 14;
         bot.reactionCooldown = 0;
         bot.wingmanSide = 1;
         bot.wingmanAbeamM = 38;
-        bot.wingmanAftM = -18; // slightly forward-abeam so player clearly sees the Flame Phantom Su-30!
-        bot.wingmanAltOffsetM = 6;
-        bot.stuntCooldown = 6.5;
+        bot.wingmanAftM = -18;
+        bot.wingmanAltOffsetM = -2;
+        bot.stuntCooldown = 6.0;
+        bot.mind.currentThought = `Locked on Solaris One-One's starboard wing!`;
       } else if (slotIdx === 2) {
-        // KITSUNE-4: ahead-port performing live double wing-rock salute & greeting!
         bot.reaction = 'greet-wing-rock';
-        bot.reactionDuration = 4.5;
+        bot.reactionDuration = 4.4;
         bot.reactionCooldown = 0;
         bot.wingmanSide = -1;
         bot.wingmanAbeamM = 46;
         bot.wingmanAftM = -10;
-        bot.wingmanAltOffsetM = 10;
-        bot.stuntCooldown = 9.0;
+        bot.wingmanAltOffsetM = 4;
+        bot.stuntCooldown = 8.0;
+        bot.mind.currentThought = `Saluting Solaris One-One with a wing-rock!`;
       } else if (slotIdx === 3) {
-        // SHIVA-1: performing a dramatic barrel roll right in front of the player!
         bot.reaction = 'stunt-showoff';
         bot.stuntKind = 'barrel-roll';
         bot.stuntDuration = 4.6;
@@ -285,14 +303,38 @@ export class BotTrafficManager {
         bot.stuntBasePitchRad = 0;
         bot.reactionDuration = 4.6;
         bot.reactionCooldown = 1.5;
-        bot.stuntCooldown = 8.0;
+        bot.stuntCooldown = 7.5;
+        bot.mind.currentThought = `Ripping an opening barrel roll across the sky!`;
       } else {
         bot.reaction = 'admiring';
-        bot.reactionDuration = 8;
-        bot.reactionCooldown = 2.0 + slotIdx * 1.2;
-        bot.stuntCooldown = 4.5 + slotIdx * 1.5;
+        bot.reactionDuration = 6.5;
+        bot.reactionCooldown = 1.5 + slotIdx * 0.8;
+        bot.stuntCooldown = 4.0 + slotIdx * 1.2;
+        bot.mind.currentThought = `Scanning nearby pilots and horizon for emergent adventures.`;
       }
       bot.initialized = true;
+    }
+
+    // Immediately kick off a live bot-to-bot interaction between ASTRAL-7 (slot 4) & VALKYRIE-3 (slot 6)
+    // so the player immediately sees bots interacting WITH EACH OTHER too!
+    const astral = this.botById.get('local-kestrel');
+    const valkyrie = this.botById.get('local-valkyrie');
+    if (astral && valkyrie) {
+      const ev = this.blackboard.postEvent('squad-formation', valkyrie, 0, 14);
+      ev.partnerId = astral.profile.id;
+      valkyrie.partnerBotId = astral.profile.id;
+      valkyrie.activeEventId = ev.id;
+      valkyrie.activityRole = 'leader';
+      valkyrie.reaction = 'bot-squad-fly';
+      valkyrie.reactionDuration = 14;
+      valkyrie.mind.currentThought = `Leading two-ship sightseeing flight with ${astral.profile.callsign}.`;
+
+      astral.partnerBotId = valkyrie.profile.id;
+      astral.activeEventId = ev.id;
+      astral.activityRole = 'wingman';
+      astral.reaction = 'bot-squad-fly';
+      astral.reactionDuration = 14;
+      astral.mind.currentThought = `Flying wingman on ${valkyrie.profile.callsign} — ready to race!`;
     }
 
     this.lastLocalSeedBody = body.name;
@@ -301,7 +343,6 @@ export class BotTrafficManager {
     this.pool.resetTrails();
   }
 
-  /** Force the nearest bot to immediately execute a specific stunt (great for demos & QA!). */
   public triggerNearbyStunt(kind: BotStuntKind = 'barrel-roll'): string | null {
     const nearest = this.sortedNearby[0];
     if (!nearest) return null;
@@ -315,7 +356,6 @@ export class BotTrafficManager {
     return nearest.profile.callsign;
   }
 
-  /** Toggle the entire AI traffic system on/off cleanly. */
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) {
@@ -327,7 +367,7 @@ export class BotTrafficManager {
   }
 
   public update(input: BotTrafficUpdateInput): void {
-    const { dt, timeSec, bodiesByName, nearestBody, player, cameraWorldPos, projectDir } = input;
+    const { dt, timeSec, bodiesByName, nearestBody, player, world, cameraWorldPos, projectDir } = input;
     if (!this.enabled) {
       this.pool.hideAll();
       this.contacts.length = 0;
@@ -337,7 +377,6 @@ export class BotTrafficManager {
 
     const nearestMpu = (nearestBody.radiusKm * 1000) / Math.max(nearestBody.radius, 1e-6);
 
-    // Reseed the 6 dynamic local encounter bots if player spawned, flew > 14 km past the corridor, or switched planets!
     const movedKm = this.hasSeededLocal
       ? (player.position.distanceTo(this.lastLocalSeedPos) * nearestMpu) / 1000
       : Infinity;
@@ -346,7 +385,15 @@ export class BotTrafficManager {
       this.reseedAroundPlayer(nearestBody, player);
     }
 
-    // Count active wingmen so at most 2 bots lock into close echelon formation simultaneously
+    this.blackboard.prune(timeSec);
+
+    // Deliver scheduled 2-turn bot-to-bot conversational replies naturally!
+    const dueReply = this.blackboard.popDueReply(timeSec);
+    if (dueReply) {
+      this.lastChatterAt = timeSec;
+      this.activeChatter = { ...dueReply, ageSec: 0 };
+    }
+
     let activeWingmen = 0;
     for (const bot of this.bots) {
       if (bot.reaction === 'form-up-wingman' && bot.bodyName === nearestBody.name) activeWingmen++;
@@ -358,7 +405,6 @@ export class BotTrafficManager {
       this.activeChatter = { ...ev, ageSec: 0 };
     };
 
-    // Advance active chatter banner lifetime
     if (this.activeChatter) {
       this.activeChatter.ageSec = timeSec - this.activeChatter.timeSec;
       if (this.activeChatter.ageSec > CHATTER_DISPLAY_SEC) {
@@ -366,8 +412,12 @@ export class BotTrafficManager {
       }
     }
 
-    // Step AI simulation for all bots on the player's current world + lightweight orbital tick for other worlds
+    // Gather all bots on the player's current world for peer perception
     this.sortedNearby.length = 0;
+    for (const bot of this.bots) {
+      if (bot.bodyName === nearestBody.name) this.sortedNearby.push(bot);
+    }
+
     for (const bot of this.bots) {
       const hostBody = bodiesByName.get(bot.bodyName);
       if (!hostBody) continue;
@@ -379,6 +429,10 @@ export class BotTrafficManager {
           timeSec,
           body: hostBody,
           player,
+          world,
+          nearbyBots: this.sortedNearby,
+          blackboard: this.blackboard,
+          sunDirWorld: input.sunDirWorld,
           mpu: nearestMpu,
           activeWingmen,
           onChatter,
@@ -386,9 +440,7 @@ export class BotTrafficManager {
         const afterWingman = bot.reaction === 'form-up-wingman';
         if (!beforeWingman && afterWingman) activeWingmen++;
         else if (beforeWingman && !afterWingman) activeWingmen = Math.max(0, activeWingmen - 1);
-        this.sortedNearby.push(bot);
       } else {
-        // Lightweight scenic orbital propagation on distant worlds so every planet is alive when you arrive!
         bot.orbitPhaseRad = (bot.orbitPhaseRad + 0.045 * bot.orbitDirection * Math.min(dt, 0.08)) % (Math.PI * 2);
         const rDeg = (bot.profile.orbitRadiusKm / Math.max(hostBody.radiusKm, 100)) * (180 / Math.PI);
         const lat = THREE.MathUtils.clamp(bot.anchorLat + Math.sin(bot.orbitPhaseRad) * rDeg, -80, 80);
@@ -401,7 +453,7 @@ export class BotTrafficManager {
 
     this.sortedNearby.sort((a, b) => a.distanceToPlayerM - b.distanceToPlayerM);
 
-    // Sync top 6 nearest visible bots into pooled 3D JetModels + contrails + strobes in overlayScene
+    // Zero-stall 60 FPS procedural 3D visual sync (up to 8 live multi-airframe jets simultaneously!)
     this.rendered3DCount = this.pool.sync(
       this.sortedNearby,
       cameraWorldPos,
@@ -413,7 +465,7 @@ export class BotTrafficManager {
       input.worldTintHex,
     );
 
-    // Build screen-projected HUD contacts & cockpit MFD NAV radar contacts
+    // Project HUD IFF diamonds + cockpit MFD radar vectors
     this.contacts.length = 0;
     if (!this.showLabels) return;
 
@@ -435,7 +487,6 @@ export class BotTrafficManager {
       _vDir.subVectors(bot.position, cameraWorldPos);
       const proj = input.suppressHudContacts ? null : projectDir(_vDir);
 
-      // Relative horizontal coordinates in player's own heading frame (for cockpit MFD NAV radar!)
       _vRel.subVectors(bot.position, player.position).multiplyScalar(kmPerUnit);
       const radarRightKm = _vRel.dot(_vPlayerRightHoriz);
       const radarFwdKm = _vRel.dot(_vPlayerFwdHoriz);
@@ -449,6 +500,7 @@ export class BotTrafficManager {
 
       const altKm = Math.max(0, (bot.position.distanceTo(nearestBody.center) - nearestBody.radius) * kmPerUnit);
       const skinSpec = JET_SKIN_BY_ID[bot.profile.skin];
+      const partnerBot = bot.partnerBotId ? this.botById.get(bot.partnerBotId) : null;
 
       this.contacts.push({
         id: bot.profile.id,
@@ -460,6 +512,8 @@ export class BotTrafficManager {
         personality: bot.profile.personality,
         reaction: bot.reaction,
         stuntKind: bot.stuntKind,
+        mood: bot.mind.mood,
+        partnerCallsign: partnerBot?.profile.callsign ?? null,
         distKm,
         altKm,
         speedMps: bot.speedMps,
@@ -489,10 +543,12 @@ export class BotTrafficManager {
       activeOnCurrentWorld: this.sortedNearby.length,
       rendered3D: this.rendered3DCount,
       wingmenCount,
+      activeSocialEvents: this.blackboard.events.size,
       nearestCallsign: nearest?.profile.callsign ?? null,
-      nearestDistKm: nearest && Number.isFinite(nearest.distanceToPlayerM)
-        ? Number((nearest.distanceToPlayerM / 1000).toFixed(3))
-        : null,
+      nearestDistKm:
+        nearest && Number.isFinite(nearest.distanceToPlayerM)
+          ? Number((nearest.distanceToPlayerM / 1000).toFixed(3))
+          : null,
       bots: this.sortedNearby.slice(0, 10).map((b) => ({
         id: b.profile.id,
         callsign: b.profile.callsign,
@@ -500,6 +556,9 @@ export class BotTrafficManager {
         skin: b.profile.skin,
         personality: b.profile.personality,
         reaction: b.reaction,
+        mood: b.mind.mood,
+        thought: b.mind.currentThought,
+        partner: b.partnerBotId ? (this.botById.get(b.partnerBotId)?.profile.callsign ?? null) : null,
         stuntKind: b.stuntKind,
         bodyName: b.bodyName,
         distKm: Number((b.distanceToPlayerM / 1000).toFixed(3)),
@@ -509,6 +568,7 @@ export class BotTrafficManager {
   }
 
   public dispose(): void {
+    this.blackboard.clear();
     this.pool.dispose();
     this.contacts.length = 0;
     this.sortedNearby.length = 0;

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { JetAirframeId, JetSurfaceState } from '../JetTelemetry';
 import type { CanopyTintId, JetSkinId } from '../JetSkins';
 
-/** Behavioral archetype defining speed, altitude band, flight style, and player reactions. */
+/** Behavioral archetype defining baseline flight envelope and personality tendencies. */
 export type BotPersonality =
   | 'sightseer'
   | 'stunt-ace'
@@ -10,7 +10,7 @@ export type BotPersonality =
   | 'canyon-runner'
   | 'space-explorer';
 
-/** Live autonomous and player-reactive AI state. */
+/** Live cognitive/social AI state chosen continuously by the IAUS Utility Brain. */
 export type BotReactionState =
   | 'patrol'
   | 'admiring'
@@ -19,9 +19,15 @@ export type BotReactionState =
   | 'form-up-wingman'
   | 'stunt-showoff'
   | 'inspect-player'
-  | 'evade-break';
+  | 'evade-break'
+  | 'bot-squad-fly'
+  | 'bot-duel-playful'
+  | 'bot-race-sprint'
+  | 'cloud-surfing'
+  | 'sunset-chaser'
+  | 'storm-dodge';
 
-/** Choreographed 6-DOF aerobatic maneuvers bots perform spontaneously or when showing off. */
+/** Choreographed 6-DOF aerobatic maneuvers bots perform solo, in duels, or showing off. */
 export type BotStuntKind =
   | 'none'
   | 'aileron-roll'
@@ -30,6 +36,89 @@ export type BotStuntKind =
   | 'immelmann'
   | 'split-s'
   | 'cobra';
+
+/** Continuous human-like pilot personality genome [0..1]. */
+export interface BotPersonaTraits {
+  /** Thrill-seeking, low terrain buzzing, dogfight courage, high-G pulls. */
+  boldness: number;
+  /** Desire to explore landmarks, surf clouds, and inspect the player's jet. */
+  curiosity: number;
+  /** Desire to pair up with other bots, greet strangers, and banter on radio. */
+  sociability: number;
+  /** Flair for mirroring stunts, Cobras, and barrel rolls when watched. */
+  showmanship: number;
+  /** Formation precision, safety margin awareness, storm avoidance. */
+  discipline: number;
+  /** Tendency to roam widely, chase sunsets, and explore planetary vistas. */
+  wanderlust: number;
+}
+
+/** Evolving internal drives and emotions shaping every Utility AI decision. */
+export interface BotMentalState {
+  boredom: number;
+  excitement: number;
+  awe: number;
+  socialNeed: number;
+  trustInPlayer: number;
+  caution: number;
+  /** Live natural-language thought explaining why the bot chose its current action. */
+  currentThought: string;
+  /** Human-readable mood summary (`'Euphoric'`, `'Curious'`, `'Playful'`, `'Focused'`, `'In Awe'`, `'Alert'`). */
+  mood: string;
+}
+
+export type BotMemoryKind =
+  | 'met-player'
+  | 'near-miss'
+  | 'player-stunt'
+  | 'bot-duel'
+  | 'bot-squad'
+  | 'bot-race'
+  | 'cloud-surf'
+  | 'sunset-awe'
+  | 'storm-dodge';
+
+/** One episodic memory entry retained in a bot's rolling short-term memory buffer. */
+export interface BotMemoryEntry {
+  kind: BotMemoryKind;
+  subjectId: string;
+  sentiment: number;
+  timeSec: number;
+}
+
+/** Shared social activity posted on the World Blackboard so bots coordinate emergent events. */
+export interface BotBlackboardEvent {
+  readonly id: string;
+  readonly kind: 'squad-formation' | 'playful-duel' | 'drag-race';
+  readonly initiatorId: string;
+  partnerId: string | null;
+  readonly bodyName: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  /** Optional shared finish point in world coordinates (for `drag-race`). */
+  readonly targetWorld: THREE.Vector3;
+  resolved: boolean;
+}
+
+/** Scheduled 2-turn conversational reply from one bot responding to another bot's radio call. */
+export interface ScheduledRadioReply {
+  readonly deliverAt: number;
+  readonly event: BotChatterEvent;
+}
+
+/** Live world context perceived by all AI pilots every frame (weather, Sun, landmark, player). */
+export interface WorldPerception {
+  /** Sun elevation sine [-1..1] at player/region (0..0.32 = golden hour / sunset / sunrise). */
+  sunElevation: number;
+  /** Active cloud cover fraction [0..1]. */
+  cloudCover: number;
+  /** Storm/lightning severity [0..1]. */
+  stormIntensity: number;
+  /** Human-readable weather label (`'Clear'`, `'Scattered Clouds'`, `'Storm'`, etc.). */
+  weatherLabel: string;
+  /** Current recognizable place or landmark name (`'Grand Canyon'`, `'London'`, `'Saturn'`, etc.). */
+  landmarkName: string;
+}
 
 /** Handcrafted identity and operating envelope for an autonomous AI pilot. */
 export interface BotPilotProfile {
@@ -61,9 +150,12 @@ export interface BotPilotProfile {
   readonly formationLine: string;
 }
 
-/** Mutable per-frame 6-DOF kinematic, stunt, and player-reaction state for one AI bot. */
+/** Mutable per-frame 6-DOF kinematic, cognitive, social, and stunt state for one AI bot. */
 export interface BotRuntimeState {
   readonly profile: BotPilotProfile;
+  readonly traits: BotPersonaTraits;
+  readonly mind: BotMentalState;
+  readonly memory: BotMemoryEntry[];
   /** World-space position in Solaris render units. */
   readonly position: THREE.Vector3;
   /** World-space velocity vector in render units / second. */
@@ -72,29 +164,33 @@ export interface BotRuntimeState {
   readonly quaternion: THREE.Quaternion;
   /** Active host celestial body name (`'Earth'`, `'Moon'`, `'Mars'`, `'Saturn'`, etc.). */
   bodyName: string;
-  /** Dynamic patrol anchor latitude/longitude (updated when dynamicLocal bots reseed around player). */
   anchorLat: number;
   anchorLon: number;
   anchorAltKm: number;
   orbitPhaseRad: number;
   orbitDirection: 1 | -1;
-  /** True airspeed / space speed (m/s). */
   speedMps: number;
   targetSpeedMps: number;
   throttle: number;
   boost: number;
   abStage: 0 | 1 | 2 | 3;
-  /** Current smoothed local heading (rad, 0 = north, CW), pitch (rad), and bank (rad). */
   headingRad: number;
   pitchRad: number;
   bankRad: number;
   aoaDeg: number;
   gLoad: number;
-  /** Current AI behavior / player-reaction state. */
   reaction: BotReactionState;
   reactionTimer: number;
   reactionDuration: number;
   reactionCooldown: number;
+  /** Next timestamp (sec) when the IAUS utility scorer will re-deliberate for this pilot. */
+  nextDecisionAt: number;
+  /** ID of another AI bot currently partnered with (squad leader, duel rival, or race opponent). */
+  partnerBotId: string | null;
+  /** Active shared blackboard event ID, if participating in a bot-to-bot activity. */
+  activeEventId: string | null;
+  /** Role within a multi-bot activity (`'leader'` or `'wingman'` / `'hunter'` or `'evader'`). */
+  activityRole: 'none' | 'leader' | 'wingman';
   /** Active aerobatic stunt choreography. */
   stuntKind: BotStuntKind;
   stuntProgress: number;
@@ -103,20 +199,14 @@ export interface BotRuntimeState {
   stuntSign: 1 | -1;
   stuntBaseHeadingRad: number;
   stuntBasePitchRad: number;
-  /** Wingman formation slot parameters. */
   wingmanSide: 1 | -1;
   wingmanAbeamM: number;
   wingmanAftM: number;
   wingmanAltOffsetM: number;
-  /** Live separation to player aircraft (metres). */
   distanceToPlayerM: number;
-  /** Whether this bot has greeted the player during the current encounter window. */
   greetedThisEncounter: boolean;
-  /** Whether this bot has initialized its world position on its host body. */
   initialized: boolean;
-  /** Live articulated control surfaces fed into pooled 3D JetModel visuals. */
   readonly surfaces: JetSurfaceState;
-  /** Monotonic per-bot phase seed for organic flight variation. */
   readonly seed: number;
 }
 
@@ -131,31 +221,31 @@ export interface BotTelemetryContact {
   personality: BotPersonality;
   reaction: BotReactionState;
   stuntKind: BotStuntKind;
+  /** Live cognitive mood (`'Playful'`, `'In Awe'`, `'Focused'`, etc.). */
+  mood: string;
+  /** Optional callsign of peer bot this pilot is currently interacting with (duel / squad / race). */
+  partnerCallsign: string | null;
   distKm: number;
   altKm: number;
   speedMps: number;
-  /** Screen X (CSS px) after wide-angle lens projection. */
   x: number;
-  /** Screen Y (CSS px) after wide-angle lens projection. */
   y: number;
-  /** True when inside the forward view frustum. */
   on: boolean;
-  /** Edge pointer angle (rad) when off-screen. */
   angle: number;
-  /** Relative horizontal offset on cockpit MFD NAV radar (+X right, +Z forward, km). */
   radarRightKm: number;
   radarFwdKm: number;
-  /** Relative bot heading vs player heading (rad) for MFD vector tick. */
   radarRelHeadingRad: number;
   accentHex: string;
   isSpace: boolean;
 }
 
-/** Live radio/chatter event emitted when an AI pilot greets, forms up, or shows off for the player. */
+/** Live radio/chatter event emitted during bot-to-player or bot-to-bot interactions. */
 export interface BotChatterEvent {
   callsign: string;
   squadron: string;
   airframe: JetAirframeId;
+  /** Optional recipient callsign for bot-to-bot conversations (e.g. `'SHIVA-1'`). */
+  toCallsign?: string;
   text: string;
   accentHex: string;
   reaction: BotReactionState;
@@ -168,9 +258,7 @@ export interface PlayerObservation {
   readonly velocity: THREE.Vector3;
   readonly quaternion: THREE.Quaternion;
   readonly speedMps: number;
-  /** Height above terrain/surface (AGL), km. */
   readonly altKm: number;
-  /** Height above Mean Sea Level / reference sphere (MSL), km. */
   readonly altMslKm?: number;
   readonly rollRateRadS: number;
   readonly gLoad: number;
@@ -182,7 +270,7 @@ export interface PlayerObservation {
   readonly airDensity: number;
 }
 
-/** Minimal host celestial body view needed by BotFlightAI & BotTrafficManager (decoupled from full SolarSystemScene). */
+/** Minimal host celestial body view needed by BotFlightAI & BotTrafficManager. */
 export interface BotWorldBody {
   readonly name: string;
   readonly center: THREE.Vector3;
@@ -190,7 +278,6 @@ export interface BotWorldBody {
   readonly radiusKm: number;
   readonly quaternion: THREE.Quaternion;
   readonly hasAtmosphere: boolean;
-  /** Optional displaced terrain/landmark surface radius at a world point (render units). */
   sampleSurfaceRadius?: (worldPoint: THREE.Vector3) => number;
 }
 
@@ -203,6 +290,12 @@ export const BOT_REACTION_LABELS: Record<BotReactionState, string> = {
   'stunt-showoff': 'SHOWOFF',
   'inspect-player': 'ADMIRING YOU',
   'evade-break': 'BREAK TURN',
+  'bot-squad-fly': 'SQUAD FLIGHT',
+  'bot-duel-playful': 'DOGFIGHT TAG',
+  'bot-race-sprint': 'BURNER RACE',
+  'cloud-surfing': 'CLOUD SURF',
+  'sunset-chaser': 'SUN CHASER',
+  'storm-dodge': 'STORM AVOID',
 };
 
 export const BOT_STUNT_LABELS: Record<BotStuntKind, string> = {

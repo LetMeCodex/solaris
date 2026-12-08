@@ -258,24 +258,28 @@ const FRAG = /* glsl */ `
     if (!hitsGround && insideAtmo > 0.001) {
       vec3 celestialTrans = trans * (1.0 - weatherOv * 0.96) * insideAtmo;
       float sunAngRad = max(uSunAngularRadius, 1e-4);
-      float cosSunAngularRadius = cos(sunAngRad + fragmentAngle * 2.0);
+      // Wide-angle aerial apparent photosphere core (2.15x optical bloom core so the Sun feels grand
+      // and radiant across 75-105 deg flight lenses instead of a tiny 5-pixel speck)
+      float apparentSunRad = sunAngRad * 2.45;
+      float cosSunAngularRadius = cos(apparentSunRad + fragmentAngle * 2.0);
       float sunAngle = acos(clamp(mu, -1.0, 1.0));
       if (mu > cosSunAngularRadius) {
         float antialias = smoothstep(
-          sunAngRad + fragmentAngle * 0.5,
-          sunAngRad - fragmentAngle * 0.5,
+          apparentSunRad + fragmentAngle * 0.6,
+          apparentSunRad - fragmentAngle * 0.6,
           sunAngle
         );
         // Physical Eddington solar limb darkening
-        float rNorm = clamp(sunAngle / sunAngRad, 0.0, 1.0);
-        float limbDark = 0.45 + 0.55 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
-        vec3 sunDiscRadiance = vec3(1.0, 0.985, 0.95) * uSolarDiscRadiance * limbDark;
+        float rNorm = clamp(sunAngle / apparentSunRad, 0.0, 1.0);
+        float limbDark = 0.48 + 0.52 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
+        vec3 sunDiscRadiance = vec3(1.0, 0.985, 0.94) * uSolarDiscRadiance * limbDark;
         inscatter += celestialTrans * sunDiscRadiance * antialias;
       }
-      // Subtle circumsolar forward coronal aureole bridging Mie haze into the physical HDR solar disc
-      float sunAureole = exp(-sunAngle / max(sunAngRad * 4.0, 0.014)) * 1.35
-                       + exp(-sunAngle / max(sunAngRad * 14.0, 0.048)) * 0.14;
-      inscatter += celestialTrans * vec3(1.0, 0.94, 0.84) * sunAureole * smoothstep(-0.04, 0.06, sunUpHere);
+      // Rich 3-tier circumsolar forward Mie corona & warm optical glare bridging sky into blazing Sun
+      float sunAureole = exp(-sunAngle / max(sunAngRad * 5.2, 0.024)) * 4.2
+                       + exp(-sunAngle / max(sunAngRad * 18.0, 0.085)) * 0.82
+                       + exp(-sunAngle / 0.24) * 0.16;
+      inscatter += celestialTrans * vec3(1.0, 0.93, 0.80) * sunAureole * smoothstep(-0.06, 0.05, sunUpHere);
 
       // Anti-aliased Oren-Nayar physical Lunar Disc on Earth's sky
       float moonLenSq = dot(uMoonDir, uMoonDir);
@@ -380,7 +384,7 @@ const SOLAR_DISC_OVERLAY_FRAG = /* glsl */ `
     float fragmentAngle = clamp(length(dRDdx + dRDdy), 1e-5, 0.04);
 
     float viewDotSun = dot(rd, uSunDir);
-    if (viewDotSun < 0.955) discard;
+    if (viewDotSun < 0.82) discard;
 
     float eyeKm = max(uEyeKm, 0.0);
     float rEye = EARTH_R + eyeKm;
@@ -408,23 +412,25 @@ const SOLAR_DISC_OVERLAY_FRAG = /* glsl */ `
     vec3 solarTrans = trans * (1.0 - weatherOv * 0.96) * aboveHoriz;
 
     float sunAngRad = max(uSunAngularRadius, 1e-4);
-    float cosSunAngularRadius = cos(sunAngRad + fragmentAngle * 2.0);
+    float apparentSunRad = sunAngRad * 2.45;
+    float cosSunAngularRadius = cos(apparentSunRad + fragmentAngle * 2.0);
     float sunAngle = acos(clamp(viewDotSun, -1.0, 1.0));
     vec3 col = vec3(0.0);
     if (viewDotSun > cosSunAngularRadius) {
       float antialias = smoothstep(
-        sunAngRad + fragmentAngle * 0.5,
-        sunAngRad - fragmentAngle * 0.5,
+        apparentSunRad + fragmentAngle * 0.6,
+        apparentSunRad - fragmentAngle * 0.6,
         sunAngle
       );
-      float rNorm = clamp(sunAngle / sunAngRad, 0.0, 1.0);
-      float limbDark = 0.45 + 0.55 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
-      col += solarTrans * vec3(1.0, 0.985, 0.95) * (uSolarDiscRadiance * limbDark * antialias);
+      float rNorm = clamp(sunAngle / apparentSunRad, 0.0, 1.0);
+      float limbDark = 0.48 + 0.52 * sqrt(max(0.0, 1.0 - rNorm * rNorm));
+      col += solarTrans * vec3(1.0, 0.985, 0.94) * (uSolarDiscRadiance * limbDark * antialias);
     }
     float sunUp = dot(uUpDir, uSunDir);
-    float aureole = exp(-sunAngle / max(sunAngRad * 4.2, 0.015)) * 1.65
-                  + exp(-sunAngle / max(sunAngRad * 15.0, 0.052)) * 0.18;
-    col += solarTrans * vec3(1.0, 0.93, 0.82) * aureole * smoothstep(-0.04, 0.06, sunUp);
+    float aureole = exp(-sunAngle / max(sunAngRad * 5.4, 0.025)) * 4.6
+                  + exp(-sunAngle / max(sunAngRad * 18.5, 0.088)) * 0.92
+                  + exp(-sunAngle / 0.25) * 0.18;
+    col += solarTrans * vec3(1.0, 0.92, 0.78) * aureole * smoothstep(-0.06, 0.05, sunUp);
 
     if (max(col.r, max(col.g, col.b)) < 1e-4) discard;
     gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -462,7 +468,7 @@ export class AtmosphereShader {
         uMoonDir: MOON_DIR,
         uSunAngularRadius: { value: SUN_ANGULAR_RADIUS_RAD },
         uMoonAngularRadius: { value: MOON_ANGULAR_RADIUS_RAD },
-        uSolarDiscRadiance: { value: 26.0 },
+        uSolarDiscRadiance: { value: 44.0 },
         uLunarRadianceScale: { value: 1.0 },
       },
       vertexShader: VERT,
@@ -491,7 +497,7 @@ export class AtmosphereShader {
         uUpDir: { value: new THREE.Vector3(0, 1, 0) },
         uEyeKm: { value: 1.0 },
         uSunAngularRadius: { value: SUN_ANGULAR_RADIUS_RAD },
-        uSolarDiscRadiance: { value: 26.0 },
+        uSolarDiscRadiance: { value: 44.0 },
         uWeatherOvercast: SKY_OVERCAST,
       },
       vertexShader: SOLAR_DISC_OVERLAY_VERT,

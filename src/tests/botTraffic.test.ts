@@ -3,7 +3,10 @@ import * as THREE from 'three';
 import { createJetSurfaceState } from '../flight/JetTelemetry';
 import {
   BOT_ROSTER,
+  WorldBlackboard,
+  buildPersonaTraits,
   computePlanetEnuFrame,
+  createInitialMentalState,
   latLonAltToWorld,
   stepBotFlightAI,
   type BotChatterEvent,
@@ -11,6 +14,7 @@ import {
   type BotStuntKind,
   type BotWorldBody,
   type PlayerObservation,
+  type WorldPerception,
 } from '../flight/botTraffic';
 
 function makeEarthBody(radius = 100): BotWorldBody {
@@ -36,10 +40,26 @@ function makeSpaceBody(name: string, radius = 50, radiusKm = 3390): BotWorldBody
   };
 }
 
+function makeDefaultWorld(overrides: Partial<WorldPerception> = {}): WorldPerception {
+  return {
+    sunElevation: 0.45,
+    cloudCover: 0.25,
+    stormIntensity: 0,
+    weatherLabel: 'Clear',
+    landmarkName: 'Grand Canyon',
+    ...overrides,
+  };
+}
+
 function makeBot(index = 0): BotRuntimeState {
   const profile = BOT_ROSTER[index];
+  const seed = index * 1.618 + 0.42;
+  const traits = buildPersonaTraits(profile, seed);
   return {
     profile,
+    traits,
+    mind: createInitialMentalState(traits),
+    memory: [],
     position: new THREE.Vector3(),
     velocity: new THREE.Vector3(),
     quaternion: new THREE.Quaternion(),
@@ -63,6 +83,10 @@ function makeBot(index = 0): BotRuntimeState {
     reactionTimer: 0,
     reactionDuration: 0,
     reactionCooldown: 0,
+    nextDecisionAt: 0,
+    partnerBotId: null,
+    activeEventId: null,
+    activityRole: 'none',
     stuntKind: 'none',
     stuntProgress: 0,
     stuntDuration: 0,
@@ -78,7 +102,7 @@ function makeBot(index = 0): BotRuntimeState {
     greetedThisEncounter: false,
     initialized: false,
     surfaces: createJetSurfaceState(),
-    seed: 1.23,
+    seed,
   };
 }
 
@@ -109,7 +133,7 @@ function makePlayerOn(body: BotWorldBody, lat = 36.11, lon = -112.11, altKm = 1.
   };
 }
 
-describe('Living Earth & Solar-System AI Bot Traffic', () => {
+describe('Living Earth & Solar-System Emergent IAUS AI Bot System', () => {
   it('roster spans all 3 airframes, all 6 skins, all 5 personalities, Earth and Solar System worlds', () => {
     const airframes = new Set(BOT_ROSTER.map((b) => b.airframe));
     const skins = new Set(BOT_ROSTER.map((b) => b.skin));
@@ -136,13 +160,13 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
     expect(bodies.has('Jupiter')).toBe(true);
   });
 
-  it('greets the real player with a wing-rock salute and chatter when spotting them within range', () => {
+  it('greets the real player with wing-rock salute, records episodic memory, and updates inner thought', () => {
     const earth = makeEarthBody();
     const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
     const bot = makeBot(0);
     const player = makePlayerOn(earth, bot.anchorLat, bot.anchorLon, 1.0);
-    // Place bot 900 m ahead-right of player
-    bot.position.copy(player.position).add(new THREE.Vector3(900 / mpu, 0, 0));
+    bot.position.copy(player.position).add(new THREE.Vector3(600 / mpu, 0, 0));
     bot.initialized = true;
 
     const chatter: BotChatterEvent[] = [];
@@ -151,6 +175,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
       timeSec: 1.0,
       body: earth,
       player,
+      world: makeDefaultWorld(),
+      nearbyBots: [bot],
+      blackboard: bb,
       mpu,
       activeWingmen: 0,
       onChatter: (e) => chatter.push(e),
@@ -158,6 +185,8 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
 
     expect(bot.reaction).toBe('greet-wing-rock');
     expect(bot.greetedThisEncounter).toBe(true);
+    expect(bot.memory.some((m) => m.kind === 'met-player')).toBe(true);
+    expect(bot.mind.currentThought.length).toBeGreaterThan(10);
     expect(chatter.length).toBe(1);
     expect(chatter[0].callsign).toBe(bot.profile.callsign);
   });
@@ -165,9 +194,10 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
   it('transitions from greeting into smooth echelon wingman formation matching player flight', () => {
     const earth = makeEarthBody();
     const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
     const bot = makeBot(1); // KITSUNE-4 sightseer
     const player = makePlayerOn(earth, bot.anchorLat, bot.anchorLon, 1.0);
-    bot.position.copy(player.position).add(new THREE.Vector3(600 / mpu, 0, 0));
+    bot.position.copy(player.position).add(new THREE.Vector3(500 / mpu, 0, 0));
     bot.initialized = true;
 
     for (let i = 0; i < 320; i++) {
@@ -176,6 +206,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
         timeSec: i / 60,
         body: earth,
         player,
+        world: makeDefaultWorld(),
+        nearbyBots: [bot],
+        blackboard: bb,
         mpu,
         activeWingmen: 0,
       });
@@ -187,12 +220,13 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
     expect(bot.speedMps).toBeGreaterThan(100);
   });
 
-  it('executes evasive high-G break turn when the player gets dangerously close head-on', () => {
+  it('executes evasive break turn on near-miss, drops trustInPlayer, and remembers the incident', () => {
     const earth = makeEarthBody();
     const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
     const bot = makeBot(0);
+    const trustBefore = bot.mind.trustInPlayer;
     const player = makePlayerOn(earth, bot.anchorLat, bot.anchorLon, 1.2);
-    // Place bot 24 m from player (< 32 m safety break envelope)
     bot.position.copy(player.position).add(new THREE.Vector3(24 / mpu, 0, 0));
     bot.initialized = true;
 
@@ -201,6 +235,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
       timeSec: 2.0,
       body: earth,
       player,
+      world: makeDefaultWorld(),
+      nearbyBots: [bot],
+      blackboard: bb,
       mpu,
       activeWingmen: 0,
     });
@@ -208,19 +245,22 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
     expect(bot.reaction).toBe('evade-break');
     expect(bot.abStage).toBe(3);
     expect(bot.gLoad).toBeGreaterThan(2.5);
+    expect(bot.mind.trustInPlayer).toBeLessThan(trustBefore);
+    expect(bot.memory.some((m) => m.kind === 'near-miss')).toBe(true);
   });
 
-  it('responds with a showoff stunt when the player boosts or performs maneuvers nearby', () => {
+  it('responds with showoff stunt when player boosts/Cobras nearby and builds trust', () => {
     const earth = makeEarthBody();
     const mpu = (earth.radiusKm * 1000) / earth.radius;
-    const bot = makeBot(0); // VIPER-2 stunt-ace
+    const bb = new WorldBlackboard();
+    const bot = makeBot(0); // VIPER-2 high showmanship stunt-ace
     const player: PlayerObservation = {
       ...makePlayerOn(earth, bot.anchorLat, bot.anchorLon, 1.4),
       boosting: true,
       maneuver: 'cobra',
       gLoad: 4.5,
     };
-    bot.position.copy(player.position).add(new THREE.Vector3(450 / mpu, 0, 0));
+    bot.position.copy(player.position).add(new THREE.Vector3(380 / mpu, 0, 0));
     bot.initialized = true;
     bot.greetedThisEncounter = true;
 
@@ -229,6 +269,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
       timeSec: 5.0,
       body: earth,
       player,
+      world: makeDefaultWorld(),
+      nearbyBots: [bot],
+      blackboard: bb,
       mpu,
       activeWingmen: 0,
     });
@@ -237,9 +280,87 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
     expect(bot.stuntKind).not.toBe('none');
   });
 
+  it('coordinates emergent bot-to-bot interaction via WorldBlackboard and schedules 2-turn radio replies', () => {
+    const earth = makeEarthBody();
+    const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
+    const botA = makeBot(0); // VIPER-2 bold stunt-ace
+    const botB = makeBot(2); // SHIVA-1 bold stunt-ace
+    latLonAltToWorld(earth, 36.11, -112.11, 1.4, botA.position);
+    botB.position.copy(botA.position).add(new THREE.Vector3(450 / mpu, 0, 0));
+    botA.initialized = true;
+    botB.initialized = true;
+    // Prime social + boredom drives so IAUS spontaneously chooses peer interaction!
+    botA.mind.boredom = 0.92;
+    botA.mind.socialNeed = 0.92;
+    botA.stuntCooldown = 30;
+    botB.stuntCooldown = 30;
+
+    const chatter: BotChatterEvent[] = [];
+    for (let i = 0; i < 60; i++) {
+      const t = 1 + i * 0.1;
+      stepBotFlightAI(botA, {
+        dt: 0.05,
+        timeSec: t,
+        body: earth,
+        player: null,
+        world: makeDefaultWorld({ cloudCover: 0, sunElevation: 0.65 }),
+        nearbyBots: [botA, botB],
+        blackboard: bb,
+        mpu,
+        activeWingmen: 0,
+        onChatter: (e) => chatter.push(e),
+      });
+      stepBotFlightAI(botB, {
+        dt: 0.05,
+        timeSec: t,
+        body: earth,
+        player: null,
+        world: makeDefaultWorld({ cloudCover: 0, sunElevation: 0.65 }),
+        nearbyBots: [botA, botB],
+        blackboard: bb,
+        mpu,
+        activeWingmen: 0,
+        onChatter: (e) => chatter.push(e),
+      });
+      const reply = bb.popDueReply(t);
+      if (reply) chatter.push(reply);
+    }
+
+    const peerStates = new Set(['bot-duel-playful', 'bot-squad-fly', 'bot-race-sprint']);
+    expect(peerStates.has(botA.reaction) || peerStates.has(botB.reaction)).toBe(true);
+    expect(botA.partnerBotId === botB.profile.id || botB.partnerBotId === botA.profile.id).toBe(true);
+    expect(chatter.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('reacts intelligently to severe storms by climbing into storm-dodge', () => {
+    const earth = makeEarthBody();
+    const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
+    const bot = makeBot(4); // disciplined cruiser
+    latLonAltToWorld(earth, 51.5, -0.1, 1.2, bot.position);
+    bot.initialized = true;
+
+    stepBotFlightAI(bot, {
+      dt: 1 / 60,
+      timeSec: 3.0,
+      body: earth,
+      player: null,
+      world: makeDefaultWorld({ stormIntensity: 0.92, weatherLabel: 'Thunderstorm', cloudCover: 0.95 }),
+      nearbyBots: [bot],
+      blackboard: bb,
+      mpu,
+      activeWingmen: 0,
+    });
+
+    expect(bot.reaction).toBe('storm-dodge');
+    expect(bot.mind.mood).toBe('Alert');
+  });
+
   it('completes all 6 aerobatic maneuvers cleanly with finite transforms and terrain safety', () => {
     const earth = makeEarthBody();
     const mpu = (earth.radiusKm * 1000) / earth.radius;
+    const bb = new WorldBlackboard();
     const stunts: BotStuntKind[] = ['aileron-roll', 'barrel-roll', 'loop', 'immelmann', 'split-s', 'cobra'];
 
     for (const kind of stunts) {
@@ -258,6 +379,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
           timeSec: i / 60,
           body: earth,
           player: null,
+          world: makeDefaultWorld(),
+          nearbyBots: [bot],
+          blackboard: bb,
           mpu,
           activeWingmen: 0,
         });
@@ -268,15 +392,14 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
         expect(bot.position.distanceTo(earth.center)).toBeGreaterThan(earth.radius);
       }
       expect(bot.stuntKind).toBe('none');
-      if (kind === 'cobra') {
-        expect(maxAoa).toBeGreaterThan(45);
-      }
+      if (kind === 'cobra') expect(maxAoa).toBeGreaterThan(45);
     }
   });
 
   it('flies smoothly around alien Solar System bodies (Mars) without NaN or crashing into surface', () => {
     const mars = makeSpaceBody('Mars', 50, 3390);
     const mpu = (mars.radiusKm * 1000) / mars.radius;
+    const bb = new WorldBlackboard();
     const marsIdx = BOT_ROSTER.findIndex((b) => b.homeBody === 'Mars');
     expect(marsIdx).toBeGreaterThanOrEqual(0);
     const bot = makeBot(marsIdx);
@@ -288,6 +411,9 @@ describe('Living Earth & Solar-System AI Bot Traffic', () => {
         timeSec: i / 30,
         body: mars,
         player,
+        world: makeDefaultWorld({ landmarkName: 'Mars', cloudCover: 0 }),
+        nearbyBots: [bot],
+        blackboard: bb,
         mpu,
         activeWingmen: 0,
       });

@@ -2535,8 +2535,9 @@ function drawBotContacts(
     const stuntLabel = b.stuntKind !== 'none' ? BOT_STUNT_LABELS[b.stuntKind] : '';
     const statusLabel = stuntLabel || BOT_REACTION_LABELS[b.reaction] || '';
     const distStr = b.distKm < 1 ? `${Math.round(b.distKm * 1000)}M` : `${b.distKm.toFixed(1)}KM`;
+    const partnerSuffix = b.partnerCallsign ? ` ↔ ${b.partnerCallsign}` : '';
     const topLine = `${b.callsign} · ${airTag}`;
-    const subLine = statusLabel ? `${distStr} · ${statusLabel}` : distStr;
+    const subLine = statusLabel ? `${distStr} · ${statusLabel}${partnerSuffix}` : distStr;
 
     ctx.font = `600 9px ${MONO}`;
     const wTop = ctx.measureText(topLine).width;
@@ -2556,6 +2557,11 @@ function drawBotContacts(
       b.reaction === 'form-up-wingman' ||
       b.reaction === 'stunt-showoff' ||
       b.reaction === 'stunt' ||
+      b.reaction === 'bot-duel-playful' ||
+      b.reaction === 'bot-race-sprint' ||
+      b.reaction === 'bot-squad-fly' ||
+      b.reaction === 'cloud-surfing' ||
+      b.reaction === 'sunset-chaser' ||
       b.reaction === 'evade-break';
     const pulse = excited ? 0.5 + 0.5 * Math.sin(timeSec * 6.5) : 0;
     const r = excited ? 6.5 + pulse * 1.4 : 5.5;
@@ -2602,7 +2608,7 @@ function drawBotContacts(
  */
 const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) => {
   const [text, setText] = useState('');
-  const [botComms, setBotComms] = useState<{ callsign: string; airframe: string; text: string; accentHex: string; tag: string } | null>(null);
+  const [botComms, setBotComms] = useState<{ callsign: string; toCallsign?: string; airframe: string; text: string; accentHex: string; tag: string } | null>(null);
   const { compact, touch, narrow, landscapeShort, vw, vh } = useScreen();
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -2612,6 +2618,7 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
         const air = bc.airframe === 'su30' ? 'SU-30' : bc.airframe === 'gripen' ? 'GRIPEN' : 'KESTREL';
         setBotComms({
           callsign: bc.callsign,
+          toCallsign: bc.toCallsign,
           airframe: air,
           text: bc.text,
           accentHex: bc.accentHex,
@@ -2637,7 +2644,7 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
         : { top: `calc(env(safe-area-inset-top, 0px) + ${headingClearPx}px)` };
 
   const headerLabel = showBot && botComms
-    ? `WINGMAN COMMS · ${botComms.callsign} (${botComms.airframe}) · ${botComms.tag}`
+    ? `AIR TRAFFIC COMMS · ${botComms.callsign}${botComms.toCallsign ? ` → ${botComms.toCallsign}` : ''} (${botComms.airframe}) · ${botComms.tag}`
     : 'RADIO';
   const bodyText = showBot && botComms ? botComms.text : text;
   const accent = showBot && botComms ? botComms.accentHex : 'rgba(244,205,114,0.92)';

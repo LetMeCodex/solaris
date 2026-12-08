@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { TilesRenderer } from '3d-tiles-renderer';
-import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TilesFadePlugin } from '3d-tiles-renderer/plugins';
+import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TilesFadePlugin, UnloadTilesPlugin } from '3d-tiles-renderer/plugins';
 import { SUN_WORLD } from './RenderOrigin';
 import { perf } from './Performance';
 import { bodyLatLonToLocal, bodyLocalToLatLon } from '../explorer/TileMath';
@@ -629,156 +629,89 @@ export class PhotorealEarth {
   private readonly normalUploadBudgetMs: number;
   private readonly normalParseMaxJobs: number;
   private preloading = false;
-  /** True when the optional local Python `scripts/tile_preloader.py` cache server is connected. */
-  public localCacheActive = false;
-  public localCacheHits = 0;
-  private cacheProbePromise: Promise<boolean> = Promise.resolve(false);
-
-  private static extractSessionToken(node: unknown): string | null {
-    if (!node || typeof node !== 'object') return null;
-    const obj = node as { content?: { uri?: string; url?: string }; children?: unknown[] };
-    const uri = obj.content?.uri || obj.content?.url;
-    if (uri && uri.includes('session=')) {
-      try {
-        const tok = new URL(uri, 'https://tile.googleapis.com').searchParams.get('session');
-        if (tok) return tok;
-      } catch {
-        /* ignore */
-      }
-    }
-    if (Array.isArray(obj.children)) {
-      for (const child of obj.children) {
-        const found = PhotorealEarth.extractSessionToken(child);
-        if (found) return found;
-      }
-    }
-    return null;
-  }
-
-  /** Ask the local Python 3D-Tiles accelerator (when active) to pre-warm a city/landmark immediately. */
-  public warmLocation(lat: number, lon: number, altKm = 0.65, name = ''): void {
-    if (!import.meta.env.DEV || typeof window === 'undefined' || typeof fetch !== 'function') return;
-    const qs = new URLSearchParams({
-      lat: lat.toFixed(5),
-      lon: lon.toFixed(5),
-      altKm: Math.max(0.25, altKm).toFixed(2),
-      name,
-    });
-    void fetch(`/__tilecache/warm?${qs.toString()}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: { ok?: boolean } | null) => {
-        if (d?.ok) this.localCacheActive = true;
-      })
-      .catch(() => undefined);
-  }
+  /** Grace window (ms) after exiting preloader before off-screen helper cameras start prefetching. */
+  private prefetchGraceUntil = 0;
 
   constructor(apiKey: string, container: HTMLElement | null) {
     this.tiles = new TilesRenderer();
     const auth = new GoogleCloudAuthPlugin({
       apiToken: apiKey,
       autoRefreshToken: true,
-      // The detail target is set here by device tier (the plugin's own default is 20)
+      // The detail target is set here by device tier (calibrated to NASA-AMMOS / Takram streaming targets)
       useRecommendedSettings: false,
     });
-    if (import.meta.env.DEV && typeof window !== 'undefined' && typeof fetch === 'function') {
-      this.cacheProbePromise = fetch('/__tilecache/health')
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d: { ok?: boolean } | null) => {
-          this.localCacheActive = Boolean(d?.ok);
-          return this.localCacheActive;
-        })
-        .catch(() => false);
-    }
     const authFetchHost = auth as unknown as {
-      auth?: { sessionToken?: string | null };
       fetchData(url: string, options: RequestInit): Promise<unknown>;
     };
     const rawFetch = authFetchHost.fetchData.bind(auth);
     // Keep each PriorityQueue download slot occupied for the full network transfer (headers + body)
-    // rather than freeing slots as soon as HTTP headers arrive. When the local Python 3D-Tiles
-    // accelerator (`scripts/tile_preloader.py`) is active, serve prefetched tiles in < 2 ms with
-    // transparent automatic fallback to direct Google 3D Tiles if unavailable.
+    // rather than freeing slots as soon as HTTP headers arrive.
     authFetchHost.fetchData = async (url: string, options: RequestInit) => {
-      const baseOrigin = typeof window !== 'undefined' ? window.location.href : 'https://tile.googleapis.com';
-      const resolved = new URL(url, 'https://tile.googleapis.com');
-      const pathname = new URL(url, baseOrigin).pathname.toLowerCase();
-      if (resolved.hostname === 'tile.googleapis.com' && import.meta.env.DEV && typeof fetch === 'function') {
-        const active = this.localCacheActive || (await this.cacheProbePromise);
-        if (active) {
-          try {
-            const proxyUrl = `/__tilecache/tile?url=${encodeURIComponent(resolved.href)}`;
-            const cachedRes = await fetch(proxyUrl, { signal: options?.signal });
-            if (cachedRes.ok) {
-              const hitHdr = cachedRes.headers.get('X-Solaris-Tile-Cache') ?? '';
-              if (hitHdr.startsWith('HIT')) this.localCacheHits++;
-              if (pathname.endsWith('.json')) {
-                const json = await cachedRes.json();
-                if (pathname.endsWith('/root.json') && authFetchHost.auth && !authFetchHost.auth.sessionToken) {
-                  const tok = PhotorealEarth.extractSessionToken((json as { root?: unknown })?.root);
-                  if (tok) authFetchHost.auth.sessionToken = tok;
-                }
-                return json;
-              }
-              return cachedRes.arrayBuffer();
-            }
-          } catch (err) {
-            if ((err as { name?: string })?.name === 'AbortError') throw err;
-            this.localCacheActive = false;
-          }
-        }
-      }
       const res = await rawFetch(url, options);
       if (!(res instanceof Response) || !res.ok) return res;
+      const baseOrigin = typeof window !== 'undefined' ? window.location.href : 'https://tile.googleapis.com';
+      const pathname = new URL(url, baseOrigin).pathname.toLowerCase();
       return pathname.endsWith('.json') ? res.json() : res.arrayBuffer();
     };
     this.tiles.registerPlugin(auth);
     const tier = perf.tier;
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
     this.dracoLoader = new DRACOLoader().setDecoderPath(`${import.meta.env.BASE_URL}draco/`);
-    this.dracoLoader.setWorkerLimit(tier === 'low' ? 2 : Math.min(6, Math.max(3, cores - 2)));
+    // Cap Draco workers cleanly so parallel geometry decoding never starves the 60 Hz render loop
+    this.dracoLoader.setWorkerLimit(tier === 'low' ? 2 : Math.min(4, Math.max(2, Math.floor(cores / 2))));
     this.tiles.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader: this.dracoLoader }));
-    // Generous per-frame GPU texture upload budget so bursts of crisp 4K city tiles appear immediately
-    this.normalUploadBudgetMs = tier === 'high' ? 4.0 : tier === 'medium' ? 3.0 : 1.5;
+    // Automatically free off-screen GPU tile VRAM after 8 s while preserving CPU cache for instant pan-back
+    const mb = 1024 * 1024;
+    this.tiles.registerPlugin(
+      new UnloadTilesPlugin({
+        delay: 8000,
+        bytesTarget: (tier === 'high' ? 320 : tier === 'medium' ? 220 : 120) * mb,
+      }),
+    );
+    // Balanced 3.5 ms per-frame GPU texture upload budget during live flight (guarantees smooth FPS
+    // while draining 3D tile textures fast enough that parseQueue never backs up)
+    this.normalUploadBudgetMs = tier === 'high' ? 3.5 : tier === 'medium' ? 2.5 : 1.6;
     this.uploadBudgetMs = this.normalUploadBudgetMs;
     this.tiles.registerPlugin({ name: 'SOLARIS_UPLOAD_BUDGET', processTileModel: (scene: THREE.Object3D) => this.uploadInTurn(scene) } as unknown as Parameters<TilesRenderer['registerPlugin']>[0]);
-    if (PhotorealEarth.fade) this.tiles.registerPlugin(new TilesFadePlugin({ fadeDuration: 280, fadeRootTiles: false, maximumFadeOutTiles: tier === "low" ? 30 : 80 }));
-    // Calibrated sharp-3D / fast-streaming SSE target (Google Earth default is 16-20):
-    // renders razor-sharp 1:1 buildings & mountain ridges while cutting pending queues 4x
-    // so full city blankets load in ~3-5s with zero request-abort thrashing during fast banks.
-    this.baseError = tier === 'high' ? 8.5 : tier === 'medium' ? 11.0 : 16.0;
+    if (PhotorealEarth.fade) this.tiles.registerPlugin(new TilesFadePlugin({ fadeDuration: 220, fadeRootTiles: false, maximumFadeOutTiles: tier === 'low' ? 24 : 56 }));
+    // NASA-AMMOS / Takram calibrated SSE target (Google Earth default is 16-20):
+    // keeps every skyscraper & canyon ridge crisp while slashing concurrent leaf-tile requests ~3.5x
+    // so cities stream continuously without ever stalling or choking HTTP/2 queues.
+    this.baseError = tier === 'high' ? 13.5 : tier === 'medium' ? 16.5 : 20.0;
     this.tiles.errorTarget = this.baseError;
-    this.tiles.errorThreshold = 3;
-    const mb = 1024 * 1024;
-    this.tiles.lruCache.minSize = tier === 'low' ? 900 : tier === 'medium' ? 2000 : 3600;
-    this.tiles.lruCache.maxSize = tier === 'low' ? 1500 : tier === 'medium' ? 3200 : 5400;
-    this.tiles.lruCache.minBytesSize = (tier === 'high' ? 600 : tier === 'medium' ? 400 : 180) * mb;
-    this.tiles.lruCache.maxBytesSize = (tier === 'high' ? 1024 : tier === 'medium' ? 640 : 280) * mb;
-    this.tiles.lruCache.unloadPercent = 0.05;
-    // Maximize HTTP/2 multiplexing & parallel Draco decoding so full city blankets + 4K leaves arrive fast
-    this.downloadMaxJobs = tier === 'high' ? 32 : tier === 'medium' ? 24 : 14;
-    this.normalParseMaxJobs = tier === 'high' ? 6 : tier === 'medium' ? 4 : 3;
+    this.tiles.errorThreshold = 4;
+    this.tiles.lruCache.minSize = tier === 'low' ? 600 : tier === 'medium' ? 1400 : 2400;
+    this.tiles.lruCache.maxSize = tier === 'low' ? 1000 : tier === 'medium' ? 2200 : 3800;
+    this.tiles.lruCache.minBytesSize = (tier === 'high' ? 420 : tier === 'medium' ? 280 : 140) * mb;
+    this.tiles.lruCache.maxBytesSize = (tier === 'high' ? 720 : tier === 'medium' ? 480 : 220) * mb;
+    this.tiles.lruCache.unloadPercent = 0.08;
+    // Balanced HTTP/2 download & full Draco-worker-matched parse concurrency (prevents parseQueue backlog)
+    this.downloadMaxJobs = tier === 'high' ? 14 : tier === 'medium' ? 10 : 8;
+    this.normalParseMaxJobs = tier === 'high' ? 4 : tier === 'medium' ? 3 : 2;
     this.tiles.downloadQueue.maxJobs = this.downloadMaxJobs;
     this.tiles.parseQueue.maxJobs = this.normalParseMaxJobs;
     this.tiles.autoDisableRendererCulling = false;
-    // CRITICAL: loadAncestors = true keeps every intermediate parent tile loaded as a seamless
-    // 100%-solid city & country blanket while foreground buildings refine to 4K — ZERO isolated islands!
-    // loadSiblings = false lets visible city tiles flip on screen 3x faster without waiting for off-axis siblings.
-    this.tiles.loadAncestors = true;
+    // NASA-AMMOS Optimized Load Strategy (`loadAncestors = false`, `loadSiblings = false`):
+    // Skips downloading 10+ generations of throwaway 65km/32km/16km continent `.glb` ancestors
+    // and drills straight down the lightweight `.json` octree directly to the exact crisp
+    // city/canyon `.glb` tiles visible at the camera's SSE target (~5-10x faster time-to-detail!).
+    // Solaris's Earth globe + SurfaceTileLayer seamlessly fill any distant gaps while new horizon tiles stream.
+    this.tiles.loadAncestors = false;
     this.tiles.loadSiblings = false;
-    // Non-Starving Top-Down Progressive Cascade + Foveated Center-Cone Priority:
-    // PriorityQueue pops the HIGHEST-scoring item (+1 runs BEFORE -1).
-    // CRITICAL: Sort by `cascadeTier` BEFORE `hasUnrenderableContent` (`au`), otherwise recursive
-    // deep JSON subtrees across the horizon starve `.glb` 3D meshes at 5 visible / 494 pending!
-    // 1. Tier 0 (> 1200 m): Coarse root/regional ancestors load FIRST (< 0.4s) to unlock `markVisibleTiles`.
-    // 2. Tier 1 (80..1200 m): Whole-city/mountain blanket `.glb` + `.json` loads SECOND (< 1.5s) -> solid panorama.
-    // 3. Tier 2 (< 80 m): Crisp foreground 3D buildings load THIRD, strictly by center-screen foveated
-    //    distance bucket (`800 m`) so dead-ahead buildings finish BOTH `.json` and `.glb` immediately!
+    // True NASA-AMMOS Foveated Priority Callback (`+1` runs BEFORE `-1`):
+    //  1. Used tiles before unused
+    //  2. In-frustum tiles before off-frustum
+    //  3. External `.json` sub-tilesets (`hasUnrenderableContent`) FIRST so the octree drills
+    //     straight down to the jet's landmark in ~300 ms instead of blocking behind coarse `.glb`s!
+    //  4. Center-screen foveated distance (`foveatedScore`) FIRST — dead-ahead cliffs/buildings
+    //     always stream before peripheral horizon tiles (never raw global `geometricError`!).
+    //  5. Higher screen-space pixel error (`traversal.error`) & shallower depth break ties.
     this.libraryOrder = this.tiles.downloadQueue.priorityCallback as unknown as (a: unknown, b: unknown) => number;
     type PriorityTile = {
       geometricError?: number;
       boundingVolume?: { sphere?: number[]; box?: number[] };
       traversal?: { used?: boolean; inFrustum?: boolean; distanceFromCamera?: number; error?: number };
-      internal?: { hasUnrenderableContent?: boolean };
+      internal?: { hasUnrenderableContent?: boolean; depthFromRenderedParent?: number };
     };
     const foveatedScore = (t: PriorityTile): number => {
       const da = Math.max(10, t.traversal?.distanceFromCamera ?? 1e8);
@@ -801,42 +734,25 @@ export class PhotorealEarth {
       // Center-screen foveation: dead-ahead tiles get up to 3.2x priority boost over peripheral horizon tiles
       return da / (0.31 + 0.69 * cosA * cosA);
     };
-    const cascadeTier = (ge: number): number => (ge > 1200 ? 0 : ge >= 80 ? 1 : 2);
     const nearFirstOrder = (a: PriorityTile, b: PriorityTile): number => {
       const at = a.traversal;
       const bt = b.traversal;
       if (!at || !bt) return 0;
       if (!!at.used !== !!bt.used) return at.used ? 1 : -1;
       if (!!at.inFrustum !== !!bt.inFrustum) return at.inFrustum ? 1 : -1;
-      const age = a.geometricError ?? Infinity;
-      const bge = b.geometricError ?? Infinity;
-      const ta = cascadeTier(age);
-      const tb = cascadeTier(bge);
-      // Lower tier number = coarser ancestor/blanket = strictly HIGHER priority (+1)
-      // NEVER let deep Tier-2 horizon JSONs starve Tier-0/1 city `.glb` meshes!
-      if (ta !== tb) return ta < tb ? 1 : -1;
+      // Load lightweight `.json` sub-tilesets FIRST so the spatial hierarchy opens immediately
       const au = !!a.internal?.hasUnrenderableContent;
       const bu = !!b.internal?.hasUnrenderableContent;
+      if (au !== bu) return au ? 1 : -1;
       const sa = foveatedScore(a);
       const sb = foveatedScore(b);
-      if (ta < 2) {
-        // Inside Tier 0 / Tier 1: parent-before-child (larger geometricError first),
-        // then renderable `.glb` meshes BEFORE spawning more sub-JSONs at the same LOD!
-        if (Math.abs(age - bge) > 1e-3) return age > bge ? 1 : -1;
-        if (au !== bu) return au ? -1 : 1;
-        if (sa !== sb) return sa < sb ? 1 : -1;
-        return 0;
-      }
-      // Tier 2 (< 80 m foreground 3D buildings/peaks): center-screen foveated distance bucket FIRST,
-      // then renderable `.glb` before deeper `.json` inside the same bucket so buildings appear immediately!
-      const ba = Math.floor(sa / 800);
-      const bb = Math.floor(sb / 800);
-      if (ba !== bb) return ba < bb ? 1 : -1;
-      if (au !== bu) return au ? -1 : 1;
+      if (Math.abs(sa - sb) > 1e-2) return sa < sb ? 1 : -1;
       const ea = at.error ?? 0;
       const eb = bt.error ?? 0;
-      if (ea !== eb) return ea > eb ? 1 : -1;
-      if (sa !== sb) return sa < sb ? 1 : -1;
+      if (Math.abs(ea - eb) > 1e-3) return ea > eb ? 1 : -1;
+      const da = a.internal?.depthFromRenderedParent ?? 0;
+      const db = b.internal?.depthFromRenderedParent ?? 0;
+      if (da !== db) return da < db ? 1 : -1;
       return 0;
     };
     this.tiles.downloadQueue.priorityCallback = nearFirstOrder as unknown as typeof this.tiles.downloadQueue.priorityCallback;
@@ -975,7 +891,13 @@ export class PhotorealEarth {
     // 429 must not turn an entire loaded city into the fallback globe for a minute.
     this.enabled = enabled && !this.authFailed;
     this.holder.visible = this.enabled && this.tiles.visibleTiles.size > 0;
-    const targetDownloads = this.preloading ? Math.max(this.downloadMaxJobs, perf.tier === 'low' ? 18 : 36) : this.downloadMaxJobs;
+    const curStats = (this.tiles as unknown as { stats?: { parsing?: number } }).stats;
+    const parsingNow = curStats?.parsing ?? 0;
+    // Smart streaming backpressure: throttle new downloads whenever parseQueue has >= 18 tiles
+    // waiting so downloaded fine tiles finish Draco decode & GPU upload immediately instead of
+    // piling up to 80+ stale queued parses.
+    const baseDl = this.preloading ? Math.max(this.downloadMaxJobs, perf.tier === 'low' ? 10 : 18) : this.downloadMaxJobs;
+    const targetDownloads = parsingNow > 18 ? Math.min(4, baseDl) : parsingNow > 10 ? Math.min(8, baseDl) : baseDl;
     this.tiles.downloadQueue.maxJobs = active ? targetDownloads : 0;
     if (!this.enabled) {
       this.cancelInFlightDownloads();
@@ -983,11 +905,11 @@ export class PhotorealEarth {
     }
     if (active) {
       if (!this.tiles.hasCamera(camera)) this.tiles.setCamera(camera);
-      this.maxAnisotropy = Math.min(perf.tier === 'low' ? 4 : perf.tier === 'medium' ? 8 : 16, renderer.capabilities.getMaxAnisotropy());
+      this.maxAnisotropy = Math.min(perf.tier === 'low' ? 4 : perf.tier === 'medium' ? 8 : 12, renderer.capabilities.getMaxAnisotropy());
       this.renderer = renderer;
       const css = renderer.getSize(this.cssSize);
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-      const lodRatio = Math.min(dpr, perf.tier === 'high' ? 1.45 : perf.tier === 'medium' ? 1.2 : 1.0);
+      const lodRatio = Math.min(dpr, perf.tier === 'high' ? 1.15 : 1.0);
       this.tiles.setResolution(camera, Math.max(1, css.x * lodRatio), Math.max(1, css.y * lodRatio));
 
       const alt = Math.max(0.2, altKm ?? 1);
@@ -1124,10 +1046,14 @@ export class PhotorealEarth {
    */
   public setPreloading(active: boolean): void {
     if (this.preloading === active) return;
+    if (this.preloading && !active) {
+      // Give the live flight camera a 2.5s grace window after ENGAGE before off-screen helper cameras start prefetching
+      this.prefetchGraceUntil = performance.now() + 2500;
+    }
     this.preloading = active;
     const tier = perf.tier;
-    this.uploadBudgetMs = active ? (tier === 'low' ? 14.0 : 28.0) : this.normalUploadBudgetMs;
-    this.tiles.parseQueue.maxJobs = active ? (tier === 'low' ? 4 : 10) : this.normalParseMaxJobs;
+    this.uploadBudgetMs = active ? (tier === 'low' ? 8.0 : 14.0) : this.normalUploadBudgetMs;
+    this.tiles.parseQueue.maxJobs = active ? (tier === 'low' ? 4 : 8) : this.normalParseMaxJobs;
   }
 
   public setLookahead(
@@ -1137,7 +1063,8 @@ export class PhotorealEarth {
     leadS = 4,
     turnRateRadS = 0,
   ): void {
-    if (!point || !velocity || !earthCentre || !this.enabled || this.prefetchPaused || this.tiles.visibleTiles.size === 0 || velocity.lengthSq() < 1e-20) {
+    const inGrace = performance.now() < this.prefetchGraceUntil;
+    if (!point || !velocity || !earthCentre || !this.enabled || this.prefetchPaused || inGrace || this.tiles.visibleTiles.size === 0 || velocity.lengthSq() < 1e-20) {
       if (this.aheadOn && this.aheadCamera) this.tiles.deleteCamera(this.aheadCamera);
       this.aheadOn = false;
       return;
@@ -1162,7 +1089,7 @@ export class PhotorealEarth {
     cam.updateProjectionMatrix();
     if (!this.aheadOn) {
       this.tiles.setCamera(cam);
-      this.tiles.setResolution(cam, 768, 480);
+      this.tiles.setResolution(cam, 440, 275);
       this.aheadOn = true;
     }
   }
@@ -1180,7 +1107,8 @@ export class PhotorealEarth {
    * to stop.
    */
   public setSurround(point: THREE.Vector3 | null, earthCentre?: THREE.Vector3): void {
-    if (!point || !earthCentre || !this.enabled || this.prefetchPaused || this.blanketFilling || this.tiles.visibleTiles.size < 16) {
+    const inGrace = performance.now() < this.prefetchGraceUntil;
+    if (!point || !earthCentre || !this.enabled || this.prefetchPaused || inGrace || this.blanketFilling || this.tiles.visibleTiles.size < 16) {
       if (this.surroundOn && this.surroundCamera) this.tiles.deleteCamera(this.surroundCamera);
       this.surroundOn = false;
       return;

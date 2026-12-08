@@ -48,13 +48,13 @@ export interface TakramLensFlareOptions {
 
 export const TAKRAM_LENS_FLARE_DEFAULTS = {
   resolutionScale: 0.5,
-  intensity: 0.45,
-  thresholdLevel: 1.35,
-  thresholdRange: 0.85,
-  ghostAmount: 0.16,
-  haloAmount: 0.22,
-  veilAmount: 0.075,
-  chromaticAberration: 10.0,
+  intensity: 0.62,
+  thresholdLevel: 1.12,
+  thresholdRange: 0.70,
+  ghostAmount: 0.30,
+  haloAmount: 0.32,
+  veilAmount: 0.085,
+  chromaticAberration: 12.5,
 } as const;
 
 const FULLSCREEN_VERT = /* glsl */ `
@@ -206,19 +206,19 @@ const DOWNSAMPLE_THRESHOLD_FRAG = /* glsl */ `
     if (uSun.z > 0.002) {
       vec2 asp = vec2(max(uAspect, 0.25), 1.0);
       float rSun = length((vUv - uSun.xy) * asp);
-      float disc = exp(-(rSun * rSun) / (2.0 * 0.0155 * 0.0155));
+      float disc = exp(-(rSun * rSun) / (2.0 * 0.026 * 0.026));
       if (disc > 0.002) {
         float openSky = uHasDepth > 0.5
           ? smoothstep(0.9960, 0.9995, texture2D(tDepth, vUv).x)
           : 1.0;
         float centerL = hdrLuminance(centerCol);
-        float unoccludedGate = smoothstep(0.55, 1.15, centerL);
+        float unoccludedGate = smoothstep(0.42, 0.95, centerL);
         vec2 edgeD = max(vec2(0.0) - uSun.xy, uSun.xy - vec2(1.0));
-        float onScreen = 1.0 - smoothstep(0.0, 0.24, max(edgeD.x, edgeD.y));
-        float targetPeak = mix(5.4, 7.2, clamp(uWarm, 0.0, 1.0)) * clamp(uSun.z, 0.0, 1.25) * onScreen;
+        float onScreen = 1.0 - smoothstep(0.0, 0.28, max(edgeD.x, edgeD.y));
+        float targetPeak = mix(9.6, 13.8, clamp(uWarm, 0.0, 1.0)) * clamp(uSun.z, 0.0, 1.35) * onScreen;
         float existingL = hdrLuminance(extracted);
         float deficit = max(0.0, targetPeak * disc - existingL);
-        vec3 sunTint = mix(vec3(1.0, 0.96, 0.88), vec3(1.0, 0.66, 0.24), clamp(uWarm, 0.0, 1.0));
+        vec3 sunTint = mix(vec3(1.0, 0.95, 0.86), vec3(1.0, 0.64, 0.22), clamp(uWarm, 0.0, 1.0));
         extracted += sunTint * (deficit * openSky * unoccludedGate);
       }
     }

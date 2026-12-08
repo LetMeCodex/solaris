@@ -2011,8 +2011,11 @@ export class SolarSystemScene {
       const sunUp = this.jet.sunElevation;
       const warm = jt.airDensity > 0.05 ? (1 - THREE.MathUtils.smoothstep(sunUp, 0.04, 0.4)) * THREE.MathUtils.smoothstep(sunUp, -0.08, 0.02) : 0;
       this.lens.setGrade(warm, performance.now() / 1000);
-      this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k, warm);
-      this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * THREE.MathUtils.lerp(0.88, 0.72, interiorW), warm);
+      const airRayK = Math.min(1, jt.airDensity * 6);
+      this.lens.setGodRays(jt.sunNdc.x, jt.sunNdc.y, jt.sunNdc.k * airRayK, warm);
+      // Takram optical lens flare stays radiant in BOTH crisp daylight air AND vacuum space!
+      const opticalSunK = Math.max(jt.sunNdc.k, jt.sunInView * 0.92) * THREE.MathUtils.lerp(1.15, 0.96, interiorW);
+      this.lens.setOpticalSun(jt.sunNdc.x, jt.sunNdc.y, opticalSunK, warm);
       this.lens.setGrey(jt.greyOut);
       // Optional Phase B Cascaded Shadow Rig update (zero GC allocations)
       if (this.shadowRig) {
@@ -2984,9 +2987,8 @@ export class SolarSystemScene {
     }
     this.enterJet(best);
     this.jet.hold = true;
-    // Kick off spawn-region DEM + local Python 3D-Tiles accelerator warm-up immediately
+    // Kick off spawn-region DEM only when NOT in standalone zero-API Procedural Everest mode
     if (best && !this.proceduralEverestMode) {
-      this.photoreal?.warmLocation(best.lat, best.lon, Math.max(0.65, best.viewAltitudeKm ?? 0.65), best.name);
       void earthElevation.ensure(best.lat - 0.04, best.lon - 0.04, best.lat + 0.04, best.lon + 0.04, 13, -60);
       void earthElevation.ensure(best.lat - 0.18, best.lon - 0.18, best.lat + 0.18, best.lon + 0.18, 10, 0);
     }
@@ -3036,8 +3038,6 @@ export class SolarSystemScene {
     detailedTiles: number;
     source: 'photoreal' | 'surface' | 'none';
     spawnTilesReady: boolean;
-    localCacheActive?: boolean;
-    localCacheHits?: number;
   } {
     // Standalone Zero-API 1:1 Procedural Everest readiness: zero Google API dependency!
     if (this.proceduralEverestMode) {
@@ -3061,12 +3061,11 @@ export class SolarSystemScene {
       const tilesVisible = Math.max(st?.visible ?? 0, this.photoreal!.tiles.visibleTiles.size);
       const detailedTiles = this.photoreal!.detailedTilesVisible;
       const localCoverage = this.photoreal!.localCoverageCount;
-      // Wait for a full solid 3D city/mountain blanket + crisp foreground buildings BEFORE unlocking ENGAGE
-      // so the landmark is ALREADY completely rendered on frame 1 (never unlocking with 5 coarse tiles!).
+      // Unlock ENGAGE crisply once the solid city/canyon blanket is visible on screen (~3-7s)
       const spawnTilesReady =
-        (tilesVisible >= 24 && localCoverage >= 18 && (detailedTiles >= 10 || tilesPending <= 10)) ||
-        (tilesVisible >= 36 && localCoverage >= 22) ||
-        (tilesVisible >= 12 && tilesPending === 0);
+        (tilesVisible >= 14 && localCoverage >= 10 && (detailedTiles >= 6 || tilesPending <= 10)) ||
+        (tilesVisible >= 24 && localCoverage >= 14) ||
+        (tilesVisible >= 10 && tilesPending === 0);
       return {
         jet: this.jet.active,
         aircraft: this.jet.aircraftReady,
@@ -3075,8 +3074,6 @@ export class SolarSystemScene {
         detailedTiles,
         source: 'photoreal',
         spawnTilesReady,
-        localCacheActive: this.photoreal!.localCacheActive,
-        localCacheHits: this.photoreal!.localCacheHits,
       };
     }
     const layer = this.explorer.getStatus().layer;
