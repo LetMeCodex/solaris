@@ -94,6 +94,7 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     const t0 = performance.now();
     let lastStage = '';
     let aircraftSaid = false;
+    let cacheSaid = false;
     let lastTiles = 0;
     let lastTileSay = 0;
     const TOUR = ['cockpit', 'gopro', 'flyby'] as const;
@@ -133,6 +134,10 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
         spawnTilesReady: false,
       };
       const airframeName = sc?.jet.airframe.anchors.name ?? AIRFRAMES[chosenAirframe()].anchors.name;
+      if (r.localCacheActive && !cacheSaid) {
+        cacheSaid = true;
+        say('tile accelerator  python instant 3d-tiles cache online (<2 ms hits)');
+      }
       if (r.aircraft && !aircraftSaid) {
         aircraftSaid = true;
         say(`airframe  ${airframeName} glTF decoded · cockpit lit · displays live`);
@@ -186,7 +191,7 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       const items: PreflightItem[] = [
         { label: 'OBSERVATORY', detail: load.done ? 'textures · shaders ready' : `${Math.round(load.progress * 100)}% · ${load.stage}`, done: load.done },
         { label: 'AIRFRAME', detail: r.aircraft ? `${airframeName} · cockpit lit` : `loading ${airframeName}`, done: r.aircraft },
-        { label: 'EARTH 3D', detail: !streaming ? 'waiting for the observatory' : ready ? `${r.tilesVisible} tiles over ${start}` : `${r.tilesVisible} in · ${r.tilesPending} streaming`, done: ready },
+        { label: 'EARTH 3D', detail: !streaming ? 'waiting for the observatory' : ready ? `${r.tilesVisible} tiles over ${start}${r.localCacheActive ? ` · ${r.localCacheHits ?? 0} cache hits` : ''}` : `${r.tilesVisible} in · ${r.tilesPending} streaming${r.localCacheActive ? ' · python cache' : ''}`, done: ready },
         { label: 'SKY', detail: r.jet ? 'live weather · Sun at this hour' : 'standing by', done: r.jet && ready },
       ];
       if (ready && log[log.length - 1]?.indexOf('cleared') === -1) say(`ready  ${r.tilesVisible} tiles · cleared for take-off`);

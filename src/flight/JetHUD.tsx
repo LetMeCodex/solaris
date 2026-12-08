@@ -8,6 +8,7 @@ import { getAirframeSpec, combatMassKg } from './AirframeSpecs';
 import { AIRFRAME_KEY } from './JetModel';
 import { DEEP_TIME_SCENES } from '../explorer/DeepTime';
 import { JET_RESUME_KEY, formatDistance, formatEta, formatSpeed } from './worlds';
+import { BOT_REACTION_LABELS, BOT_STUNT_LABELS, type BotTelemetryContact } from './botTraffic/BotTypes';
 import { searchEarthPlaces } from '../explorer/EarthSearch';
 import { placeNameAt } from '../explorer/ReverseGeocode';
 import {
@@ -365,6 +366,11 @@ function drawFull(ctx: CanvasRenderingContext2D, t: JetTelemetry, dpr: number): 
     ctx.fillText(distTxt, m.x + 8, m.y + 9);
   }
 
+  // --- Living AI Bot Traffic IFF diamonds (full HUD)
+  if (t.botContacts && t.botContacts.length > 0) {
+    drawBotContacts(ctx, t.botContacts, w, h, fullExclusions, placedFullMarkers, t.timeSec);
+  }
+
   // --- Target: a box on the real world, or an arrow at the edge pointing to it
   ctx.shadowColor = 'rgba(244,205,114,0.5)';
   ctx.shadowBlur = 6;
@@ -598,6 +604,11 @@ function drawMinimal(ctx: CanvasRenderingContext2D, t: JetTelemetry, dpr: number
     ctx.fillText(upper, m.x + 7, m.y + 3);
   }
   ctx.letterSpacing = '0px';
+
+  // --- Living AI Bot Traffic IFF diamonds (minimal tactical HUD)
+  if (t.botContacts && t.botContacts.length > 0) {
+    drawBotContacts(ctx, t.botContacts, w, h, minExclusions, placedMinMarkers, t.timeSec);
+  }
 
   // Target: four thin corner brackets on the world itself, or a chevron at the edge
   // Respect HUD exclusion zones (LOC, FLT, bottom bars, and cockpit lower MFD bay) so MOON
@@ -2495,18 +2506,125 @@ const TravelButtons: React.FC<{ controller: JetController }> = ({ controller }) 
 };
 
 /**
+ * Draws crisp fighter-jet IFF target diamonds for nearby AI pilots (showing callsign,
+ * airframe, live distance, and active reaction/stunt badge such as WINGMAN, WING SALUTE,
+ * BARREL ROLL, or COBRA PULL) while strictly respecting HUD exclusion zones.
+ */
+function drawBotContacts(
+  ctx: CanvasRenderingContext2D,
+  contacts: readonly BotTelemetryContact[],
+  w: number,
+  h: number,
+  exclusions: readonly HudRect[],
+  placed: HudRect[],
+  timeSec: number,
+): void {
+  const overlaps = (a: HudRect, b: HudRect): boolean =>
+    a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
+
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  let drawn = 0;
+
+  for (const b of contacts) {
+    if (!b.on || drawn >= 6) continue;
+    if (b.x < 18 || b.x > w - 18 || b.y < 18 || b.y > h - 18) continue;
+
+    const airTag = b.airframe === 'su30' ? 'SU-30' : b.airframe === 'gripen' ? 'GRIPEN' : 'KESTREL';
+    const stuntLabel = b.stuntKind !== 'none' ? BOT_STUNT_LABELS[b.stuntKind] : '';
+    const statusLabel = stuntLabel || BOT_REACTION_LABELS[b.reaction] || '';
+    const distStr = b.distKm < 1 ? `${Math.round(b.distKm * 1000)}M` : `${b.distKm.toFixed(1)}KM`;
+    const topLine = `${b.callsign} · ${airTag}`;
+    const subLine = statusLabel ? `${distStr} · ${statusLabel}` : distStr;
+
+    ctx.font = `600 9px ${MONO}`;
+    const wTop = ctx.measureText(topLine).width;
+    ctx.font = `500 8px ${MONO}`;
+    const wSub = ctx.measureText(subLine).width;
+    const labelW = Math.max(wTop, wSub);
+    const box: HudRect = { l: b.x - 10, t: b.y - 12, r: b.x + 14 + labelW, b: b.y + 14 };
+
+    if (box.l < 8 || box.t < 8 || box.r > w - 8 || box.b > h - 8) continue;
+    if (exclusions.some((z) => overlaps(box, z))) continue;
+    if (placed.some((p) => overlaps(box, p))) continue;
+    placed.push(box);
+    drawn++;
+
+    const excited =
+      b.reaction === 'greet-wing-rock' ||
+      b.reaction === 'form-up-wingman' ||
+      b.reaction === 'stunt-showoff' ||
+      b.reaction === 'stunt' ||
+      b.reaction === 'evade-break';
+    const pulse = excited ? 0.5 + 0.5 * Math.sin(timeSec * 6.5) : 0;
+    const r = excited ? 6.5 + pulse * 1.4 : 5.5;
+
+    ctx.shadowColor = b.accentHex;
+    ctx.shadowBlur = excited ? 8 : 4;
+    ctx.strokeStyle = b.accentHex;
+    ctx.lineWidth = excited ? 1.5 : 1.15;
+
+    // Crisp IFF diamond around the 3D bot jet
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y - r);
+    ctx.lineTo(b.x + r, b.y);
+    ctx.lineTo(b.x, b.y + r);
+    ctx.lineTo(b.x - r, b.y);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Inner pip
+    ctx.fillStyle = b.accentHex;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Callsign + Airframe + Distance/Reaction micro-label
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 4;
+    ctx.font = `600 9px ${MONO}`;
+    ctx.fillStyle = 'rgba(245, 250, 255, 0.92)';
+    ctx.fillText(topLine, b.x + r + 5, b.y - 1);
+
+    ctx.font = `500 8px ${MONO}`;
+    ctx.fillStyle = excited ? b.accentHex : 'rgba(210, 228, 240, 0.72)';
+    ctx.fillText(subLine, b.x + r + 5, b.y + 9);
+  }
+
+  ctx.restore();
+}
+
+/**
  * Radio calls in a dedicated upper-center comms lane directly beneath the heading tape on desktop
  * (and a non-overlapping safe lane on touch/mobile), so subtitles NEVER collide with the bottom-left
  * LOC card, bottom-right FLT card, PSM ENVELOPE bar, or lower-cockpit 3D MFDs.
  */
 const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) => {
   const [text, setText] = useState('');
+  const [botComms, setBotComms] = useState<{ callsign: string; airframe: string; text: string; accentHex: string; tag: string } | null>(null);
   const { compact, touch, narrow, landscapeShort, vw, vh } = useScreen();
   useEffect(() => {
-    const id = window.setInterval(() => setText(controller.telemetry.radio), 150);
+    const id = window.setInterval(() => {
+      setText(controller.telemetry.radio);
+      const bc = controller.telemetry.botChatter;
+      if (bc) {
+        const air = bc.airframe === 'su30' ? 'SU-30' : bc.airframe === 'gripen' ? 'GRIPEN' : 'KESTREL';
+        setBotComms({
+          callsign: bc.callsign,
+          airframe: air,
+          text: bc.text,
+          accentHex: bc.accentHex,
+          tag: BOT_REACTION_LABELS[bc.reaction] || 'TRAFFIC',
+        });
+      } else {
+        setBotComms(null);
+      }
+    }, 150);
     return () => window.clearInterval(id);
   }, [controller]);
-  if (!text) return null;
+  const showBot = !text && botComms !== null;
+  if (!text && !showBot) return null;
 
   const useBottomLane = touch && !narrow && !landscapeShort;
   const headingClearPx = Math.max(114, tacticalHeadingBottom(vw, vh, false, 0) + 12);
@@ -2517,6 +2635,12 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
       : narrow
         ? { top: 'calc(env(safe-area-inset-top, 0px) + 126px)' }
         : { top: `calc(env(safe-area-inset-top, 0px) + ${headingClearPx}px)` };
+
+  const headerLabel = showBot && botComms
+    ? `WINGMAN COMMS · ${botComms.callsign} (${botComms.airframe}) · ${botComms.tag}`
+    : 'RADIO';
+  const bodyText = showBot && botComms ? botComms.text : text;
+  const accent = showBot && botComms ? botComms.accentHex : 'rgba(244,205,114,0.92)';
 
   return (
     <div
@@ -2535,7 +2659,7 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
         padding: compact ? '5px 12px' : '7px 16px',
         borderRadius: 8,
         background: 'rgba(5, 10, 14, 0.74)',
-        border: '1px solid rgba(244, 205, 114, 0.3)',
+        border: `1px solid ${showBot && botComms ? `${botComms.accentHex}66` : 'rgba(244, 205, 114, 0.3)'}`,
         backdropFilter: 'blur(8px)',
         WebkitBackdropFilter: 'blur(8px)',
         boxShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
@@ -2548,10 +2672,10 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
         letterSpacing: '0.02em',
       }}
     >
-      <div style={{ fontFamily: 'Montserrat, system-ui, sans-serif', fontStyle: 'normal', fontSize: 8, fontWeight: 600, letterSpacing: '0.38em', color: 'rgba(244,205,114,0.92)', marginBottom: 3 }}>
-        RADIO
+      <div style={{ fontFamily: 'Montserrat, system-ui, sans-serif', fontStyle: 'normal', fontSize: 8, fontWeight: 600, letterSpacing: '0.32em', color: accent, marginBottom: 3 }}>
+        {headerLabel}
       </div>
-      “{text}”
+      “{bodyText}”
     </div>
   );
 };

@@ -8,6 +8,8 @@
  * - `surfaces`: angles in radians, clamped normalized ratios in [0..1], stick commands in [-1..1].
  */
 
+import type { BotChatterEvent, BotTelemetryContact } from './botTraffic/BotTypes';
+
 export type JetView = 'chase' | 'cockpit' | 'gopro' | 'flyby';
 
 export type JetAirframeId = 'gripen' | 'su30' | 'kestrel';
@@ -266,6 +268,12 @@ export interface JetTelemetry {
   surfaces?: JetSurfaceState;
   headOffset?: JetHeadOffset;
   mfdPages?: MfdPageMap;
+
+  // --- Living Air & Solar-System AI Bot Traffic ---
+  botContacts?: BotTelemetryContact[];
+  botChatter?: (BotChatterEvent & { ageSec: number }) | null;
+  botTrafficCount?: number;
+  botTrafficEnabled?: boolean;
 }
 
 /** Zero-initialized control surface and TVC nozzle state. */

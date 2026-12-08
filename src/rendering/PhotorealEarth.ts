@@ -629,6 +629,48 @@ export class PhotorealEarth {
   private readonly normalUploadBudgetMs: number;
   private readonly normalParseMaxJobs: number;
   private preloading = false;
+  /** True when the optional local Python `scripts/tile_preloader.py` cache server is connected. */
+  public localCacheActive = false;
+  public localCacheHits = 0;
+  private cacheProbePromise: Promise<boolean> = Promise.resolve(false);
+
+  private static extractSessionToken(node: unknown): string | null {
+    if (!node || typeof node !== 'object') return null;
+    const obj = node as { content?: { uri?: string; url?: string }; children?: unknown[] };
+    const uri = obj.content?.uri || obj.content?.url;
+    if (uri && uri.includes('session=')) {
+      try {
+        const tok = new URL(uri, 'https://tile.googleapis.com').searchParams.get('session');
+        if (tok) return tok;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (Array.isArray(obj.children)) {
+      for (const child of obj.children) {
+        const found = PhotorealEarth.extractSessionToken(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  /** Ask the local Python 3D-Tiles accelerator (when active) to pre-warm a city/landmark immediately. */
+  public warmLocation(lat: number, lon: number, altKm = 0.65, name = ''): void {
+    if (!import.meta.env.DEV || typeof window === 'undefined' || typeof fetch !== 'function') return;
+    const qs = new URLSearchParams({
+      lat: lat.toFixed(5),
+      lon: lon.toFixed(5),
+      altKm: Math.max(0.25, altKm).toFixed(2),
+      name,
+    });
+    void fetch(`/__tilecache/warm?${qs.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ok?: boolean } | null) => {
+        if (d?.ok) this.localCacheActive = true;
+      })
+      .catch(() => undefined);
+  }
 
   constructor(apiKey: string, container: HTMLElement | null) {
     this.tiles = new TilesRenderer();
@@ -638,17 +680,55 @@ export class PhotorealEarth {
       // The detail target is set here by device tier (the plugin's own default is 20)
       useRecommendedSettings: false,
     });
+    if (import.meta.env.DEV && typeof window !== 'undefined' && typeof fetch === 'function') {
+      this.cacheProbePromise = fetch('/__tilecache/health')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { ok?: boolean } | null) => {
+          this.localCacheActive = Boolean(d?.ok);
+          return this.localCacheActive;
+        })
+        .catch(() => false);
+    }
     const authFetchHost = auth as unknown as {
+      auth?: { sessionToken?: string | null };
       fetchData(url: string, options: RequestInit): Promise<unknown>;
     };
     const rawFetch = authFetchHost.fetchData.bind(auth);
     // Keep each PriorityQueue download slot occupied for the full network transfer (headers + body)
-    // rather than freeing slots as soon as HTTP headers arrive.
+    // rather than freeing slots as soon as HTTP headers arrive. When the local Python 3D-Tiles
+    // accelerator (`scripts/tile_preloader.py`) is active, serve prefetched tiles in < 2 ms with
+    // transparent automatic fallback to direct Google 3D Tiles if unavailable.
     authFetchHost.fetchData = async (url: string, options: RequestInit) => {
+      const baseOrigin = typeof window !== 'undefined' ? window.location.href : 'https://tile.googleapis.com';
+      const resolved = new URL(url, 'https://tile.googleapis.com');
+      const pathname = new URL(url, baseOrigin).pathname.toLowerCase();
+      if (resolved.hostname === 'tile.googleapis.com' && import.meta.env.DEV && typeof fetch === 'function') {
+        const active = this.localCacheActive || (await this.cacheProbePromise);
+        if (active) {
+          try {
+            const proxyUrl = `/__tilecache/tile?url=${encodeURIComponent(resolved.href)}`;
+            const cachedRes = await fetch(proxyUrl, { signal: options?.signal });
+            if (cachedRes.ok) {
+              const hitHdr = cachedRes.headers.get('X-Solaris-Tile-Cache') ?? '';
+              if (hitHdr.startsWith('HIT')) this.localCacheHits++;
+              if (pathname.endsWith('.json')) {
+                const json = await cachedRes.json();
+                if (pathname.endsWith('/root.json') && authFetchHost.auth && !authFetchHost.auth.sessionToken) {
+                  const tok = PhotorealEarth.extractSessionToken((json as { root?: unknown })?.root);
+                  if (tok) authFetchHost.auth.sessionToken = tok;
+                }
+                return json;
+              }
+              return cachedRes.arrayBuffer();
+            }
+          } catch (err) {
+            if ((err as { name?: string })?.name === 'AbortError') throw err;
+            this.localCacheActive = false;
+          }
+        }
+      }
       const res = await rawFetch(url, options);
       if (!(res instanceof Response) || !res.ok) return res;
-      const baseOrigin = typeof window !== 'undefined' ? window.location.href : 'https://tile.googleapis.com';
-      const pathname = new URL(url, baseOrigin).pathname.toLowerCase();
       return pathname.endsWith('.json') ? res.json() : res.arrayBuffer();
     };
     this.tiles.registerPlugin(auth);

@@ -62,6 +62,7 @@ import { getLandmarkSolidElevationKm } from './LandmarkColliders';
 import { bodyLatLonToLocal } from '../explorer/TileMath';
 import { MirrorView } from './MirrorView';
 import { MfdDisplays } from './MfdDisplays';
+import { BotTrafficManager, type BotWorldBody } from './botTraffic';
 import { GroundCover } from './GroundCover';
 import { AliveWorld } from './AliveWorld';
 import { elevationFor, groundHeightKm } from '../explorer/PlanetElevation';
@@ -321,6 +322,12 @@ export class JetController {
   private groundCover: GroundCover | null = null;
   /** Birds and air traffic round the jet over Earth (see AliveWorld). */
   private alive: AliveWorld | null = null;
+  private botTraffic: BotTrafficManager | null = null;
+  private botBodyPool = new Map<string, { body: BotWorldBody; quat: THREE.Quaternion }>();
+  private botWorldMap = new Map<string, BotWorldBody>();
+  private botPrevRollRad = 0;
+  private botRollRateRadS = 0;
+  private botWasHolding = false;
   /** The lit cockpit seen from the pilot's eye, for the canopy's own reflection. */
   // Sharp enough for the glass, which samples it directly
   private cockpitCube = new THREE.CubeCamera(0.02, 14, new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType }));
@@ -501,6 +508,10 @@ export class JetController {
     this.overlayScene.add(this.smoke.mesh, this.flare.group, this.asteroids.group, this.weather.group, this.sky.group);
     this.smoke.setAirshowSmoke(this.airshowSmoke);
     this.vortex.setAirshowSmoke(this.airshowSmoke);
+    if (typeof document !== 'undefined') {
+      this.botTraffic = new BotTrafficManager();
+      this.overlayScene.add(this.botTraffic.pool.root);
+    }
     // (development: the jet from the console, e.g. __jet.director.event('awe'))
     if (import.meta.env.DEV) (window as unknown as { __jet?: JetController }).__jet = this;
     this.weather.onLightning = (km) => {
@@ -515,6 +526,20 @@ export class JetController {
   /** Start loading the airframe now (called once the site has warmed up), so it is ready at take-off. */
   public preload(): void {
     this.ensureModel();
+  }
+
+  /** Access the living Earth & Solar-System AI bot traffic manager (for HUD toggle, dev tools, & QA). */
+  public get bots(): BotTrafficManager | null {
+    return this.botTraffic;
+  }
+
+  /** Toggle living AI bot air & space traffic on/off. */
+  public toggleBotTraffic(): boolean {
+    if (!this.botTraffic) return false;
+    this.botTraffic.setEnabled(!this.botTraffic.enabled);
+    this.telemetry.botTrafficEnabled = this.botTraffic.enabled;
+    this.emit();
+    return this.botTraffic.enabled;
   }
 
   public setSkin(id: JetSkinId): void {
@@ -921,6 +946,7 @@ export class JetController {
     PhotorealEarth.current?.setSurround(null);
     this.groundCover?.setVisible(false);
     this.alive?.setVisible(false);
+    this.botTraffic?.pool.hideAll();
     this.photoGround = null;
     this.tileGround = null;
     this.localGroundKm = 0;
@@ -1563,6 +1589,7 @@ export class JetController {
     this.smoke.shift(delta, rot, centre);
     this.vortex.shift(delta, rot, centre);
     this.flightCamera.shiftOriginAndSpin(delta, rot, centre);
+    this.botTraffic?.shiftOriginAndSpin(delta, rot, centre);
     for (const l of this.lastNozzleWorld) {
       if (rot) l.p.sub(centre).applyQuaternion(rot).add(centre);
       else l.p.add(delta);
@@ -3782,6 +3809,103 @@ export class JetController {
       touchdownImpulse: f.touchdownImpulse,
     });
 
+    // --- Living Earth & Solar-System AI Bot Traffic (real 3D jets, stunts, & player reactions)
+    if (this.botTraffic) {
+      const releasedHold = this.botWasHolding && !this.hold;
+      this.botWasHolding = this.hold;
+      if (this.aircraftReady && !this.hold) {
+        this.botTraffic.pool.startAirframeLoads();
+      }
+      this.botWorldMap.clear();
+      for (const b of this.bodies) {
+        if (b.noSurface || b.spacecraft || b.cloud) continue;
+        let entry = this.botBodyPool.get(b.name);
+        if (!entry) {
+          const quat = new THREE.Quaternion();
+          const bodyRef = b;
+          const wrapper: BotWorldBody = {
+            name: b.name,
+            center: b.center,
+            radius: b.radius,
+            radiusKm: b.radiusKm,
+            quaternion: quat,
+            hasAtmosphere: Boolean(b.bundle.atmosphereMesh) || b.name === 'Earth' || b.name === 'Venus' || b.name === 'Mars',
+            sampleSurfaceRadius:
+              b.name === 'Earth'
+                ? (wp: THREE.Vector3) => {
+                    // Only sample detailed z=13 DEM for bots within 22 km of player; farther bots use exact analytic oblate ellipsoid radius!
+                    const maxUnits = 22 / Math.max(bodyRef.radiusKm / Math.max(bodyRef.radius, 1e-6), 1e-6);
+                    if (wp.distanceToSquared(this.flight.position) <= maxUnits * maxUnits) {
+                      return this.surfaceSample(bodyRef, wp, false).surfR;
+                    }
+                    const mesh = bodyRef.bundle.surfaceMesh;
+                    const ps = mesh.scale.x > 0 ? mesh.scale.y / mesh.scale.x : 1;
+                    if (Math.abs(ps - 1) < 1e-6) return bodyRef.radius;
+                    mesh.getWorldQuaternion(this.qSurf);
+                    const d = this.vSurf.subVectors(wp, bodyRef.center).normalize().applyQuaternion(this.qSurf.invert());
+                    const R = bodyRef.radius;
+                    return 1 / Math.sqrt((d.x * d.x + d.z * d.z) / (R * R) + (d.y * d.y) / (R * ps * R * ps));
+                  }
+                : undefined,
+          };
+          entry = { body: wrapper, quat };
+          this.botBodyPool.set(b.name, entry);
+        }
+        // CRITICAL: use surfaceMesh world quaternion (includes planet's sidereal spin!), NOT unrotated bodyGroup!
+        b.bundle.surfaceMesh.getWorldQuaternion(entry.quat);
+        (entry.body as { center: THREE.Vector3; radius: number }).center = b.center;
+        (entry.body as { radius: number }).radius = b.radius;
+        this.botWorldMap.set(b.name, entry.body);
+      }
+      const nearestBotBody = this.botWorldMap.get(nearest.name);
+      if (nearestBotBody) {
+        const curRollRad = THREE.MathUtils.degToRad(this.telemetry.rollDeg || 0);
+        const rawDRoll = Math.atan2(Math.sin(curRollRad - this.botPrevRollRad), Math.cos(curRollRad - this.botPrevRollRad));
+        this.botRollRateRadS = THREE.MathUtils.lerp(
+          this.botRollRateRadS,
+          dt > 1e-4 ? rawDRoll / dt : 0,
+          1 - Math.exp(-8 * dt),
+        );
+        this.botPrevRollRad = curRollRad;
+
+        const playerObs = {
+          position: f.position,
+          velocity: f.velocity,
+          quaternion: f.quaternion,
+          speedMps,
+          altKm,
+          altMslKm: postAltMslKm,
+          rollRateRadS: this.botRollRateRadS,
+          gLoad: f.gLoad,
+          boosting: f.boosting || f.abStage >= 2,
+          maneuver: f.maneuver,
+          bodyName: nearest.name,
+          lat: this.subLat,
+          lon: this.subLon,
+          airDensity: density,
+        };
+        if (releasedHold) {
+          // Reseed local encounters fresh right around the player when clicking ENGAGE!
+          this.botTraffic.reseedAroundPlayer(nearestBotBody, playerObs);
+        }
+        const botAmbientDark = THREE.MathUtils.clamp(1 - lit * 1.15, 0, 1);
+        const botWorldTint = nearest.name === 'Mars' ? 0xe08056 : nearest.name === 'Saturn' ? 0xf2d9a0 : nearest.name === 'Neptune' ? 0x4da8ff : 0x74beff;
+        this.botTraffic.update({
+          // Freeze bot drift while held behind FlyPreloader so local bots greet you right at ENGAGE!
+          dt: this.hold ? 0.0001 : dt,
+          timeSec,
+          bodiesByName: this.botWorldMap,
+          nearestBody: nearestBotBody,
+          player: playerObs,
+          cameraWorldPos: camera.position,
+          projectDir: (dir: THREE.Vector3) => this.projectDir(dir, camera, toScreen),
+          ambientDarkness: botAmbientDark,
+          worldTintHex: botWorldTint,
+          suppressHudContacts: this.view === 'flyby',
+        });
+      }
+    }
+
     // --- Telemetry for the HUD, then the cockpit displays
     this.fillTelemetry(camera, width, height, toScreen, nearest, kmPerUnit, density, mach, speedMps, timeSec, tgt);
     if (this.audio.started && !this.scripted) {
@@ -4457,6 +4581,12 @@ export class JetController {
       t.targetScreen = null;
       t.markers.length = 0;
     }
+    if (this.botTraffic) {
+      t.botContacts = this.botTraffic.contacts;
+      t.botChatter = this.botTraffic.activeChatter;
+      t.botTrafficCount = this.botTraffic.bots.length;
+      t.botTrafficEnabled = this.botTraffic.enabled;
+    }
     this.emit();
   }
 
@@ -4543,6 +4673,7 @@ export class JetController {
     this.cockpitCube.renderTarget.dispose();
     this.groundCover?.dispose();
     this.alive?.dispose();
+    this.botTraffic?.dispose();
     this.audio.dispose();
     this.listeners.clear();
   }

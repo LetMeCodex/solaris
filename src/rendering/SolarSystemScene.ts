@@ -2984,8 +2984,9 @@ export class SolarSystemScene {
     }
     this.enterJet(best);
     this.jet.hold = true;
-    // Kick off spawn-region DEM only when NOT in standalone zero-API Procedural Everest mode
+    // Kick off spawn-region DEM + local Python 3D-Tiles accelerator warm-up immediately
     if (best && !this.proceduralEverestMode) {
+      this.photoreal?.warmLocation(best.lat, best.lon, Math.max(0.65, best.viewAltitudeKm ?? 0.65), best.name);
       void earthElevation.ensure(best.lat - 0.04, best.lon - 0.04, best.lat + 0.04, best.lon + 0.04, 13, -60);
       void earthElevation.ensure(best.lat - 0.18, best.lon - 0.18, best.lat + 0.18, best.lon + 0.18, 10, 0);
     }
@@ -3035,6 +3036,8 @@ export class SolarSystemScene {
     detailedTiles: number;
     source: 'photoreal' | 'surface' | 'none';
     spawnTilesReady: boolean;
+    localCacheActive?: boolean;
+    localCacheHits?: number;
   } {
     // Standalone Zero-API 1:1 Procedural Everest readiness: zero Google API dependency!
     if (this.proceduralEverestMode) {
@@ -3072,6 +3075,8 @@ export class SolarSystemScene {
         detailedTiles,
         source: 'photoreal',
         spawnTilesReady,
+        localCacheActive: this.photoreal!.localCacheActive,
+        localCacheHits: this.photoreal!.localCacheHits,
       };
     }
     const layer = this.explorer.getStatus().layer;

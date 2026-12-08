@@ -1435,6 +1435,36 @@ export class MfdDisplays {
       c.lineWidth = 1.8;
       c.strokeRect(wx - 4, wy - 4, 8, 8);
     }
+
+    // Live AI Air & Space Traffic Radar Blips (with heading vectors + callsign tags)
+    if (t.botContacts && t.botContacts.length > 0) {
+      const rangeKm = Math.max(4, this.radarRangeNm * 1.852);
+      c.font = `700 8px ${MONO}`;
+      c.textAlign = 'left';
+      for (const b of t.botContacts) {
+        const nx = b.radarRightKm / rangeKm;
+        const ny = -b.radarFwdKm / rangeKm;
+        const mag = Math.hypot(nx, ny);
+        if (mag > 0.96) continue;
+        const bx = cx + nx * radius;
+        const by = cy + ny * radius;
+        c.fillStyle = b.accentHex || CYAN;
+        c.strokeStyle = b.accentHex || CYAN;
+        c.lineWidth = 1.4;
+        // Friendly aircraft chevron/dot + velocity heading stem
+        c.beginPath();
+        c.arc(bx, by, 3.2, 0, Math.PI * 2);
+        c.fill();
+        c.beginPath();
+        c.moveTo(bx, by);
+        c.lineTo(
+          bx + Math.sin(b.radarRelHeadingRad) * 11,
+          by - Math.cos(b.radarRelHeadingRad) * 11,
+        );
+        c.stroke();
+        c.fillText(b.callsign.split('-')[0], bx + 5, by + 3);
+      }
+    }
     c.restore();
 
     // Header

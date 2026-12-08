@@ -10,6 +10,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "build:stars": "node scripts/build_star_subset.cjs",
+    "tiles:preload": "python scripts/tile_preloader.py",
     "lint": "eslint ."
   },
   "dependencies": {

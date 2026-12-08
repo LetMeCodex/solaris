@@ -33,6 +33,7 @@ Thumbs.db
 !public/report/media/*.mp4
 scratch/
 tiles-cache/
+.tile_cache/
 
 # Data-builder download caches
 scripts/.moon-cache/

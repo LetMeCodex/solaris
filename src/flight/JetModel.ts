@@ -174,8 +174,35 @@ function fin(points: Array<[number, number]>, thickness: number, bevel: number):
   return g;
 }
 
+/** Shared panel-line texture trio so multiple JetModel instances (player + AI traffic) never resynthesize 1024px canvases. */
+let sharedPanelTextures: { color: THREE.CanvasTexture; rough: THREE.CanvasTexture; bump: THREE.CanvasTexture } | null = null;
+/** Shared GLB ArrayBuffer download cache so AI traffic jets reuse the exact downloaded SU-30 / Gripen binary without refetching. */
+const sharedGlbBufferCache = new Map<string, Promise<ArrayBuffer>>();
+
+function fetchCachedGlbBuffer(url: string): Promise<ArrayBuffer> {
+  const cached = sharedGlbBufferCache.get(url);
+  if (cached) return cached;
+  const pending = fetch(url, { priority: 'high' } as RequestInit)
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status} loading airframe ${url}`);
+      const buf = await res.arrayBuffer();
+      const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+      if (buf.byteLength < 12 || head[0] !== 0x67 || head[1] !== 0x6c || head[2] !== 0x54 || head[3] !== 0x46) {
+        throw new Error(`Invalid glTF binary response for ${url} (${buf.byteLength} bytes)`);
+      }
+      return buf;
+    })
+    .catch((err) => {
+      sharedGlbBufferCache.delete(url);
+      throw err;
+    });
+  sharedGlbBufferCache.set(url, pending);
+  return pending;
+}
+
 /** Panel lines, access hatches and rivets for the coating, one 4 m tile. */
 function panelTextures(): { color: THREE.CanvasTexture; rough: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
+  if (sharedPanelTextures) return sharedPanelTextures;
   const S = 1024;
   const mk = (): [HTMLCanvasElement, CanvasRenderingContext2D] => {
     const c = document.createElement('canvas');
@@ -273,7 +300,8 @@ function panelTextures(): { color: THREE.CanvasTexture; rough: THREE.CanvasTextu
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     return t;
   };
-  return { color: tex(cc, true), rough: tex(rc, false), bump: tex(bc, false) };
+  sharedPanelTextures = { color: tex(cc, true), rough: tex(rc, false), bump: tex(bc, false) };
+  return sharedPanelTextures;
 }
 
 /** Tail art: the Solaris mark and the aircraft number, on a transparent decal. */
@@ -3173,7 +3201,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     // Nothing shows until the real airframe arrives (no stand-in jet for the first seconds)
     this.root.visible = false;
     const tex = panelTextures();
-    this.disposables.push(tex.color, tex.rough, tex.bump);
+    // Note: sharedPanelTextures is reused across player + AI bot airframes, so never dispose it per instance.
 
     const hull = new THREE.MeshPhysicalMaterial({
       color: 0xb4bcc6,
@@ -3588,14 +3616,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     loader.setMeshoptDecoder(MeshoptDecoder);
     let gltf: Awaited<ReturnType<GLTFLoader['loadAsync']>>;
     if (typeof fetch === 'function') {
-      // High-priority fetch prevents 150+ concurrent Google 3D Tile requests from starving/aborting the jet GLB
-      const res = await fetch(url, { priority: 'high' } as RequestInit);
-      if (!res.ok) throw new Error(`HTTP ${res.status} loading airframe ${url}`);
-      const buf = await res.arrayBuffer();
-      const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
-      if (buf.byteLength < 12 || head[0] !== 0x67 || head[1] !== 0x6c || head[2] !== 0x54 || head[3] !== 0x46) {
-        throw new Error(`Invalid glTF binary response for ${url} (${buf.byteLength} bytes)`);
-      }
+      // High-priority cached fetch prevents 150+ concurrent Google 3D Tile requests from starving
+      // the jet GLB and lets AI traffic bots instantiate real Su-30/Gripen airframes with zero extra downloads.
+      const buf = await fetchCachedGlbBuffer(url);
       const basePath = url.slice(0, url.lastIndexOf('/') + 1);
       gltf = await loader.parseAsync(buf, basePath);
     } else {
