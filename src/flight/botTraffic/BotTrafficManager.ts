@@ -45,6 +45,7 @@ export interface BotTrafficSnapshot {
   totalBots: number;
   activeOnCurrentWorld: number;
   rendered3D: number;
+  realGlbSlots: number;
   wingmenCount: number;
   activeSocialEvents: number;
   nearestCallsign: string | null;
@@ -108,7 +109,7 @@ export class BotTrafficManager {
   private readonly botById = new Map<string, BotRuntimeState>();
 
   constructor(options?: { loadExternalGlbs?: boolean }) {
-    this.pool = new BotAircraftPool(options?.loadExternalGlbs ?? false);
+    this.pool = new BotAircraftPool(options?.loadExternalGlbs ?? typeof window !== 'undefined');
     BOT_ROSTER.forEach((profile, i) => {
       const bot = this.createRuntimeState(profile, i);
       this.bots.push(bot);
@@ -205,20 +206,28 @@ export class BotTrafficManager {
 
     const playerHeadingRad = Math.atan2(_vPlayerFwdHoriz.dot(_vEast), _vPlayerFwdHoriz.dot(_vNorth));
 
-    // Staged right in the player's natural chase & cockpit sightline!
+    // Realistic initial human airspace distribution on world entry ONLY (no jarring close-range pop-in!):
+    // Escort & 2-ship flights already cruising along believable valley/airway vectors well clear of mountains.
     const staging: ReadonlyArray<[number, number, number, number, number]> = [
-      [74, 38, -2, 0, 1.0],         // VIPER-2 (Su-30 Flame Phantom): starboard wingman!
-      [110, -48, 2, 0, 1.0],        // KITSUNE-4 (Gripen Aurora Jade): ahead-port rocking wings in greeting!
-      [170, -24, 6, -3, 1.04],      // SHIVA-1 (Su-30 Myth Sovereign): playful duel / barrel roll ace!
-      [190, 68, -10, 4, 1.04],      // ASTRAL-7 (Kestrel Plasma Ion): agile canyon/skyline runner!
-      [340, 42, 24, -18, 1.18],     // LYRA-9 (Gripen Nebula Prism): high-speed prism cruiser!
-      [145, 92, 4, -5, 1.02],       // VALKYRIE-3 (Su-30 Stock Naval): sociable squad leader!
+      [260, 145, 35, -8, 1.0],        // VIPER-2 (Su-30 Flame Phantom): approaching cleanly from starboard ahead to join wing
+      [440, -210, 75, 10, 1.02],      // KITSUNE-4 (Gripen Aurora Jade): inbound port quarter rocking wings in salute
+      [780, -140, 165, -14, 1.05],    // SHIVA-1 (Su-30 Myth Sovereign): high-energy aerobatic ace patrolling ahead
+      [960, 310, 130, -6, 1.02],      // ASTRAL-7 (Gripen Plasma Ion): wingman in 2-ship sightseeing flight
+      [1750, 460, 360, -22, 1.16],    // LYRA-9 (Gripen Nebula Prism): high-altitude airway cruiser
+      [1040, 385, 145, -6, 1.02],     // VALKYRIE-3 (Su-30 Stock Naval): 2-ship flight leader
     ];
 
     let slotIdx = 0;
-    const baseAltKm = Math.max(isSpace ? Math.max(8, body.radiusKm * 0.01) : 0.38, player.altKm);
+    let playerSurfR = body.radius;
+    if (body.sampleSurfaceRadius) {
+      const psr = body.sampleSurfaceRadius(player.position);
+      if (Number.isFinite(psr) && psr > 0) playerSurfR = psr;
+    }
+    const kmPerUnit = mpu / 1000;
+    const playerAglKm = Math.max(0.45, (player.position.distanceTo(body.center) - playerSurfR) * kmPerUnit);
+    const baseAglKm = Math.max(isSpace ? Math.max(8, body.radiusKm * 0.01) : 0.65, Math.min(playerAglKm, isSpace ? 80 : 3.2));
 
-    const leadKm = isSpace ? Math.max(35, body.radiusKm * 0.03) : 4.5;
+    const leadKm = isSpace ? Math.max(35, body.radiusKm * 0.03) : 6.0;
     const leadLatDeg = (leadKm / Math.max(body.radiusKm, 100)) * (180 / Math.PI) * Math.cos(playerHeadingRad);
     const cosLat = Math.max(0.22, Math.cos((player.lat * Math.PI) / 180));
     const leadLonDeg = ((leadKm / Math.max(body.radiusKm, 100)) * (180 / Math.PI) * Math.sin(playerHeadingRad)) / cosLat;
@@ -238,13 +247,14 @@ export class BotTrafficManager {
       bot.bodyName = body.name;
       bot.anchorLat = THREE.MathUtils.clamp(player.lat + leadLatDeg, -82, 82);
       bot.anchorLon = player.lon + leadLonDeg;
-      bot.anchorAltKm = Math.max(isSpace ? 6 : 0.35, baseAltKm + altDeltaM / 1000);
+      // Store anchorAltKm as TRUE AGL above local mountains/terrain!
+      bot.anchorAltKm = Math.max(isSpace ? 6 : 0.62, baseAglKm + altDeltaM / 1000);
       bot.headingRad = playerHeadingRad + hdgOffsetRad;
       bot.pitchRad = 0;
       bot.bankRad = 0;
-      bot.speedMps = Math.max(150, player.speedMps * st[4]);
+      bot.speedMps = Math.max(165, Math.min(isSpace ? 6000 : 340, player.speedMps * st[4]));
       bot.targetSpeedMps = bot.speedMps;
-      bot.orbitPhaseRad = (playerHeadingRad + slotIdx * 0.45) % (Math.PI * 2);
+      bot.orbitPhaseRad = (playerHeadingRad + slotIdx * 0.52) % (Math.PI * 2);
 
       bot.position
         .copy(player.position)
@@ -259,7 +269,7 @@ export class BotTrafficManager {
         const sr = body.sampleSurfaceRadius(bot.position);
         if (Number.isFinite(sr) && sr > 0) surfR = sr;
       }
-      const floorR = surfR + (isSpace ? 5.0 : 0.24) * (body.radius / Math.max(body.radiusKm, 1));
+      const floorR = surfR + (isSpace ? 5.5 : 0.62) / Math.max(kmPerUnit, 1e-9);
       if (bot.position.distanceTo(body.center) < floorR) {
         _vUp.subVectors(bot.position, body.center).normalize();
         bot.position.copy(body.center).addScaledVector(_vUp, floorR);
@@ -377,12 +387,75 @@ export class BotTrafficManager {
 
     const nearestMpu = (nearestBody.radiusKm * 1000) / Math.max(nearestBody.radius, 1e-6);
 
+    // Stage local traffic ONLY ONCE per planet (or after a true landmark teleport > 120 km!).
+    // NEVER mass-teleport bots every 14 km in front of the player!
     const movedKm = this.hasSeededLocal
       ? (player.position.distanceTo(this.lastLocalSeedPos) * nearestMpu) / 1000
       : Infinity;
-    const reseedThresholdKm = nearestBody.name === 'Earth' ? 14 : Math.max(120, nearestBody.radiusKm * 0.22);
-    if (!this.hasSeededLocal || this.lastLocalSeedBody !== nearestBody.name || movedKm > reseedThresholdKm) {
+    const teleportThresholdKm = nearestBody.name === 'Earth' ? 120 : Math.max(300, nearestBody.radiusKm * 0.45);
+    if (!this.hasSeededLocal || this.lastLocalSeedBody !== nearestBody.name || movedKm > teleportThresholdKm) {
       this.reseedAroundPlayer(nearestBody, player);
+    } else {
+      // Organic horizon airway recycling: ONLY when a solo local bot has naturally flown > 26 km
+      // beyond the player's visual range, re-enter it cleanly from 11-16 km ahead along an inbound airway!
+      const isSpace = !nearestBody.hasAtmosphere || nearestBody.name !== 'Earth';
+      const recycleDistM = isSpace ? Math.max(180_000, nearestBody.radiusKm * 45) : 26_000;
+      const invMpu = 1 / Math.max(nearestMpu, 1e-6);
+      const kmPerUnit = nearestMpu / 1000;
+      computePlanetEnuFrame(player.position, nearestBody, _vEast, _vNorth, _vUp);
+      _vPlayerFwd.set(0, 0, -1).applyQuaternion(player.quaternion);
+      _vPlayerFwdHoriz.copy(_vPlayerFwd).addScaledVector(_vUp, -_vPlayerFwd.dot(_vUp));
+      if (_vPlayerFwdHoriz.lengthSq() < 1e-8) _vPlayerFwdHoriz.copy(_vNorth);
+      else _vPlayerFwdHoriz.normalize();
+      _vPlayerRightHoriz.crossVectors(_vPlayerFwdHoriz, _vUp).normalize();
+      const playerHdg = Math.atan2(_vPlayerFwdHoriz.dot(_vEast), _vPlayerFwdHoriz.dot(_vNorth));
+
+      for (const bot of this.bots) {
+        if (!bot.profile.dynamicLocal || bot.bodyName !== nearestBody.name) continue;
+        if (bot.reaction === 'form-up-wingman' || bot.partnerBotId !== null) continue;
+        const dM = bot.position.distanceTo(player.position) * nearestMpu;
+        if (dM <= recycleDistM) continue;
+
+        // Re-enter smoothly far beyond visual horizon (11–16 km ahead & flanking), cruising inward!
+        const entryAheadM = (isSpace ? 95_000 : 12_500) + ((bot.seed * 1731) % (isSpace ? 45_000 : 3_500));
+        const sideSign = bot.wingmanSide;
+        const entrySideM = sideSign * ((isSpace ? 28_000 : 2_600) + ((bot.seed * 977) % (isSpace ? 18_000 : 2_400)));
+        const entryAglKm = isSpace ? Math.max(10, nearestBody.radiusKm * 0.015) : 0.95 + ((bot.seed * 0.73) % 1.4);
+
+        bot.position
+          .copy(player.position)
+          .addScaledVector(_vPlayerFwdHoriz, entryAheadM * invMpu)
+          .addScaledVector(_vPlayerRightHoriz, entrySideM * invMpu);
+        let surfR = nearestBody.radius;
+        if (nearestBody.sampleSurfaceRadius) {
+          const sr = nearestBody.sampleSurfaceRadius(bot.position);
+          if (Number.isFinite(sr) && sr > 0) surfR = sr;
+        }
+        _vDir.subVectors(bot.position, nearestBody.center).normalize();
+        bot.position.copy(nearestBody.center).addScaledVector(_vDir, surfR + entryAglKm / Math.max(kmPerUnit, 1e-9));
+
+        // Anchor patrol corridor slightly ahead of player & fly naturally inbound!
+        const leadKm = isSpace ? 45 : 7.0;
+        const cosLat = Math.max(0.22, Math.cos((player.lat * Math.PI) / 180));
+        bot.anchorLat = THREE.MathUtils.clamp(
+          player.lat + (leadKm / Math.max(nearestBody.radiusKm, 100)) * (180 / Math.PI) * Math.cos(playerHdg),
+          -82,
+          82,
+        );
+        bot.anchorLon =
+          player.lon + ((leadKm / Math.max(nearestBody.radiusKm, 100)) * (180 / Math.PI) * Math.sin(playerHdg)) / cosLat;
+        bot.anchorAltKm = entryAglKm;
+        // Inbound converging heading (never flying away immediately)
+        bot.headingRad = playerHdg + Math.PI + sideSign * 0.35;
+        bot.pitchRad = 0;
+        bot.bankRad = 0;
+        bot.greetedThisEncounter = false;
+        bot.reaction = 'patrol';
+        bot.reactionTimer = 0;
+        bot.stuntKind = 'none';
+        bot.stuntProgress = 0;
+      }
+      this.lastLocalSeedPos.copy(player.position);
     }
 
     this.blackboard.prune(timeSec);
@@ -542,6 +615,7 @@ export class BotTrafficManager {
       totalBots: this.bots.length,
       activeOnCurrentWorld: this.sortedNearby.length,
       rendered3D: this.rendered3DCount,
+      realGlbSlots: this.pool.realGlbSlotCount,
       wingmenCount,
       activeSocialEvents: this.blackboard.events.size,
       nearestCallsign: nearest?.profile.callsign ?? null,

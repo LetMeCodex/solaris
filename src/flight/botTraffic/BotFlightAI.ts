@@ -36,6 +36,9 @@ const _vLeadUp = new THREE.Vector3();
 const _vRel = new THREE.Vector3();
 const _vRelVel = new THREE.Vector3();
 const _vWorldTmp = new THREE.Vector3();
+const _vProbe = new THREE.Vector3();
+const _vHorizFwd = new THREE.Vector3();
+const _vHorizRight = new THREE.Vector3();
 const _mBasis = new THREE.Matrix4();
 const _qBase = new THREE.Quaternion();
 const _qExtra = new THREE.Quaternion();
@@ -169,19 +172,55 @@ export function stepBotFlightAI(bot: BotRuntimeState, ctx: BotAiStepContext): vo
 
   computePlanetEnuFrame(bot.position, body, _vEast, _vNorth, _vUp);
 
-  // Sample true oblate terrain/surface radius (NEVER clamp up to equatorial body.radius!)
+  // Sample true oblate + mountain DEM terrain radius under the bot AND 5 predictive look-ahead feelers
+  // (like a real fighter pilot's TAWS/GPWS scanning ridges ahead & left/right before turning!)
+  const sampleRadiusAt = (wp: THREE.Vector3): number => {
+    if (body.sampleSurfaceRadius) {
+      const s = body.sampleSurfaceRadius(wp);
+      if (Number.isFinite(s) && s > 0) return s;
+    }
+    return body.radius;
+  };
   const distCenter = bot.position.distanceTo(body.center);
-  let surfaceR = body.radius;
-  if (body.sampleSurfaceRadius) {
-    const sampled = body.sampleSurfaceRadius(bot.position);
-    if (Number.isFinite(sampled) && sampled > 0) surfaceR = sampled;
-  }
+  const surfaceR = sampleRadiusAt(bot.position);
   const aglKm = Math.max(0, (distCenter - surfaceR) * kmPerUnit);
+  const terrainElevKm = Math.max(0, (surfaceR - body.radius) * kmPerUnit);
+  // Real human minimum clearance: generous buffer over mountain ranges (Himalayas, Alps, Grand Canyon)
+  const mountainPadKm = !isSpaceBody && terrainElevKm > 1.8 ? 0.32 : 0;
   const minSafeAglKm = isSpaceBody
-    ? Math.max(3.0, body.radiusKm * 0.004)
-    : bot.profile.personality === 'canyon-runner'
-      ? 0.22
-      : 0.34;
+    ? Math.max(3.5, body.radiusKm * 0.0045)
+    : (bot.profile.personality === 'canyon-runner' ? 0.42 : 0.56) + mountainPadKm;
+
+  // 5-ray forward & flank TAWS terrain look-ahead (2.5s & 6.0s ahead + ±28° left/right flank slopes)
+  let aheadWorstSurfR = surfaceR;
+  let leftFlankSurfR = surfaceR;
+  let rightFlankSurfR = surfaceR;
+  if (!isSpaceBody && body.sampleSurfaceRadius) {
+    const sinCur = Math.sin(bot.headingRad);
+    const cosCur = Math.cos(bot.headingRad);
+    _vHorizFwd.copy(_vNorth).multiplyScalar(cosCur).addScaledVector(_vEast, sinCur).normalize();
+    _vHorizRight.crossVectors(_vHorizFwd, _vUp).normalize();
+    const spdU = Math.max(bot.speedMps, 140) * unitsPerMeter;
+
+    _vProbe.copy(bot.position).addScaledVector(_vHorizFwd, spdU * 2.5);
+    const sShort = sampleRadiusAt(_vProbe);
+    _vProbe.copy(bot.position).addScaledVector(_vHorizFwd, spdU * 6.0);
+    const sLong = sampleRadiusAt(_vProbe);
+    aheadWorstSurfR = Math.max(surfaceR, sShort, sLong);
+
+    // Flank feelers at t + 4.5s (±28°) so pilot banks smoothly toward the lower valley side!
+    _vProbe
+      .copy(bot.position)
+      .addScaledVector(_vHorizFwd, spdU * 4.0)
+      .addScaledVector(_vHorizRight, -spdU * 2.1);
+    leftFlankSurfR = sampleRadiusAt(_vProbe);
+    _vProbe
+      .copy(bot.position)
+      .addScaledVector(_vHorizFwd, spdU * 4.0)
+      .addScaledVector(_vHorizRight, spdU * 2.1);
+    rightFlankSurfR = sampleRadiusAt(_vProbe);
+  }
+  const predictedAglKm = Math.max(0, (distCenter - aheadWorstSurfR) * kmPerUnit);
 
   // Player awareness metrics
   let distPlayerM = Infinity;
@@ -523,8 +562,9 @@ export function stepBotFlightAI(bot: BotRuntimeState, ctx: BotAiStepContext): vo
           ? Math.sin(timeSec * 0.12 + bot.seed) * 0.45
           : Math.sin(timeSec * 0.22 + bot.seed) * (isSpaceBody ? Math.max(1.5, bot.anchorAltKm * 0.08) : 0.22);
 
-    const targetAltKm = Math.max(minSafeAglKm + 0.14, bot.anchorAltKm + altWaveKm);
-    latLonAltToWorld(body, targetLat, targetLon, targetAltKm, _vTarget);
+    const targetAglKm = Math.max(minSafeAglKm + 0.18, bot.anchorAltKm + altWaveKm);
+    // latLonAltToWorld already adds targetAglKm on top of sampleSurfaceRadius (true AGL above mountains!)
+    latLonAltToWorld(body, targetLat, targetLon, targetAglKm, _vTarget);
 
     if (bot.reaction === 'greet-wing-rock' && sameWorld && player) {
       _vLeadFwd.set(0, 0, -1).applyQuaternion(player.quaternion).normalize();
@@ -532,9 +572,9 @@ export function stepBotFlightAI(bot: BotRuntimeState, ctx: BotAiStepContext): vo
       const scaleGreet = isSpaceBody ? 4.5 : 1.0;
       _vTarget
         .copy(player.position)
-        .addScaledVector(_vLeadFwd, 110 * scaleGreet * unitsPerMeter)
-        .addScaledVector(_vLeadRight, bot.wingmanSide * 48 * scaleGreet * unitsPerMeter)
-        .addScaledVector(_vUp, 4 * scaleGreet * unitsPerMeter);
+        .addScaledVector(_vLeadFwd, 150 * scaleGreet * unitsPerMeter)
+        .addScaledVector(_vLeadRight, bot.wingmanSide * 62 * scaleGreet * unitsPerMeter)
+        .addScaledVector(_vUp, 12 * scaleGreet * unitsPerMeter);
       desiredSpeed = clamp(Math.max(player.speedMps * 1.02, 165), 140, isSpaceBody ? 7000 : 750);
     }
 
@@ -542,38 +582,85 @@ export function stepBotFlightAI(bot: BotRuntimeState, ctx: BotAiStepContext): vo
     _vTang.copy(_vToTarget).addScaledVector(_vUp, -_vToTarget.dot(_vUp));
     if (_vTang.lengthSq() > 1e-12) desiredHeading = Math.atan2(_vTang.dot(_vEast), _vTang.dot(_vNorth));
 
-    const altErrKm = targetAltKm - aglKm;
-    desiredPitch = clamp(altErrKm * (isSpaceBody ? 0.035 : 0.42), -24 * DEG, 28 * DEG);
-    desiredBank = clamp(wrapAngle(desiredHeading - bot.headingRad) * 1.55, -52 * DEG, 52 * DEG);
+    const altErrKm = targetAglKm - aglKm;
+    desiredPitch = clamp(altErrKm * (isSpaceBody ? 0.035 : 0.38), -18 * DEG, 24 * DEG);
+    desiredBank = clamp(wrapAngle(desiredHeading - bot.headingRad) * 1.35, -52 * DEG, 52 * DEG);
 
-    if (bot.reaction === 'admiring') desiredSpeed = bot.profile.cruiseSpeedMps * 0.9;
+    if (bot.reaction === 'admiring') desiredSpeed = bot.profile.cruiseSpeedMps * 0.92;
     else if (bot.profile.personality === 'high-alt-cruiser') desiredAbStage = 1;
   }
 
-  // Terrain-following pull-up guard (never clip into mountains or 3D skyscrapers!)
-  if (aglKm < minSafeAglKm * 1.45) {
-    const urgency = clamp((minSafeAglKm * 1.45 - aglKm) / Math.max(minSafeAglKm * 0.8, 0.08), 0, 1);
-    desiredPitch = Math.max(desiredPitch, (14 + urgency * 28) * DEG);
-    desiredBank *= 1 - urgency * 0.7;
-    if (urgency > 0.5) desiredAbStage = Math.max(desiredAbStage, 2) as 0 | 1 | 2 | 3;
+  // Predictive TAWS/GPWS Human Terrain Avoidance (aborts diving stunts, climbs early & banks toward lower valleys!)
+  const terrainTriggerAglKm = minSafeAglKm * 1.75;
+  const effectiveAglKm = Math.min(aglKm, predictedAglKm);
+  if (effectiveAglKm < terrainTriggerAglKm) {
+    const urgency = clamp((terrainTriggerAglKm - effectiveAglKm) / Math.max(minSafeAglKm * 0.95, 0.14), 0, 1);
+    // Abort any active stunt if terrain rises dangerously ahead so a pilot NEVER loops into a mountain
+    if (
+      (bot.reaction === 'stunt' || bot.reaction === 'stunt-showoff') &&
+      (urgency > 0.35 || bot.stuntKind === 'split-s' || bot.stuntKind === 'loop')
+    ) {
+      bot.stuntKind = 'none';
+      bot.stuntProgress = 0;
+      bot.reaction = 'patrol';
+      bot.reactionTimer = 0;
+      bot.stuntCooldown = 10;
+    }
+    desiredPitch = Math.max(desiredPitch, (14 + urgency * 20) * DEG);
+    // Bank smoothly toward whichever flank (left vs right) has lower terrain clearance
+    const flankDiffM = (rightFlankSurfR - leftFlankSurfR) * mpu;
+    if (Math.abs(flankDiffM) > 45 && urgency > 0.2) {
+      const steerSign = flankDiffM > 0 ? -1 : 1; // right is higher -> turn left (-1)
+      desiredHeading = wrapAngle(bot.headingRad + steerSign * (0.45 + urgency * 0.55));
+      desiredBank = clamp(steerSign * (28 + urgency * 24) * DEG, -54 * DEG, 54 * DEG);
+    } else {
+      desiredBank *= 1 - urgency * 0.72;
+    }
+    if (urgency > 0.35) {
+      desiredSpeed = Math.max(desiredSpeed, bot.profile.cruiseSpeedMps * 1.18);
+      desiredAbStage = Math.max(desiredAbStage, urgency > 0.65 ? 3 : 2) as 0 | 1 | 2 | 3;
+    }
+  }
+  // Never allow nose-down dive when near minimum safe AGL
+  if (aglKm < minSafeAglKm * 1.18) {
+    desiredPitch = Math.max(desiredPitch, 6 * DEG);
   }
 
   const prevHeading = bot.headingRad;
   const prevPitch = bot.pitchRad;
   const prevBank = bot.bankRad;
 
+  // Human-like physical turn inertia: smooth coordinated banking & realistic fighter angular rates!
   const headingRate =
     bot.reaction === 'evade-break' || bot.reaction === 'bot-duel-playful'
-      ? 3.6
-      : bot.reaction === 'form-up-wingman' || bot.reaction === 'bot-squad-fly'
-        ? 2.8
+      ? 2.4
+      : bot.reaction === 'form-up-wingman' || bot.reaction === 'bot-squad-fly' || bot.reaction === 'greet-wing-rock'
+        ? 2.1
         : bot.traits.boldness > 0.72
-          ? 2.2
-          : 1.5;
-  bot.headingRad = dampAngle(bot.headingRad, desiredHeading, headingRate, stepDt);
-  bot.pitchRad = damp(bot.pitchRad, desiredPitch, 2.4, stepDt);
-  bot.bankRad = damp(bot.bankRad, desiredBank, 3.0, stepDt);
-  bot.targetSpeedMps = desiredSpeed;
+          ? 1.35
+          : 0.95;
+  const nextHeading = dampAngle(bot.headingRad, desiredHeading, headingRate, stepDt);
+  const actualTurnRateRadS = wrapAngle(nextHeading - bot.headingRad) / Math.max(stepDt, 1e-4);
+  // Real coordinated aerodynamic bank angle: tan(phi) = V * omega / g, plus subtle human trim breathing
+  const maxBankRad =
+    bot.reaction === 'evade-break' || bot.reaction === 'bot-duel-playful' ? 74 * DEG : 58 * DEG;
+  const coordinatedBank = clamp(
+    Math.atan2(bot.speedMps * actualTurnRateRadS, GRAVITY_EARTH),
+    -maxBankRad,
+    maxBankRad,
+  );
+  const trimBreathRad = Math.sin(timeSec * 0.72 + bot.seed * 2.3) * 1.6 * DEG;
+  const humanBankTarget =
+    bot.reaction === 'form-up-wingman' || bot.reaction === 'bot-squad-fly'
+      ? THREE.MathUtils.lerp(coordinatedBank, desiredBank, 0.55) + trimBreathRad
+      : coordinatedBank + trimBreathRad;
+
+  bot.headingRad = nextHeading;
+  bot.pitchRad = damp(bot.pitchRad, desiredPitch, 1.85, stepDt);
+  bot.bankRad = damp(bot.bankRad, clamp(humanBankTarget, -maxBankRad, maxBankRad), 2.4, stepDt);
+  // Natural energy management: steep climb trims speed slightly, gentle dive builds speed
+  const climbEnergyBias = -Math.sin(bot.pitchRad) * 28;
+  bot.targetSpeedMps = Math.max(135, desiredSpeed + climbEnergyBias);
 
   // =========================================================================
   // 3. CHOREOGRAPHED STUNTS & WING-ROCK SALUTE OVERLAY
@@ -684,10 +771,13 @@ export function stepBotFlightAI(bot: BotRuntimeState, ctx: BotAiStepContext): vo
   bot.position.addScaledVector(bot.velocity, stepDt);
 
   const postDist = bot.position.distanceTo(body.center);
-  const hardFloorR = surfaceR + Math.max(0.14, minSafeAglKm * 0.72) / Math.max(kmPerUnit, 1e-9);
+  const postSurfR = Math.max(surfaceR, sampleRadiusAt(bot.position));
+  const hardFloorR = postSurfR + Math.max(0.28, minSafeAglKm * 0.76) / Math.max(kmPerUnit, 1e-9);
   if (postDist < hardFloorR) {
     _vUp.subVectors(bot.position, body.center).normalize();
     bot.position.copy(body.center).addScaledVector(_vUp, hardFloorR);
+    // Smoothly pitch nose up out of any emergency floor graze so the bot visibly climbs cleanly!
+    bot.pitchRad = Math.max(bot.pitchRad, 14 * DEG);
   }
 
   // =========================================================================

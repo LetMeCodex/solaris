@@ -1,4 +1,13 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import {
+  GRIPEN_ANCHORS,
+  GRIPEN_URL,
+  SU30_ANCHORS,
+  SU30_URL,
+  fetchCachedGlbBuffer,
+} from '../JetModel';
 import type { JetAirframeId } from '../JetTelemetry';
 import type { CanopyTintId, JetSkinId } from '../JetSkins';
 import type { BotRuntimeState } from './BotTypes';
@@ -7,6 +16,170 @@ const TRAIL_POINTS = 34;
 const TRAIL_SAMPLE_INTERVAL = 0.065;
 const MAX_VISIBLE_DISTANCE_M = 48_000;
 const MAX_SEGMENT_JUMP_M = 420;
+
+type RealGlbKind = 'su30' | 'gripen';
+
+interface BotGlbPart {
+  readonly geometry: THREE.BufferGeometry;
+  readonly matrix: THREE.Matrix4;
+  readonly role: 'hull' | 'rivet' | 'ordnance' | 'canopy' | 'detail';
+  readonly map: THREE.Texture | null;
+  readonly normalMap: THREE.Texture | null;
+}
+
+interface BotGlbTemplate {
+  readonly kind: RealGlbKind;
+  readonly parts: BotGlbPart[];
+  readonly nozzles: readonly THREE.Vector3[];
+  readonly wingtips: readonly [THREE.Vector3, THREE.Vector3];
+  readonly strobePos: THREE.Vector3;
+}
+
+const sharedGlbTemplates = new Map<RealGlbKind, BotGlbTemplate>();
+const pendingGlbTemplates = new Map<RealGlbKind, Promise<BotGlbTemplate | null>>();
+
+function targetGlbKindFor(airframe: JetAirframeId): RealGlbKind {
+  return airframe === 'su30' ? 'su30' : 'gripen';
+}
+
+/**
+ * Parse the real exterior `su30mkk.glb` or `gripen.glb` ONCE in the background, sharing its
+ * GPU BufferGeometries & textures across ALL AI bot slots with lightweight standard PBR
+ * materials (ZERO custom GLSL compile freeze, ZERO VRAM duplication, ZERO placeholders!).
+ */
+function loadSharedBotGlbTemplate(kind: RealGlbKind): Promise<BotGlbTemplate | null> {
+  const ready = sharedGlbTemplates.get(kind);
+  if (ready) return Promise.resolve(ready);
+  const existing = pendingGlbTemplates.get(kind);
+  if (existing) return existing;
+
+  const task = (async (): Promise<BotGlbTemplate | null> => {
+    if (typeof fetch !== 'function') return null;
+    try {
+      if (MeshoptDecoder && 'ready' in MeshoptDecoder && MeshoptDecoder.ready) {
+        await MeshoptDecoder.ready;
+      }
+      const baseUrl =
+        typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.BASE_URL === 'string'
+          ? import.meta.env.BASE_URL
+          : '/';
+      const relUrl = kind === 'su30' ? SU30_URL : GRIPEN_URL;
+      const fullUrl = `${baseUrl}${relUrl}`;
+      const buf = await fetchCachedGlbBuffer(fullUrl);
+      const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      const basePath = fullUrl.slice(0, fullUrl.lastIndexOf('/') + 1);
+      const gltf = await loader.parseAsync(buf, basePath);
+
+      const anchors = kind === 'su30' ? SU30_ANCHORS : GRIPEN_ANCHORS;
+      const scene = gltf.scene;
+      if (anchors.noseAlongPositiveZ) scene.rotation.y = Math.PI;
+      if (anchors.noseAlongPositiveX) scene.rotation.y = Math.PI / 2;
+      if (anchors.modelScale) scene.scale.setScalar(anchors.modelScale);
+      scene.updateMatrixWorld(true);
+
+      const hideMats = new Set(anchors.hideMaterials ?? []);
+      const skipSu30Interior = new Set([
+        'Object_3', 'Object_32', 'Object_33', 'Object_34', 'Object_35',
+        'Object_36', 'Object_37', 'Object_38', 'Object_39', 'Object_42',
+        'Object_43', 'Object_44',
+      ]);
+      const parts: BotGlbPart[] = [];
+
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.geometry) return;
+        const rawMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        const mat = rawMats[0] as THREE.MeshStandardMaterial | undefined;
+        const mName = mat?.name ?? '';
+        const oName = mesh.name ?? '';
+
+        for (const h of hideMats) {
+          if (mName.startsWith(h)) return;
+        }
+        if (kind === 'su30' && skipSu30Interior.has(oName)) return;
+        if (
+          kind === 'gripen' &&
+          /cockpit|interior|gauge|seat|sight|bullet|damaged|gunfire|flame/i.test(`${mName} ${oName}`)
+        ) {
+          return;
+        }
+
+        // Prune Gripen stray exported outlier triangles (e.g. Object_70 at y = -4.04 m) cleanly
+        const geo = mesh.geometry;
+        if (kind === 'gripen' && geo.index && geo.attributes.position) {
+          const pos = geo.attributes.position;
+          const idx = geo.index;
+          const v = new THREE.Vector3();
+          const m = mesh.matrixWorld;
+          let pruned = false;
+          for (let t = 0; t < idx.count; t += 3) {
+            let bad = false;
+            for (let k = 0; k < 3; k++) {
+              v.fromBufferAttribute(pos, idx.getX(t + k)).applyMatrix4(m);
+              if (v.y < -1.85 || v.y > 4.2 || v.z < -9.2 || v.z > 8.2 || Math.abs(v.x) > 6.5) {
+                bad = true;
+                break;
+              }
+            }
+            if (bad) {
+              const a = idx.getX(t);
+              idx.setX(t + 1, a);
+              idx.setX(t + 2, a);
+              pruned = true;
+            }
+          }
+          if (pruned) idx.needsUpdate = true;
+        }
+
+        let role: BotGlbPart['role'] = 'detail';
+        if (mName.startsWith(anchors.canopyMaterial) || /glass|canopy/i.test(mName)) {
+          role = 'canopy';
+        } else if (mName.startsWith('a04b')) {
+          role = 'rivet';
+        } else if (
+          mName.startsWith('0c5b') ||
+          mName.startsWith('1718') ||
+          mName.startsWith('saab_jas39a_aircraft')
+        ) {
+          role = 'hull';
+        } else if (mName.startsWith('fada9c87') || /bol_|lau_|litening|lavett/i.test(mName)) {
+          role = 'ordnance';
+        }
+
+        const map = mat?.map ?? null;
+        const normalMap = mat?.normalMap ?? null;
+        if (map) map.anisotropy = 4;
+        if (normalMap) normalMap.anisotropy = 4;
+
+        parts.push({
+          geometry: geo,
+          matrix: mesh.matrixWorld.clone(),
+          role,
+          map,
+          normalMap,
+        });
+      });
+
+      if (parts.length === 0) return null;
+      const tpl: BotGlbTemplate = {
+        kind,
+        parts,
+        nozzles: anchors.nozzles.map((n) => n.clone()),
+        wingtips: [anchors.wingtips[0].clone(), anchors.wingtips[1].clone()],
+        strobePos: (anchors.finTips[0] ?? new THREE.Vector3(0, 3.0, 5.2)).clone(),
+      };
+      sharedGlbTemplates.set(kind, tpl);
+      return tpl;
+    } catch (err) {
+      console.warn(`[BotAircraftPool] Real ${kind} GLB template skipped:`, err);
+      return null;
+    }
+  })();
+
+  pendingGlbTemplates.set(kind, task);
+  return task;
+}
 
 interface SkinVisualPalette {
   hullHex: number;
@@ -104,17 +277,25 @@ interface ContrailRibbon {
 
 interface ProceduralAirframeRig {
   readonly group: THREE.Group;
+  readonly procGroup: THREE.Group;
+  readonly glbGroup: THREE.Group;
   readonly hullMat: THREE.MeshStandardMaterial;
   readonly secondaryMat: THREE.MeshStandardMaterial;
   readonly accentMat: THREE.MeshStandardMaterial;
   readonly canopyMat: THREE.MeshStandardMaterial;
   readonly flameMats: THREE.MeshBasicMaterial[];
   readonly flameMeshes: THREE.Mesh[];
+  readonly leftNav: THREE.Sprite;
+  readonly rightNav: THREE.Sprite;
   readonly leftNavMat: THREE.SpriteMaterial;
   readonly rightNavMat: THREE.SpriteMaterial;
   readonly strobeMat: THREE.SpriteMaterial;
   readonly strobeSprite: THREE.Sprite;
   readonly wingtips: [THREE.Vector3, THREE.Vector3];
+  readonly glbHullMats: THREE.MeshStandardMaterial[];
+  readonly glbDetailMats: THREE.MeshStandardMaterial[];
+  readonly glbCanopyMats: THREE.MeshStandardMaterial[];
+  hasRealGlb: boolean;
 }
 
 interface BotVisualSlot {
@@ -130,11 +311,18 @@ interface BotVisualSlot {
   lastTrailTime: number;
 }
 
-let sharedBeaconTex: THREE.CanvasTexture | null = null;
-let sharedRibbonTex: THREE.CanvasTexture | null = null;
+let sharedBeaconTex: THREE.Texture | null = null;
+let sharedRibbonTex: THREE.Texture | null = null;
 
-function getBeaconTexture(): THREE.CanvasTexture {
+function getBeaconTexture(): THREE.Texture {
   if (sharedBeaconTex) return sharedBeaconTex;
+  if (typeof document === 'undefined') {
+    const data = new Uint8Array([255, 255, 255, 255]);
+    const tex = new THREE.DataTexture(data, 1, 1);
+    tex.needsUpdate = true;
+    sharedBeaconTex = tex;
+    return tex;
+  }
   const c = document.createElement('canvas');
   c.width = c.height = 128;
   const ctx = c.getContext('2d');
@@ -154,8 +342,15 @@ function getBeaconTexture(): THREE.CanvasTexture {
 }
 
 /** Soft cross-section Gaussian vapor texture so contrails never look like flat rectangular planks. */
-function getRibbonTexture(): THREE.CanvasTexture {
+function getRibbonTexture(): THREE.Texture {
   if (sharedRibbonTex) return sharedRibbonTex;
+  if (typeof document === 'undefined') {
+    const data = new Uint8Array([255, 255, 255, 255]);
+    const tex = new THREE.DataTexture(data, 1, 1);
+    tex.needsUpdate = true;
+    sharedRibbonTex = tex;
+    return tex;
+  }
   const c = document.createElement('canvas');
   c.width = 16;
   c.height = 64;
@@ -339,6 +534,10 @@ function getAirframeGeoKit(airframe: JetAirframeId): AirframeGeoKit {
 function createProceduralAirframeRig(airframe: JetAirframeId): ProceduralAirframeRig {
   const kit = getAirframeGeoKit(airframe);
   const group = new THREE.Group();
+  const procGroup = new THREE.Group();
+  const glbGroup = new THREE.Group();
+  glbGroup.visible = false;
+  group.add(procGroup, glbGroup);
 
   // Lightweight standard PBR materials (zero custom GLSL compilation stutter, full IBL + sunlight!)
   const hullMat = new THREE.MeshStandardMaterial({
@@ -376,7 +575,7 @@ function createProceduralAirframeRig(airframe: JetAirframeId): ProceduralAirfram
     const m = new THREE.Mesh(geo, mat);
     m.castShadow = false;
     m.receiveShadow = false;
-    group.add(m);
+    procGroup.add(m);
     return m;
   };
 
@@ -469,18 +668,116 @@ function createProceduralAirframeRig(airframe: JetAirframeId): ProceduralAirfram
 
   return {
     group,
+    procGroup,
+    glbGroup,
     hullMat,
     secondaryMat,
     accentMat,
     canopyMat,
     flameMats,
     flameMeshes,
+    leftNav,
+    rightNav,
     leftNavMat,
     rightNavMat,
     strobeMat,
     strobeSprite,
-    wingtips: kit.wingtips,
+    wingtips: [kit.wingtips[0].clone(), kit.wingtips[1].clone()],
+    glbHullMats: [],
+    glbDetailMats: [],
+    glbCanopyMats: [],
+    hasRealGlb: false,
   };
+}
+
+/** Upgrade a bot slot seamlessly from fallback silhouette to the REAL sculpted GLB fighter jet! */
+function upgradeSlotWithRealGlb(slot: BotVisualSlot, tpl: BotGlbTemplate): void {
+  const rig = slot.rig;
+  if (rig.hasRealGlb) return;
+
+  const hullMatByKey = new Map<string, THREE.MeshStandardMaterial>();
+  const detailMatByKey = new Map<string, THREE.MeshStandardMaterial>();
+  const canopyMat = new THREE.MeshStandardMaterial({
+    color: 0x22364d,
+    roughness: 0.08,
+    metalness: 0.88,
+    transparent: true,
+    opacity: 0.72,
+    envMapIntensity: 1.5,
+  });
+  rig.glbCanopyMats.push(canopyMat);
+
+  for (const part of tpl.parts) {
+    let mat: THREE.MeshStandardMaterial;
+    if (part.role === 'canopy') {
+      mat = canopyMat;
+    } else if (part.role === 'hull' || part.role === 'rivet') {
+      const key = `${part.role}_${part.map?.uuid ?? 'none'}_${part.normalMap?.uuid ?? 'none'}`;
+      let cached = hullMatByKey.get(key);
+      if (!cached) {
+        cached = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: part.map,
+          normalMap: part.normalMap,
+          roughness: part.role === 'rivet' ? 0.44 : 0.36,
+          metalness: part.role === 'rivet' ? 0.35 : 0.48,
+          transparent: part.role === 'rivet',
+          opacity: part.role === 'rivet' ? 0.85 : 1.0,
+          depthWrite: part.role !== 'rivet',
+          envMapIntensity: 1.15,
+        });
+        hullMatByKey.set(key, cached);
+        rig.glbHullMats.push(cached);
+      }
+      mat = cached;
+    } else {
+      const key = `${part.role}_${part.map?.uuid ?? 'none'}`;
+      let cached = detailMatByKey.get(key);
+      if (!cached) {
+        cached = new THREE.MeshStandardMaterial({
+          color: part.role === 'ordnance' ? 0xd2d6dc : 0x8c96a4,
+          map: part.map,
+          roughness: 0.48,
+          metalness: 0.42,
+          envMapIntensity: 0.9,
+        });
+        detailMatByKey.set(key, cached);
+        rig.glbDetailMats.push(cached);
+      }
+      mat = cached;
+    }
+
+    const mesh = new THREE.Mesh(part.geometry, mat);
+    mesh.applyMatrix4(part.matrix);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    rig.glbGroup.add(mesh);
+  }
+
+  // Align wingtip nav lights, contrail emitters, dorsal strobe, and afterburner flames to exact real GLB anchors!
+  rig.wingtips[0].copy(tpl.wingtips[0]);
+  rig.wingtips[1].copy(tpl.wingtips[1]);
+  rig.leftNav.position.copy(tpl.wingtips[0]);
+  rig.rightNav.position.copy(tpl.wingtips[1]);
+  rig.strobeSprite.position.copy(tpl.strobePos);
+
+  for (let i = 0; i < rig.flameMeshes.length; i++) {
+    const noz = tpl.nozzles[i];
+    if (noz) {
+      rig.flameMeshes[i].position.set(noz.x, noz.y, noz.z + 0.35);
+      rig.flameMeshes[i].visible = true;
+    } else {
+      rig.flameMeshes[i].visible = false;
+    }
+  }
+
+  rig.procGroup.visible = false;
+  rig.glbGroup.visible = true;
+  rig.hasRealGlb = true;
+  if (slot.activeSkin && slot.activeCanopy) {
+    applyPaletteToRig(rig, slot.activeSkin, slot.activeCanopy);
+  }
 }
 
 function applyPaletteToRig(rig: ProceduralAirframeRig, skinId: JetSkinId, canopyTint: CanopyTintId): void {
@@ -492,7 +789,33 @@ function applyPaletteToRig(rig: ProceduralAirframeRig, skinId: JetSkinId, canopy
   rig.accentMat.color.setHex(pal.accentHex);
   rig.accentMat.emissive.setHex(pal.emissiveHex);
   rig.accentMat.emissiveIntensity = pal.emissiveIntensity;
-  rig.canopyMat.color.setHex(canopyTint === 'gold' ? 0xc89a36 : canopyTint === 'smoked' ? 0x161c28 : 0x3b5878);
+  const canopyHex = canopyTint === 'gold' ? 0xd8a638 : canopyTint === 'smoked' ? 0x161e2a : 0x3b5878;
+  rig.canopyMat.color.setHex(canopyHex);
+
+  // Apply crisp photorealistic aerospace livery tones to real GLB hull materials (natural sunlight PBR, zero plastic glow!)
+  const glbTint =
+    skinId === 'stock'
+      ? 0xf5f8fc
+      : skinId === 'myth_sovereign'
+        ? 0xeeeaf8
+        : skinId === 'flame_phantom'
+          ? 0x525d70
+          : skinId === 'plasma_ion'
+            ? 0x4c7eb8
+            : skinId === 'nebula_prism'
+              ? 0x9b74d4
+              : 0x54a890;
+  const glbEmissiveIntensity = skinId === 'stock' ? 0.0 : 0.035;
+  for (const hm of rig.glbHullMats) {
+    hm.color.setHex(glbTint);
+    hm.roughness = pal.roughness;
+    hm.metalness = Math.min(0.65, pal.metalness);
+    hm.emissive.setHex(pal.emissiveHex);
+    hm.emissiveIntensity = glbEmissiveIntensity;
+  }
+  for (const cm of rig.glbCanopyMats) {
+    cm.color.setHex(canopyHex);
+  }
   for (const fm of rig.flameMats) {
     fm.color.setHex(pal.flameOuterHex);
   }
@@ -584,9 +907,12 @@ export class BotAircraftPool {
   public readonly root = new THREE.Group();
   private readonly slots: BotVisualSlot[] = [];
   private readonly trailGroup = new THREE.Group();
+  private readonly loadExternalGlbs: boolean;
+  private glbLoadsStarted = false;
+  private disposed = false;
 
-  constructor(loadExternalGlbs = false) {
-    void loadExternalGlbs;
+  constructor(loadExternalGlbs = typeof window !== 'undefined') {
+    this.loadExternalGlbs = loadExternalGlbs;
     this.root.name = 'solaris-bot-traffic-pool';
     this.root.add(this.trailGroup);
 
@@ -629,9 +955,36 @@ export class BotAircraftPool {
     }
   }
 
-  /** No-op retained for interface compatibility: procedural fleet is 100% ready on frame 0 with zero stalls! */
+  /**
+   * Kick off staggered non-blocking background loads for real `su30mkk.glb` and `gripen.glb`
+   * exterior templates (reuses `fetchCachedGlbBuffer`, ZERO extra VRAM or post-ENGAGE freeze!).
+   */
   public startAirframeLoads(): void {
-    // Intentionally empty — zero GLB downloads or post-ENGAGE shader compile hitches!
+    if (!this.loadExternalGlbs || this.glbLoadsStarted || this.disposed) return;
+    this.glbLoadsStarted = true;
+    const schedule = (fn: () => void, delayMs: number): void => {
+      if (typeof setTimeout === 'function') {
+        setTimeout(() => {
+          if (!this.disposed) fn();
+        }, delayMs);
+      } else {
+        fn();
+      }
+    };
+    schedule(() => {
+      void loadSharedBotGlbTemplate('su30');
+    }, 350);
+    schedule(() => {
+      void loadSharedBotGlbTemplate('gripen');
+    }, 1150);
+  }
+
+  public get realGlbSlotCount(): number {
+    let n = 0;
+    for (const s of this.slots) {
+      if (s.rig.hasRealGlb) n++;
+    }
+    return n;
   }
 
   public resetTrails(): void {
@@ -710,8 +1063,17 @@ export class BotAircraftPool {
     }
 
     let renderedCount = 0;
+    let upgradedThisFrame = false;
 
     for (const slot of this.slots) {
+      // Smoothly upgrade at most 1 bot slot per frame onto the real sculpted GLB once loaded (< 0.5 ms/frame!)
+      if (!upgradedThisFrame && !slot.rig.hasRealGlb && this.loadExternalGlbs) {
+        const tpl = sharedGlbTemplates.get(targetGlbKindFor(slot.airframe));
+        if (tpl) {
+          upgradeSlotWithRealGlb(slot, tpl);
+          upgradedThisFrame = true;
+        }
+      }
       const bot = assignments.get(slot);
       if (!bot) {
         slot.container.visible = false;
@@ -757,9 +1119,11 @@ export class BotAircraftPool {
       const flicker = 0.88 + 0.12 * Math.sin(timeSec * 38.0 + bot.seed * 7.0);
       const flameLen = (0.35 + bot.throttle * 0.45 + bot.abStage * 0.48) * flicker;
       const flameVis = bot.throttle > 0.35 || bot.abStage > 0;
+      const activeNozzleCount =
+        slot.rig.hasRealGlb && targetGlbKindFor(slot.airframe) === 'gripen' ? 1 : slot.rig.flameMeshes.length;
       for (let f = 0; f < slot.rig.flameMeshes.length; f++) {
         const fm = slot.rig.flameMeshes[f];
-        fm.visible = flameVis;
+        fm.visible = flameVis && f < activeNozzleCount;
         fm.scale.set(0.75 + bot.abStage * 0.14, 0.75 + bot.abStage * 0.14, flameLen);
         slot.rig.flameMats[f].opacity = THREE.MathUtils.clamp(0.32 + bot.abStage * 0.22, 0.2, 0.92);
       }
@@ -894,11 +1258,15 @@ export class BotAircraftPool {
   }
 
   public dispose(): void {
+    this.disposed = true;
     for (const slot of this.slots) {
       slot.rig.hullMat.dispose();
       slot.rig.secondaryMat.dispose();
       slot.rig.accentMat.dispose();
       slot.rig.canopyMat.dispose();
+      for (const m of slot.rig.glbHullMats) m.dispose();
+      for (const m of slot.rig.glbDetailMats) m.dispose();
+      for (const m of slot.rig.glbCanopyMats) m.dispose();
       slot.rig.leftNavMat.dispose();
       slot.rig.rightNavMat.dispose();
       slot.rig.strobeMat.dispose();

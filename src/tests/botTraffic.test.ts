@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { createJetSurfaceState } from '../flight/JetTelemetry';
 import {
   BOT_ROSTER,
+  BotTrafficManager,
   WorldBlackboard,
   buildPersonaTraits,
   computePlanetEnuFrame,
@@ -422,5 +423,91 @@ describe('Living Earth & Solar-System Emergent IAUS AI Bot System', () => {
     expect(Number.isFinite(bot.position.x)).toBe(true);
     expect(bot.position.distanceTo(mars.center)).toBeGreaterThan(mars.radius);
     expect(bot.speedMps).toBeGreaterThan(300);
+  });
+
+  it('climbs cleanly over 8.8 km Everest ridges via 5-ray TAWS look-ahead and never crashes into mountains', () => {
+    const earth = makeEarthBody();
+    const kmPerUnit = earth.radiusKm / earth.radius;
+    const everestBody: BotWorldBody = {
+      ...earth,
+      // Simulate an 8.85 km Everest massif rising right across the flight path
+      sampleSurfaceRadius: () => earth.radius + 8.85 / kmPerUnit,
+    };
+    const mpu = kmPerUnit * 1000;
+    const bb = new WorldBlackboard();
+    const bot = makeBot(0);
+    // Start only 400 m AGL above the 8.85 km Everest peak with a steep dive & split-s!
+    latLonAltToWorld(everestBody, 27.98, 86.92, 0.40, bot.position);
+    bot.anchorAltKm = 1.2; // true AGL above peak (NOT sea level MSL!)
+    bot.pitchRad = -0.35;
+    bot.reaction = 'stunt';
+    bot.stuntKind = 'split-s';
+    bot.stuntDuration = 4.0;
+    bot.initialized = true;
+
+    const minAllowedR = earth.radius + (8.85 + 0.25) / kmPerUnit;
+    for (let i = 0; i < 180; i++) {
+      stepBotFlightAI(bot, {
+        dt: 1 / 60,
+        timeSec: 1 + i / 60,
+        body: everestBody,
+        player: null,
+        world: makeDefaultWorld({ landmarkName: 'Mount Everest' }),
+        nearbyBots: [bot],
+        blackboard: bb,
+        mpu,
+        activeWingmen: 0,
+      });
+      // Must NEVER clip into or vanish beneath the 8.85 km Everest summit!
+      expect(bot.position.distanceTo(everestBody.center)).toBeGreaterThanOrEqual(minAllowedR);
+    }
+    // Predictive TAWS aborted the diving split-s and climbed smoothly above the ridge!
+    expect(bot.stuntKind).toBe('none');
+    const finalAglKm = (bot.position.distanceTo(everestBody.center) - (earth.radius + 8.85 / kmPerUnit)) * kmPerUnit;
+    expect(finalAglKm).toBeGreaterThan(0.65);
+  });
+
+  it('does not mass-teleport bots mid-flight after 15 km of travel (only recycles far-away solo bots past horizon)', () => {
+    const earth = makeEarthBody();
+    const mgr = new BotTrafficManager({ loadExternalGlbs: false });
+    const bodies = new Map<string, BotWorldBody>([['Earth', earth]]);
+    const player = makePlayerOn(earth, 36.1, -112.1, 1.5);
+    const camPos = player.position.clone();
+    const project = () => ({ x: 640, y: 360, on: true, angle: 0 });
+
+    mgr.update({
+      dt: 1 / 60,
+      timeSec: 0.1,
+      bodiesByName: bodies,
+      nearestBody: earth,
+      player,
+      world: makeDefaultWorld(),
+      cameraWorldPos: camPos,
+      projectDir: project,
+      ambientDarkness: 0,
+      worldTintHex: 0xffffff,
+    });
+
+    const viper = mgr.bots.find((b) => b.profile.id === 'local-viper')!;
+    const posBefore = viper.position.clone();
+    // Advance player 18 km (old buggy 14 km threshold used to mass-teleport all 6 bots in front of the player!)
+    const playerMoved = makePlayerOn(earth, 36.26, -112.1, 1.5);
+    mgr.update({
+      dt: 1 / 60,
+      timeSec: 0.2,
+      bodiesByName: bodies,
+      nearestBody: earth,
+      player: playerMoved,
+      world: makeDefaultWorld(),
+      cameraWorldPos: playerMoved.position,
+      projectDir: project,
+      ambientDarkness: 0,
+      worldTintHex: 0xffffff,
+    });
+
+    const mpu = (earth.radiusKm * 1000) / earth.radius;
+    // Viper must NOT teleport 18 km to snap in front of the player!
+    expect(viper.position.distanceTo(posBefore) * mpu).toBeLessThan(150);
+    mgr.dispose();
   });
 });

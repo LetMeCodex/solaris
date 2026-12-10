@@ -162,9 +162,18 @@ uniform float uShadowIntensity;
 uniform float uShadowCascadeBlend;
 uniform vec4 uShadowSplits;
 uniform vec3 uShadowSunDir;
-uniform sampler2D uShadowMap0;
-uniform sampler2D uShadowMap1;
-uniform sampler2D uShadowMap2;
+#if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS >= 3
+  #define SOLARIS_SM0 directionalShadowMap[ 0 ]
+  #define SOLARIS_SM1 directionalShadowMap[ 1 ]
+  #define SOLARIS_SM2 directionalShadowMap[ 2 ]
+#else
+  uniform sampler2D uShadowMap0;
+  uniform sampler2D uShadowMap1;
+  uniform sampler2D uShadowMap2;
+  #define SOLARIS_SM0 uShadowMap0
+  #define SOLARIS_SM1 uShadowMap1
+  #define SOLARIS_SM2 uShadowMap2
+#endif
 uniform mat4 uShadowMatrix0;
 uniform mat4 uShadowMatrix1;
 uniform mat4 uShadowMatrix2;
@@ -322,27 +331,27 @@ float solarisSampleCSM(vec3 worldPos, vec3 worldNormal, float viewDepth) {
 
   if (viewDepth < s0) {
     vis = solarisSampleCascade0VogelPCSS(
-      uShadowMap0, uShadowMatrix0, uShadowParams0, uShadowPcssRadii.x, uShadowPcssRadii.w, worldPos, worldNormal, sunDir
+      SOLARIS_SM0, uShadowMatrix0, uShadowParams0, uShadowPcssRadii.x, uShadowPcssRadii.w, worldPos, worldNormal, sunDir
     );
     if (viewDepth > c0BlendStart) {
       float v1 = solarisSampleCascadeVogelPCF5(
-        uShadowMap1, uShadowMatrix1, uShadowParams1, uShadowPcssRadii.y, worldPos, worldNormal, sunDir
+        SOLARIS_SM1, uShadowMatrix1, uShadowParams1, uShadowPcssRadii.y, worldPos, worldNormal, sunDir
       );
       vis = mix(vis, v1, smoothstep(c0BlendStart, s0, viewDepth));
     }
   } else if (viewDepth < s1) {
     vis = solarisSampleCascadeVogelPCF5(
-      uShadowMap1, uShadowMatrix1, uShadowParams1, uShadowPcssRadii.y, worldPos, worldNormal, sunDir
+      SOLARIS_SM1, uShadowMatrix1, uShadowParams1, uShadowPcssRadii.y, worldPos, worldNormal, sunDir
     );
     if (viewDepth > c1BlendStart) {
       float v2 = solarisSampleCascadeVogelPCF5(
-        uShadowMap2, uShadowMatrix2, uShadowParams2, uShadowPcssRadii.z, worldPos, worldNormal, sunDir
+        SOLARIS_SM2, uShadowMatrix2, uShadowParams2, uShadowPcssRadii.z, worldPos, worldNormal, sunDir
       );
       vis = mix(vis, v2, smoothstep(c1BlendStart, s1, viewDepth));
     }
   } else if (viewDepth < s2) {
     float v2 = solarisSampleCascadeVogelPCF5(
-      uShadowMap2, uShadowMatrix2, uShadowParams2, uShadowPcssRadii.z, worldPos, worldNormal, sunDir
+      SOLARIS_SM2, uShadowMatrix2, uShadowParams2, uShadowPcssRadii.z, worldPos, worldNormal, sunDir
     );
     vis = mix(v2, 1.0, smoothstep(s2 * 0.85, s2, viewDepth));
   }

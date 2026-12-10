@@ -179,7 +179,7 @@ let sharedPanelTextures: { color: THREE.CanvasTexture; rough: THREE.CanvasTextur
 /** Shared GLB ArrayBuffer download cache so AI traffic jets reuse the exact downloaded SU-30 / Gripen binary without refetching. */
 const sharedGlbBufferCache = new Map<string, Promise<ArrayBuffer>>();
 
-function fetchCachedGlbBuffer(url: string): Promise<ArrayBuffer> {
+export function fetchCachedGlbBuffer(url: string): Promise<ArrayBuffer> {
   const cached = sharedGlbBufferCache.get(url);
   if (cached) return cached;
   const pending = fetch(url, { priority: 'high' } as RequestInit)
@@ -3583,6 +3583,17 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       this.canopyFrame = null;
     }
     this.loadedExtras.clear();
+    // Prune carved GLB nozzles / iris petals / turbine cores from tvcAnchors so airframe hot-swaps never leave stale geometry
+    for (let i = 0; i < this.tvcAnchors.length; i++) {
+      const anchor = this.tvcAnchors[i];
+      const keep = new Set<THREE.Object3D>();
+      if (this.plumes[i]) keep.add(this.plumes[i]);
+      if (this.nozzleFaces[i]) keep.add(this.nozzleFaces[i]);
+      for (const ch of [...anchor.children]) {
+        if (keep.has(ch) || ch.name.startsWith('kestrel_')) continue;
+        anchor.remove(ch);
+      }
+    }
     this.crew.clear();
     this.crewHead = null;
     this.insideMeshes = [];
@@ -3719,6 +3730,15 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
           this.addInsideClip(sm, boxes);
         }
         if (hullPrefixes.some((p) => sm.name.startsWith(p))) {
+          // Strip Sketchfab duplicate emissive/AO map bindings (`emissiveMap === map`, `aoMap === roughnessMap`)
+          // so combined GLB + Skin + Micro-PBR + CSM shaders stay strictly <= 13/16 texture units on ANGLE D3D11!
+          if (sm.emissiveMap && sm.emissiveMap === sm.map) {
+            sm.emissiveMap = null;
+            sm.emissive?.setScalar(0);
+          }
+          if (sm.aoMap && sm.aoMap === sm.roughnessMap) {
+            sm.aoMap = null;
+          }
           this.patchHullSkinMaterial(sm as THREE.MeshPhysicalMaterial, sm.name.startsWith('a04b'));
         }
         if (sm.name.startsWith(anchors.canopyMaterial)) {

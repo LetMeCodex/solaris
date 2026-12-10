@@ -3833,10 +3833,23 @@ export class JetController {
             sampleSurfaceRadius:
               b.name === 'Earth'
                 ? (wp: THREE.Vector3) => {
-                    // Only sample detailed z=13 DEM for bots within 22 km of player; farther bots use exact analytic oblate ellipsoid radius!
-                    const maxUnits = 22 / Math.max(bodyRef.radiusKm / Math.max(bodyRef.radius, 1e-6), 1e-6);
-                    if (wp.distanceToSquared(this.flight.position) <= maxUnits * maxUnits) {
-                      return this.surfaceSample(bodyRef, wp, false).surfR;
+                    // Sample detailed z=13 DEM + conservative local mountain floor for bots within 24 km of player
+                    // so bots flying over Himalayas/Everest/Grand Canyon NEVER dive into un-decoded DEM tiles!
+                    const kmPerUnitBot = Math.max(bodyRef.radiusKm / Math.max(bodyRef.radius, 1e-6), 1e-6);
+                    const maxUnits = 24 / kmPerUnitBot;
+                    const distSq = wp.distanceToSquared(this.flight.position);
+                    if (distSq <= maxUnits * maxUnits) {
+                      const samp = this.surfaceSample(bodyRef, wp, false);
+                      const fallbackKm = Math.max(
+                        this.localGroundKm,
+                        (this.telemetry.terrainElevationM || 0) / 1000,
+                      );
+                      if (samp.elevKm < 0.05 && fallbackKm > 0.35) {
+                        const distKm = Math.sqrt(distSq) * kmPerUnitBot;
+                        const decay = THREE.MathUtils.clamp(1 - distKm / 24, 0.35, 1.0);
+                        return samp.ellipR + (fallbackKm * decay) / kmPerUnitBot;
+                      }
+                      return samp.surfR;
                     }
                     const mesh = bodyRef.bundle.surfaceMesh;
                     const ps = mesh.scale.x > 0 ? mesh.scale.y / mesh.scale.x : 1;
