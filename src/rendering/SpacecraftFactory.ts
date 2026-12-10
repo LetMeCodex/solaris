@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { assetUrl } from '../utils/assetUrl';
 import {
   NASA_EXTRA_ASSETS,
   NasaSpacecraftEntry,
@@ -181,8 +183,10 @@ export class GltfModelBank {
     this.ktx2Loader = ktx2;
 
     const loader = new GLTFLoader(manager);
+    loader.setCrossOrigin('anonymous');
     loader.setDRACOLoader(draco);
     loader.setKTX2Loader(ktx2);
+    loader.setMeshoptDecoder(MeshoptDecoder);
     this.gltfLoader = loader;
   }
 
@@ -245,14 +249,23 @@ export class GltfModelBank {
     const existing = this.cache.get(key);
     if (existing) return existing;
 
-    const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
-    const url = `${base}nasa/models/${resolvedPath}`;
+    const url = assetUrl(`nasa/models/${resolvedPath}`);
 
     const promise = new Promise<NormalizedGltfAsset | null>((resolve) => {
       const run = () => {
         if (!this.gltfLoader) {
+          const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
           this.loadingManager ??= new THREE.LoadingManager();
-          this.gltfLoader = new GLTFLoader(this.loadingManager);
+          if (!this.dracoLoader) {
+            const draco = new DRACOLoader(this.loadingManager);
+            draco.setDecoderPath(`${base}draco/`);
+            this.dracoLoader = draco;
+          }
+          const loader = new GLTFLoader(this.loadingManager);
+          loader.setCrossOrigin('anonymous');
+          loader.setDRACOLoader(this.dracoLoader);
+          loader.setMeshoptDecoder(MeshoptDecoder);
+          this.gltfLoader = loader;
         }
         this.gltfLoader
           .loadAsync(url)

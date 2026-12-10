@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * Shared pieces for the report's 3D figures: one texture cache, real planet maps (the same 2k maps
@@ -6,14 +7,14 @@ import * as THREE from 'three';
  * stage that sizes itself to its canvas and only draws while it is on screen.
  */
 
-const base = import.meta.env.BASE_URL;
 const loader = new THREE.TextureLoader();
+loader.setCrossOrigin('anonymous');
 const cache = new Map<string, THREE.Texture>();
 
 export function tex(file: string, srgb = true): THREE.Texture {
   let t = cache.get(file);
   if (!t) {
-    t = loader.load(`${base}textures/${file}`);
+    t = loader.load(assetUrl(`textures/${file}`));
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 4;
     cache.set(file, t);

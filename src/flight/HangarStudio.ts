@@ -4,6 +4,7 @@ import { AIR } from '../rendering/AirProfiles';
 import { enhanceJetMaterials, type JetMaterialEnhancer } from '../rendering/JetMaterials';
 import { perf } from '../rendering/Performance';
 import { ShadowRig, VOGEL_PCSS_SHADOW_GLSL } from '../rendering/ShadowRig';
+import { assetUrl } from '../utils/assetUrl';
 import {
   AIRFRAMES,
   AIRFRAME_KEY,
@@ -848,7 +849,7 @@ export class HangarStudio {
     model.setCanopyTint(this.state.canopyTint);
     model.setHoloAuraEnabled(this.state.holoAura);
 
-    const url = import.meta.env.BASE_URL + AIRFRAMES[id].url;
+    const url = assetUrl(AIRFRAMES[id].url);
     try {
       await model.loadAirframe(url, anchors);
     } catch (err) {

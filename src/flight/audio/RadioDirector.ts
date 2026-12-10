@@ -1,4 +1,5 @@
 import type { RadioSpeaker } from './RadioChain';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * Who says what on the radio, and when: the flight's director.
@@ -61,7 +62,6 @@ export interface RadioOutput {
   muted(): boolean;
 }
 
-const BASE = `${import.meta.env.BASE_URL || '/'}voice/radio/`;
 const HEARD_KEY = 'solaris.radio.heard';
 const LABEL: Record<RadioSpeaker, string> = { pilot: 'ONE-ONE', wing: 'TWO', control: 'CONTROL', mission: 'SOLARIS CONTROL' };
 
@@ -152,7 +152,7 @@ export class RadioDirector {
     } catch {
       this.heard = {};
     }
-    void fetch(`${BASE}manifest.json`)
+    void fetch(assetUrl('voice/radio/manifest.json'))
       .then((r) => (r.ok ? r.json() : {}))
       .then((m: Record<string, RadioLine>) => {
         this.lines = m;
@@ -177,7 +177,7 @@ export class RadioDirector {
   private buffer(id: string): Promise<AudioBuffer | null> {
     let p = this.buffers.get(id);
     if (!p) {
-      p = fetch(BASE + this.lines[id].file)
+      p = fetch(assetUrl(`voice/radio/${this.lines[id].file}`))
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
         .then((d) => this.out.decode(d))
         .catch(() => null);

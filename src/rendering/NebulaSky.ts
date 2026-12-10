@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { FastTextureLoader } from './FastTextureLoader';
 import { CoordinateFrames } from '../astronomy/CoordinateFrames';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * Nebulae on the celestial sphere: three real photographs (Hubble's Mystic Mountain, Webb's Cosmic
@@ -84,8 +85,6 @@ export function nebulaBasis(dir: THREE.Vector3, rollDeg: number): { e: THREE.Vec
     n: up.clone().multiplyScalar(Math.cos(roll)).addScaledVector(right, -Math.sin(roll)),
   };
 }
-
-const BASE = `${import.meta.env.BASE_URL || '/'}textures/nebulae/`;
 
 const vertexShader = /* glsl */ `
   uniform vec3 uDrift;
@@ -218,11 +217,12 @@ export class NebulaSky {
     const phone = window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) < 820;
     const lite = phone || maxTex < 4096 || mem <= 4;
     const loader = new FastTextureLoader();
-    void fetch(`${BASE}nebulae.json`)
+    loader.setCrossOrigin('anonymous');
+    void fetch(assetUrl('textures/nebulae/nebulae.json'))
       .then((r) => r.json() as Promise<Record<string, number>>)
       .then((aspects) => {
         for (const spec of NEBULAE) {
-          loader.load(`${BASE}${spec.name}${lite ? '_lite' : ''}.webp`, (tex) => {
+          loader.load(assetUrl(`textures/nebulae/${spec.name}${lite ? '_lite' : ''}.webp`), (tex) => {
             tex.colorSpace = THREE.SRGBColorSpace;
             tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
             tex.premultiplyAlpha = false;

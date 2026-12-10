@@ -3,6 +3,7 @@ import { BITMAP_OPTIONS, canUseBitmaps } from './FastTextureLoader';
 import { CoordinateFrames } from '../astronomy/CoordinateFrames';
 import { DEFAULT_GALAXY_CONFIG, GALAXY_UNITS_PER_KPC, SUN_HEIGHT_KPC } from './MilkyWayGalaxy';
 import { SKY_STAR_VISIBILITY, refreshSkyStarVisibility } from './AerialPerspective';
+import { assetUrl } from '../utils/assetUrl';
 
 /** Seeded PRNG (Mulberry32) so the sky looks the same on every load. */
 function mulberry32(seed: number): () => number {
@@ -223,9 +224,8 @@ export class MilkyWayVolume {
 
   private load(): void {
     if (typeof document === 'undefined') return;
-    const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
-    const sky = `${baseUrl}textures/gaia_sky.webp`;
-    const disk = `${baseUrl}textures/milky_way_disk.webp`;
+    const sky = assetUrl('textures/gaia_sky.webp');
+    const disk = assetUrl('textures/milky_way_disk.webp');
     if (canUseBitmaps) {
       // Decoded off the main thread: the texture as an upload-ready bitmap, the pixels read here
       // from a small copy made in the same decode (reading them from the full <img> held a frame
@@ -252,6 +252,7 @@ export class MilkyWayVolume {
       return;
     }
     const loader = new THREE.ImageLoader();
+    loader.setCrossOrigin('anonymous');
     loader.load(sky, (image) => {
       this.buildSkyShells(image);
       const px = MilkyWayVolume.readPixels(image, MilkyWayVolume.SKY_W, MilkyWayVolume.SKY_H);

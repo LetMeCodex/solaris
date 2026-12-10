@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * Iteration #3 — Photorealistic PBR Facades, Real Photographic + Animated LED Billboards,
@@ -462,10 +463,10 @@ export function createTimesSquareBillboards(): {
 } {
   const boards: Record<string, AnimatedBillboard> = {};
   const loader = new THREE.TextureLoader();
-  const base = `${import.meta.env.BASE_URL}textures/tsq/`;
+  loader.setCrossOrigin('anonymous');
 
   function regPhoto(id: string, filename: string, glowHex: string, emissiveIntensity: number): void {
-    const tex = loader.load(`${base}${filename}`);
+    const tex = loader.load(assetUrl(`textures/tsq/${filename}`));
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 16;
     const material = new THREE.MeshStandardMaterial({

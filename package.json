@@ -10,7 +10,10 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "build:stars": "node scripts/build_star_subset.cjs",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "assets:optimize-jet": "node scripts/optimize-jet.mjs",
+    "assets:stage": "node scripts/deploy-assets-cf.mjs --stage-only",
+    "deploy:assets": "node scripts/deploy-assets-cf.mjs"
   },
   "dependencies": {
     "@gsap/react": "^2.1.2",

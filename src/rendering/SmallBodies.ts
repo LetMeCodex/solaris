@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { UNITS_PER_AU } from './Scale';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * The Solar System's small bodies at their real positions: ~35,000 main-belt asteroids, the Hildas,
@@ -143,8 +144,7 @@ export class SmallBodies {
   private async load(): Promise<void> {
     this.loadStarted = true;
     try {
-      const base = (import.meta.env?.BASE_URL || '/').replace(/\/?$/, '/');
-      const res = await fetch(`${base}data/small-bodies.json`);
+      const res = await fetch(assetUrl('data/small-bodies.json'));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as SmallBodyFile;
       this.build(data);

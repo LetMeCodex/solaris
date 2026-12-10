@@ -5,6 +5,7 @@ import { SplitText } from 'gsap/SplitText';
 import { useGSAP } from '@gsap/react';
 import { LiveMark } from './Hero';
 import { vela } from './vela/bus';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * The opening: scroll and the camera leaves home. 300 frames rendered from the running Solaris
@@ -14,7 +15,7 @@ import { vela } from './vela/bus';
  */
 
 const FRAMES = 300;
-const url = (i: number) => `${import.meta.env.BASE_URL}report/hero/f${String(i).padStart(3, '0')}.webp`;
+const url = (i: number) => assetUrl(`report/hero/f${String(i).padStart(3, '0')}.webp`);
 
 // Captions along the journey: [from, to, kicker, title, detail]
 const STAGES: Array<[number, number, string, string, string]> = [
@@ -86,6 +87,7 @@ export const ScrollHero: React.FC = () => {
         new Promise<void>((res) => {
           if (imgs[i]) return res();
           const im = new Image();
+          im.crossOrigin = 'anonymous';
           im.decoding = 'async';
           im.src = url(i);
           imgs[i] = im;

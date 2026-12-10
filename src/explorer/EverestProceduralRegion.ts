@@ -9,6 +9,7 @@ import {
   NIGHT_AIR,
   VALLEY_FOG,
 } from '../rendering/AerialPerspective';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * 100% API-key-free, zero-tile-pop-in 1:1 Photorealistic Procedural Mount Everest Region.
@@ -1403,18 +1404,17 @@ export class EverestProceduralRegion {
     if (this.ready) return Promise.resolve();
     if (this.loading) return this.loadPromise!;
     this.loading = true;
-    const base = `${import.meta.env.BASE_URL || '/'}data/everest/`;
     this.loadPromise = (async () => {
       try {
         const [metaRes, regDemImg, regGeoImg, coreDemImg, coreGeoImg] = await Promise.all([
-          fetch(`${base}everest_meta.json`).then((r) => {
+          fetch(assetUrl('data/everest/everest_meta.json')).then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status} everest_meta.json`);
             return r.json() as Promise<EverestMeta>;
           }),
-          loadImage(`${base}everest_region_dem.png`),
-          loadImage(`${base}everest_region_geo.png`),
-          loadImage(`${base}everest_core_dem.png`),
-          loadImage(`${base}everest_core_geo.png`),
+          loadImage(assetUrl('data/everest/everest_region_dem.png')),
+          loadImage(assetUrl('data/everest/everest_region_geo.png')),
+          loadImage(assetUrl('data/everest/everest_core_dem.png')),
+          loadImage(assetUrl('data/everest/everest_core_geo.png')),
         ]);
         this.meta = metaRes;
 

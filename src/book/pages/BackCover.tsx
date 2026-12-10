@@ -1,7 +1,6 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Arrow, Ink, LiveContext, Say, Vela } from '../kit';
-
-const base = import.meta.env.BASE_URL;
+import { assetUrl } from '../../utils/assetUrl';
 
 /** Fraunhofer's lines: wavelength in nm, what made it, drawn width in px, and whether it is Earth's air and not the Sun. */
 const LINES: Array<[number, string, number, boolean?]> = [
@@ -62,7 +61,7 @@ export const BackCover: React.FC = () => {
     <div className="bc" onPointerMove={point}>
       <div className="cv2-top"><span>Printed by the Sun</span><b className="bc-name">SOLARIS</b><span>Read by you</span></div>
       <div className="bc-field">
-        <div className="bc-sky"><Ink src={{ kind: 'image', url: `${base}book/spectrum.webp` }} look="dots" spot="both" cell={4.5} gain={1.55} drift={0} alt="Sunlight spread into its colours, from red to violet" /></div>
+        <div className="bc-sky"><Ink src={{ kind: 'image', url: assetUrl('book/spectrum.webp') }} look="dots" spot="both" cell={4.5} gain={1.55} drift={0} alt="Sunlight spread into its colours, from red to violet" /></div>
         <svg className="bc-bars" viewBox="0 0 760 100" preserveAspectRatio="none" role="img" aria-label="The dark absorption lines of the Sun's spectrum, drawn as a barcode">
           {LINES.map(([n, , w]) => <rect key={n} x={at(n) * 760 - (w * 0.7 + 0.8)} y={0} width={w * 1.4 + 1.6} height={GUARDS.includes(n) ? 95.6 : 93.4} />)}
         </svg>

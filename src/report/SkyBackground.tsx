@@ -5,6 +5,7 @@ import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { KeplerSolver } from '../astronomy/KeplerSolver';
 import { SOLAR_SYSTEM_BODIES } from '../astronomy/SolarSystemData';
 import { CatalogueManager } from '../data/CatalogueManager';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * The page is printed on the real sky. A telescope view built from Solaris's own data: the Gaia
@@ -164,10 +165,11 @@ export const SkyBackground: React.FC = () => {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 1000);
     camera.up.set(0, 0, 1); // north celestial pole up
-    const base = import.meta.env.BASE_URL;
+    const texLoader = new THREE.TextureLoader();
+    texLoader.setCrossOrigin('anonymous');
 
     // The Gaia sky, sampled per pixel
-    const skyTex = new THREE.TextureLoader().load(`${base}report/sky.webp`);
+    const skyTex = texLoader.load(assetUrl('report/sky.webp'));
     skyTex.colorSpace = THREE.NoColorSpace;
     skyTex.minFilter = THREE.LinearMipmapLinearFilter;
     skyTex.wrapS = THREE.RepeatWrapping;
@@ -185,7 +187,7 @@ export const SkyBackground: React.FC = () => {
 
     // Nebulae: the three photographs, at their real positions (enlarged)
     const neb = (file: string, ra: number, dec: number, sizeDeg: number, roll: number) => {
-      const t = new THREE.TextureLoader().load(`${base}textures/nebulae/${file}`);
+      const t = texLoader.load(assetUrl(`textures/nebulae/${file}`));
       t.colorSpace = THREE.NoColorSpace;
       const m = new THREE.Mesh(
         new THREE.PlaneGeometry(1, 1),
@@ -219,7 +221,7 @@ export const SkyBackground: React.FC = () => {
     });
     let stars: THREE.Points | null = null;
     let alive = true;
-    fetch(`${base}data/stars.json`)
+    fetch(assetUrl('data/stars.json'))
       .then((r) => r.json())
       .then((d: { stars: Row[] }) => {
         if (!alive) return;

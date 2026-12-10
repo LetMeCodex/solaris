@@ -7,6 +7,7 @@ import { TravelParticles } from './TravelParticles';
 import { CoordinateFrames } from '../astronomy/CoordinateFrames';
 import { CatalogueStars } from './CatalogueStars';
 import { CONSTELLATION_EDGES } from '../data/constellations';
+import { assetUrl } from '../utils/assetUrl';
 
 interface RawStarHeader {
   count: number;
@@ -193,8 +194,7 @@ export class Starfield {
 
   private async loadCatalog(): Promise<void> {
     try {
-      const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
-      const response = await fetch(`${baseUrl}data/stars.json`);
+      const response = await fetch(assetUrl('data/stars.json'));
       if (!response.ok) {
         throw new Error(`Failed to fetch stars.json: HTTP ${response.status}`);
       }

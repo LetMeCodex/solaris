@@ -7,6 +7,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { SOLAR_SYSTEM_BODIES } from '../astronomy/SolarSystemData';
 import { KeplerSolver } from '../astronomy/KeplerSolver';
 import { applyBitmap, canUseBitmaps, decodeBitmap } from '../rendering/FastTextureLoader';
+import { assetUrl } from '../utils/assetUrl';
 import './fly.css';
 
 /**
@@ -32,7 +33,6 @@ export interface PreflightItem {
   done: boolean;
 }
 
-const B = import.meta.env.BASE_URL;
 const DEG = Math.PI / 180;
 const J2000_JD = 2451545.0;
 const OBLIQ = 23.4393 * DEG;
@@ -234,12 +234,13 @@ export const FlyPreloader: React.FC<{
     // Share the exact 2K Earth + Sun maps already fetched by SolarSystemScene (HTTP cache hit,
     // zero extra 8K/outer-planet downloads competing with `/fly/` cold start), decoded off-thread.
     const loader = new THREE.TextureLoader();
+    loader.setCrossOrigin('anonymous');
     const maxAniso = Math.min(8, Math.max(1, renderer.capabilities.getMaxAnisotropy()));
     const textures: THREE.Texture[] = [];
     const arrived: Array<[THREE.Texture, ImageBitmap]> = [];
     let disposed = false;
     const tex = (f: string, srgb = true): THREE.Texture => {
-      const url = `${B}textures/${f}`;
+      const url = assetUrl(`textures/${f}`);
       let t: THREE.Texture;
       if (canUseBitmaps) {
         t = new THREE.Texture();

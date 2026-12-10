@@ -30,6 +30,7 @@ import { Tour } from './Tour';
 import { Companion } from './Companion';
 import { voice } from '../../companion/voice';
 import { horizonFacts } from '../../rendering/HorizonView';
+import { assetUrl } from '../../utils/assetUrl';
 import './hud.css';
 
 interface FlightHUDProps {
@@ -465,7 +466,6 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
     setSelectionNonce((n) => n + 1);
   }, []);
 
-  const baseUrl = import.meta.env.BASE_URL || '/';
   const closeOptics = useCallback(() => setIsOpticsOpen(false), []);
 
   // Monograph data strip
@@ -856,7 +856,7 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
               </div>
               <div
                 className={`w-6 h-6 rounded-full bg-cover bg-center flex-shrink-0 transition-all duration-300 ${isSelected ? 'opacity-100 scale-125' : 'opacity-80 group-hover:opacity-100'}`}
-                style={{ backgroundImage: `url(${baseUrl}textures/nebulae/${n.name}_lite.webp)`, backgroundColor: '#020306', backgroundSize: NEBULA_SUB[n.name] ? 'cover' : '210%', boxShadow: isSelected ? '0 0 12px rgba(255,200,120,0.45)' : 'inset 0 0 0 1px rgba(255,255,255,0.12)' }}
+                style={{ backgroundImage: `url(${assetUrl(`textures/nebulae/${n.name}_lite.webp`)})`, backgroundColor: '#020306', backgroundSize: NEBULA_SUB[n.name] ? 'cover' : '210%', boxShadow: isSelected ? '0 0 12px rgba(255,200,120,0.45)' : 'inset 0 0 0 1px rgba(255,255,255,0.12)' }}
               />
               <div className="flex flex-col">
                 <span className={`text-[11px] uppercase tracking-[0.22em] transition-colors duration-200 ${isSelected ? 'text-white font-medium' : 'text-white/75 group-hover:text-white'}`}>
@@ -872,7 +872,7 @@ export const FlightHUD: React.FC<FlightHUDProps> = ({
         {navMode === 'worlds' && REFERENCE_NAV_ORDER.map((planetName) => {
           const itemNarrative = PLANET_NARRATIVES[planetName];
           const isSelected = activeTargetName === planetName;
-          const thumbUrl = `${baseUrl}${itemNarrative?.textureThumb || 'textures/2k_moon.jpg'}`;
+          const thumbUrl = assetUrl(itemNarrative?.textureThumb || 'textures/2k_moon.jpg');
 
           return (
             <button

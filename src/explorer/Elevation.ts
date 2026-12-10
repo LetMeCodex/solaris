@@ -14,9 +14,9 @@ import { perf } from '../rendering/Performance';
 import bundledTiles from '../data/elevationTiles.json';
 import { demDecoder, float32Pool, tileCache } from './TileCache';
 import { decodeTerrariumRgba } from './demDecode.worker';
+import { assetUrl } from '../utils/assetUrl';
 
 const BUNDLED = new Set(bundledTiles);
-const LOCAL_BASE = `${import.meta.env.BASE_URL || '/'}data/elevation/`;
 
 const URL_TEMPLATE = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const CACHE_PREFIX = 'dem:earth:';
@@ -527,7 +527,7 @@ export class EarthElevation {
     const reqEpoch = this.epoch;
     const remoteUrl = URL_TEMPLATE.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
     const isBundled = BUNDLED.has(key);
-    const url = isBundled ? `${LOCAL_BASE}${key}.png` : remoteUrl;
+    const url = isBundled ? assetUrl(`data/elevation/${key}.png`) : remoteUrl;
     const tile: HeightTile = {
       heights: null,
       promise: Promise.resolve(),

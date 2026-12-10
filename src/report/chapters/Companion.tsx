@@ -4,6 +4,7 @@ import { useGSAP } from '@gsap/react';
 import { Chapter, Fig, T, Cite, VelaNote, Loop } from '../kit';
 import { vela } from '../vela/bus';
 import LINES from '../../companion/vela-lines.json';
+import { assetUrl } from '../../utils/assetUrl';
 
 const lines = LINES as Record<string, string>;
 const clean = (t: string) => t.replace(/\[[a-z ]+\]\s*/g, '').trim();
@@ -75,11 +76,12 @@ const SAMPLES: Array<[string, string]> = [
 const Voices: React.FC = () => {
   const [playing, setPlaying] = useState<string | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
-  const base = import.meta.env.BASE_URL;
   const play = (id: string, el: Element) => {
     audio.current?.pause();
     if (playing === id) { setPlaying(null); return; }
-    const a = new Audio(`${base}voice/vela/${id}.mp3`);
+    const a = new Audio();
+    a.crossOrigin = 'anonymous';
+    a.src = assetUrl(`voice/vela/${id}.mp3`);
     audio.current = a;
     setPlaying(id);
     a.onended = () => setPlaying(null);
@@ -118,7 +120,6 @@ const Pipeline: React.FC = () => {
   const [playing, setPlaying] = useState(false);
   const audio = useRef<HTMLAudioElement | null>(null);
   const peaks = useRef<Float32Array | null>(null);
-  const base = import.meta.env.BASE_URL;
   const STEPS: Array<[string, string]> = [
     ['The line', '572 written lines, some with sound tags like [laugh] or [sniff]'],
     ['Speech', 'Chatterbox text-to-speech; tagged lines go through its Turbo model, which performs the sounds'],
@@ -146,7 +147,7 @@ const Pipeline: React.FC = () => {
 
   useEffect(() => {
     let dead = false;
-    fetch(`${base}voice/vela/${PL_LINE}.mp3`)
+    fetch(assetUrl(`voice/vela/${PL_LINE}.mp3`))
       .then((r) => r.arrayBuffer())
       .then((b) => new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)().decodeAudioData(b))
       .then((buf) => {
@@ -171,7 +172,6 @@ const Pipeline: React.FC = () => {
     const onResize = () => draw(audio.current ? audio.current.currentTime / audio.current.duration : 0);
     window.addEventListener('resize', onResize);
     return () => { dead = true; window.removeEventListener('resize', onResize); audio.current?.pause(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useGSAP(
@@ -185,8 +185,13 @@ const Pipeline: React.FC = () => {
 
   const play = () => {
     if (playing) { audio.current?.pause(); setPlaying(false); return; }
-    const a = audio.current ?? new Audio(`${base}voice/vela/${PL_LINE}.mp3`);
-    audio.current = a;
+    let a = audio.current;
+    if (!a) {
+      a = new Audio();
+      a.crossOrigin = 'anonymous';
+      a.src = assetUrl(`voice/vela/${PL_LINE}.mp3`);
+      audio.current = a;
+    }
     a.currentTime = 0;
     setPlaying(true);
     const tick = () => {
@@ -287,11 +292,12 @@ const TRACKS: Array<[string, string, string, string]> = [
 const Tracks: React.FC = () => {
   const [on, setOn] = useState<string | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
-  const base = import.meta.env.BASE_URL;
   const toggle = (slug: string, title: string, world: string, el: Element) => {
     audio.current?.pause();
     if (on === slug) { setOn(null); return; }
-    const a = new Audio(`${base}music/${slug}.mp3`);
+    const a = new Audio();
+    a.crossOrigin = 'anonymous';
+    a.src = assetUrl(`music/${slug}.mp3`);
     a.currentTime = 18;
     a.volume = 0.7;
     audio.current = a;
@@ -304,7 +310,7 @@ const Tracks: React.FC = () => {
       {TRACKS.map(([slug, title, world, mood]) => (
         <button key={slug} type="button" className={`track ${on === slug ? 'on' : ''}`} onClick={(e) => toggle(slug, title, world, e.currentTarget)}>
           <span className="track-disc">
-            <img src={`${base}music/${slug}.jpg`} alt="" />
+            <img src={assetUrl(`music/${slug}.jpg`)} alt="" />
             <i />
           </span>
           <span className="track-world">{world}</span>

@@ -4,6 +4,8 @@
  * settings, so "Take me there" puts you in the same frame.
  */
 
+import { assetUrl } from '../utils/assetUrl';
+
 export interface Postcard {
   id: string;
   title: string;
@@ -69,4 +71,4 @@ export const POSTCARDS: Postcard[] = [
 ];
 
 export const postcardImage = (p: Postcard, thumb = false): string =>
-  `${import.meta.env.BASE_URL || '/'}gallery/${p.id}${thumb ? '_thumb' : ''}.jpg`;
+  assetUrl(`gallery/${p.id}${thumb ? '_thumb' : ''}.jpg`);

@@ -3,8 +3,7 @@ import { Arrow, Band, Cap, Clip, Grid, Ink, Lines, Note, Opener, P, Plate, Ref, 
 import { AccuracyPlate, Clocks, ElementsPlate, KeplerLive } from '../plates';
 import { FloatPlate, MoonPlate, ShellsPlate } from '../plates2';
 import type { PageDef } from './registry';
-
-const base = import.meta.env.BASE_URL;
+import { assetUrl } from '../../utils/assetUrl';
 
 // ------------------------------------------------------------------------------- 01 where everything is
 const C1: React.FC = () => (
@@ -125,7 +124,7 @@ const Float: React.FC = () => (
 // ------------------------------------------------------------------------------- 03 sky
 const C3: React.FC = () => (
   <Opener n="03" kicker="Stars and the galaxy" title={<>A <em>real</em> sky, in its real place</>}>
-    <div className="op-wide a-p"><Ink src={{ kind: 'image', url: `${base}textures/milky_way_disk.webp` }} look="rings" spot="orange" cell={6} gain={1.9} fx={0.5} fy={0.5} zoom={1.25} alt="The artist’s face-on Milky Way that Solaris samples for its 3D disk" /></div>
+    <div className="op-wide a-p"><Ink src={{ kind: 'image', url: assetUrl('textures/milky_way_disk.webp') }} look="rings" spot="orange" cell={6} gain={1.9} fx={0.5} fy={0.5} zoom={1.25} alt="The artist’s face-on Milky Way that Solaris samples for its 3D disk" /></div>
     <p className="op-lead a-f" style={{ width: 'auto' }}>The stars behind the planets are not wallpaper. They are 12,596 real stars, each where it truly is.</p>
   </Opener>
 );
@@ -135,7 +134,7 @@ const Stars: React.FC = () => (
     <Band size={30}>THE WHOLE SKY, LAID FLAT</Band>
     <Grid cols="1fr" rows="236px" style={{ flex: 'none' }}>
       <P ar="2 / 1">
-        <Ink src={{ kind: 'image', url: `${base}report/sky.webp` }} look="stipple" spot="orange" cell={4} gain={2.6} zoom={1.05} alt="The Gaia all-sky map in galactic coordinates" />
+        <Ink src={{ kind: 'image', url: assetUrl('report/sky.webp') }} look="stipple" spot="orange" cell={4} gain={2.6} zoom={1.05} alt="The Gaia all-sky map in galactic coordinates" />
         <Cap x={12} y={12} w={258} tone="paper">The actual sky file, with the centre of our galaxy in the middle.</Cap>
         <Arrow x={300} y={84} len={120} rot={8} />
       </P>

@@ -7,6 +7,7 @@ import {
   NasaSpacecraftEntry,
   NasaTrajectorySegment,
 } from '../data/NasaEyesCatalog';
+import { assetUrl } from '../utils/assetUrl';
 
 export type DynKind = 'orb' | 'pos' | 'quat' | 'ori' | 'lin';
 
@@ -549,8 +550,7 @@ export async function loadDynSegment(file: string): Promise<ParsedDynSegment | n
 
   const promise = (async () => {
     try {
-      const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
-      const url = `${base}nasa/trajectories/${file}`;
+      const url = assetUrl(`nasa/trajectories/${file}`);
       const res = await fetch(url);
       if (!res.ok) {
         parsedCache.set(file, null);

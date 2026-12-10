@@ -3,8 +3,7 @@ import LINES from '../../companion/vela-lines.json';
 import { Band, Cap, Clip, Grid, Ink, Lines, Note, Opener, P, Plate, Ref, Roundel, Say, Sfx, Txt, Vela } from '../kit';
 import { ClockPlate, CommitPlate, LineUnits, Take, VelaPlate } from '../plates2';
 import type { PageDef } from './registry';
-
-const base = import.meta.env.BASE_URL;
+import { assetUrl } from '../../utils/assetUrl';
 
 // ------------------------------------------------------------------------------- 09 Vela
 const C9: React.FC = () => (
@@ -90,7 +89,9 @@ const Records: React.FC = () => {
     e.stopPropagation();
     au.current?.pause();
     if (on === slug) { setOn(null); return; }
-    const a = new Audio(`${base}music/${slug}.mp3`);
+    const a = new Audio();
+    a.crossOrigin = 'anonymous';
+    a.src = assetUrl(`music/${slug}.mp3`);
     a.currentTime = 18;
     a.volume = 0.7;
     a.play().catch(() => {});
@@ -101,7 +102,7 @@ const Records: React.FC = () => {
     <div className="recs">
       {TRACKS.map(([s, t, w, d]) => (
         <button key={s} type="button" className={`rec a-f ${on === s ? 'on' : ''}`} onClick={(e) => toggle(e, s)} aria-label={`Play ${t}`}>
-          <span className="rec-d"><Ink src={{ kind: 'image', url: `${base}music/${s}.jpg` }} look="dots" spot="orange" cell={3.4} gain={1.3} drift={0} alt="" /><i /></span>
+          <span className="rec-d"><Ink src={{ kind: 'image', url: assetUrl(`music/${s}.jpg`) }} look="dots" spot="orange" cell={3.4} gain={1.3} drift={0} alt="" /><i /></span>
           <span className="rec-w">{w}</span>
           <b>{t}</b>
           <em>{d}</em>
@@ -161,7 +162,7 @@ const C12: React.FC = () => (
         <div key={n}><Clip name={n} look={look} spot="both" cell={3.8} gain={gain} fx={0.5} fy={0.5} alt={`A frame from the launch film: ${l}`} /><span>{l}</span></div>
       ))}
     </div>
-    <p className="op-lead a-f" style={{ width: 'auto' }}>The launch film is 76.6 seconds long, and every shot in it is Solaris itself, running. <a href={`${base}report/media/film.mp4`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Watch it unprinted.</a></p>
+    <p className="op-lead a-f" style={{ width: 'auto' }}>The launch film is 76.6 seconds long, and every shot in it is Solaris itself, running. <a href={assetUrl('report/media/film.mp4')} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Watch it unprinted.</a></p>
   </Opener>
 );
 const Clock: React.FC = () => (

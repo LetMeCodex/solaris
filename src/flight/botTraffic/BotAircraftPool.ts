@@ -7,7 +7,9 @@ import {
   SU30_ANCHORS,
   SU30_URL,
   fetchCachedGlbBuffer,
+  getSharedDracoLoader,
 } from '../JetModel';
+import { assetUrl } from '../../utils/assetUrl';
 import type { JetAirframeId } from '../JetTelemetry';
 import type { CanopyTintId, JetSkinId } from '../JetSkins';
 import type { BotRuntimeState } from './BotTypes';
@@ -59,14 +61,12 @@ function loadSharedBotGlbTemplate(kind: RealGlbKind): Promise<BotGlbTemplate | n
       if (MeshoptDecoder && 'ready' in MeshoptDecoder && MeshoptDecoder.ready) {
         await MeshoptDecoder.ready;
       }
-      const baseUrl =
-        typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.BASE_URL === 'string'
-          ? import.meta.env.BASE_URL
-          : '/';
       const relUrl = kind === 'su30' ? SU30_URL : GRIPEN_URL;
-      const fullUrl = `${baseUrl}${relUrl}`;
+      const fullUrl = assetUrl(relUrl);
       const buf = await fetchCachedGlbBuffer(fullUrl);
       const loader = new GLTFLoader();
+      loader.setCrossOrigin('anonymous');
+      loader.setDRACOLoader(getSharedDracoLoader());
       loader.setMeshoptDecoder(MeshoptDecoder);
       const basePath = fullUrl.slice(0, fullUrl.lastIndexOf('/') + 1);
       const gltf = await loader.parseAsync(buf, basePath);

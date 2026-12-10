@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * How surface imagery streams in, like a web map: the globe is cut into a pyramid of tiles, each
@@ -11,7 +12,6 @@ import React, { useEffect, useRef } from 'react';
 
 const LEVELS = 5;
 const BASE_PX = 24; // level 0 covers the square with 24 × 24 pixels; each level doubles it
-const base = import.meta.env.BASE_URL;
 // longitude −30° to 60°, latitude 65° to −25°: a 512-pixel square of the 2048 × 1024 map
 const CROP = { x: (150 / 360) * 2048, y: (25 / 180) * 1024, s: (90 / 360) * 2048 };
 
@@ -36,7 +36,8 @@ export const TilePyramid: React.FC = () => {
     let userAt = -1e9;
 
     const img = new Image();
-    img.src = `${base}textures/2k_earth_daymap.jpg`;
+    img.crossOrigin = 'anonymous';
+    img.src = assetUrl('textures/2k_earth_daymap.jpg');
     img.onload = () => {
       for (let l = 0; l < LEVELS; l++) {
         const c = document.createElement('canvas');

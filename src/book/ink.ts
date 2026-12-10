@@ -11,6 +11,8 @@
  * over each panel, and a double-page spread can share one frame across the gutter.
  */
 
+import { assetUrl } from '../utils/assetUrl';
+
 export type Look = 'tone' | 'dots' | 'engrave' | 'hatch' | 'rings' | 'rays' | 'wood' | 'stipple';
 const LOOKS: Record<Look, number> = { tone: 0, dots: 1, engrave: 2, hatch: 3, rings: 4, rays: 5, wood: 6, stipple: 7 };
 
@@ -43,7 +45,6 @@ export interface Print {
   neg?: boolean;
 }
 
-const base = import.meta.env.BASE_URL;
 const ORANGE = [0.886, 0.31, 0.122];
 const GREEN = [0.145, 0.561, 0.337];
 
@@ -270,12 +271,12 @@ class Press {
     let v = this.videos.get(name);
     if (!v) {
       const el = document.createElement('video');
-      el.src = `${base}book/clips/${name}.mp4`;
+      el.crossOrigin = 'anonymous';
       el.muted = true;
       el.loop = true;
       el.playsInline = true;
       el.preload = 'auto';
-      el.crossOrigin = 'anonymous';
+      el.src = assetUrl(`book/clips/${name}.mp4`);
       const rec: Video = { el, tex: this.newTexture(), aspect: 16 / 9, ready: false, refs: 0, live: 0, stamp: -1 };
       el.addEventListener('loadeddata', () => {
         rec.ready = true;
@@ -311,7 +312,7 @@ class Press {
     this.jobs.add(job);
     if (src.kind === 'video') this.video(src.name, job);
     else if (src.kind === 'image') this.still(src.url, job);
-    else this.still(`${base}textures/${src.map}`, job);
+    else this.still(assetUrl(`textures/${src.map}`), job);
     this.kick();
     return job;
   }

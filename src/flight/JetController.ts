@@ -1,5 +1,6 @@
 import { triggerPull, type TriggerRest } from './PadTrigger';
 import * as THREE from 'three';
+import { assetUrl } from '../utils/assetUrl';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { perf } from '../rendering/Performance';
 import { PhotorealEarth } from '../rendering/PhotorealEarth';
@@ -678,7 +679,7 @@ export class JetController {
     model.setSkin(this.skinId);
     model.setCanopyTint(this.canopyTint);
     model.setHoloAuraEnabled(this.holoAuraEnabled);
-    const fullUrl = import.meta.env.BASE_URL + nextSpec.url;
+    const fullUrl = assetUrl(nextSpec.url);
     try {
       await model.loadAirframe(fullUrl, nextSpec.anchors, true);
       if (this.model !== model || seq !== this.airframeLoadSeq) return;
@@ -752,7 +753,7 @@ export class JetController {
       // the background so the real Gripen / Su-30MKK hot-swaps in seamlessly once the network settles.
       const model = this.model;
       const { url, anchors } = this.airframe;
-      const fullUrl = import.meta.env.BASE_URL + url;
+      const fullUrl = assetUrl(url);
       const seq = ++this.airframeLoadSeq;
       const loadWithRetry = async (): Promise<void> => {
         const retryDelaysMs = [0, 700, 1800, 3500];

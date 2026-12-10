@@ -11,6 +11,7 @@ import { NEBULAE } from '../../rendering/NebulaSky';
 import type { Postcard } from '../../data/Postcards';
 import type { ComparisonPropKind } from '../../rendering/SpacecraftFactory';
 import { Rocket, Search } from 'lucide-react';
+import { assetUrl } from '../../utils/assetUrl';
 
 export interface ShowcaseControls {
   start: (name: string | null, hero?: string | null) => void;
@@ -45,11 +46,9 @@ const ORDINAL = ['', '1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th', '9t
 export type Tab = 'worlds' | 'all' | 'spacecraft' | 'gallery' | 'nebulae';
 type Filter = 'all' | 'planet' | 'moon' | 'minor';
 
-const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
-
 function thumb(name: string): string | null {
   const n = PLANET_NARRATIVES[name];
-  return n ? base + n.textureThumb : null;
+  return n ? assetUrl(n.textureThumb) : null;
 }
 
 const fmtNum = (x: number, d = 0) => x.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: 0 });
@@ -297,7 +296,7 @@ export const CatalogueScreen: React.FC<Props> = ({
           <div className="gal-grid">
             {NEBULAE.map((n, i) => (
               <button key={n.name} className={`gal-card neb-card ${i === 0 ? 'is-hero' : ''}`} onClick={() => { onClose(); onNebula?.(n.name); }} style={{ ['--d' as string]: `${i * 70}ms` }}>
-                <img src={`${import.meta.env.BASE_URL || '/'}textures/nebulae/${n.name}_lite.webp`} alt={n.title} loading="lazy" draggable={false} />
+                <img src={assetUrl(`textures/nebulae/${n.name}_lite.webp`)} alt={n.title} loading="lazy" draggable={false} />
                 <span className="gal-shade" />
                 <span className="gal-copy">
                   <span className="gal-place">{i < 3 ? 'Photographed' : 'Imagined'} · {n.kind === 'jets' ? 'jets' : n.kind === 'expand' ? 'expanding' : n.kind === 'pulsar' ? 'pulsar' : n.kind === 'evaporate' ? 'evaporating' : 'drifting'}</span>

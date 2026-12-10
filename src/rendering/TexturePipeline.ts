@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { TextureGenerator } from './TextureGenerator';
 import { FastTextureLoader, applyBitmap, canUseBitmaps, decodeBitmap } from './FastTextureLoader';
 import { perf } from './Performance';
+import { getAssetBaseUrl, getAssetVersion, resolveAssetUrl } from '../utils/assetUrl';
 
 export interface PlanetTextureSet {
   map: THREE.Texture;
@@ -38,9 +39,7 @@ export class TexturePipeline {
   private budgetedUploads = false;
   private pendingUploads: Array<() => { texture: THREE.Texture; pixels: number } | null> = [];
   private uploadCooldownFrames = 0;
-  private baseUrl: string = (
-    (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || '/'
-  ).replace(/\/?$/, '/');
+  private baseUrl: string = getAssetBaseUrl();
 
   private static defaultCacheLimit(): number {
     return perf.tier === 'low' ? 20 : perf.tier === 'medium' ? 36 : 64;
@@ -105,29 +104,16 @@ export class TexturePipeline {
     this.evictOverflow();
   }
 
-  private constructor() {}
+  private constructor() {
+    this.loader.setCrossOrigin('anonymous');
+  }
 
   /**
    * Normalizes any input path/URL to a deterministic, canonical cache key.
    * Handles leading slashes, relative prefixes, duplicate slashes, and base URLs.
    */
   public resolveUrl(path: string): string {
-    if (!path) return '';
-    if (
-      path.startsWith('http://') ||
-      path.startsWith('https://') ||
-      path.startsWith('data:') ||
-      path.startsWith('blob:')
-    ) {
-      return path;
-    }
-    // Strip redundant leading dots and slashes: './textures', '/textures', '///textures' -> 'textures'
-    const cleanPath = path
-      .replace(/^(\.\/)+/, '')
-      .replace(/^\/+/, '')
-      .replace(/\/+/g, '/');
-    const cleanBase = this.baseUrl.replace(/\/+$/, '/');
-    return `${cleanBase}${cleanPath}`;
+    return resolveAssetUrl(path, this.baseUrl, '/', getAssetVersion());
   }
 
   public static getInstance(): TexturePipeline {
@@ -359,9 +345,7 @@ export class TexturePipeline {
     this.budgetedUploads = false;
     this.maxCacheSize = TexturePipeline.defaultCacheLimit();
     this.maxAnisotropy = 8;
-    this.baseUrl = (
-      (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || '/'
-    ).replace(/\/?$/, '/');
+    this.baseUrl = getAssetBaseUrl();
   }
 
   /**

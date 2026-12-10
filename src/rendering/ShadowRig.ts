@@ -162,7 +162,7 @@ uniform float uShadowIntensity;
 uniform float uShadowCascadeBlend;
 uniform vec4 uShadowSplits;
 uniform vec3 uShadowSunDir;
-#if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS >= 3
+#if defined( SOLARIS_USE_THREE_SHADOWMAPS ) && defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS >= 3
   #define SOLARIS_SM0 directionalShadowMap[ 0 ]
   #define SOLARIS_SM1 directionalShadowMap[ 1 ]
   #define SOLARIS_SM2 directionalShadowMap[ 2 ]
@@ -763,6 +763,7 @@ vShadowRigViewDepth = max(-mvPosition.z, 0.0);`,
         .replace(
           '#include <shadowmap_pars_fragment>',
           `#include <shadowmap_pars_fragment>
+#define SOLARIS_USE_THREE_SHADOWMAPS
 varying vec3 vShadowRigWorldPos;
 varying vec3 vShadowRigWorldNormal;
 varying float vShadowRigViewDepth;

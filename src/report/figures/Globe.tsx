@@ -1,12 +1,11 @@
 import React, { useId } from 'react';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * A world for the flat diagrams: its real surface map wrapped into a disc, slowly turning, shaded
  * from the side the light comes from. `light` is the direction of the Sun on screen, in degrees
  * (0 is to the right, 90 is up). The Sun itself is `emissive`: limb-darkened, with a glow.
  */
-
-const base = import.meta.env.BASE_URL;
 
 export const Globe: React.FC<{
   cx: number;
@@ -21,7 +20,7 @@ export const Globe: React.FC<{
   className?: string;
 }> = ({ cx, cy, r, map, light = 0, spin = 40, emissive, glow, onPointerEnter, className }) => {
   const id = useId().replace(/:/g, '');
-  const href = `${base}textures/${map}`;
+  const href = assetUrl(`textures/${map}`);
   const lx = 50 + Math.cos((light * Math.PI) / 180) * 32;
   const ly = 50 - Math.sin((light * Math.PI) / 180) * 32;
   return (
@@ -72,6 +71,7 @@ export function globeSprite(map: string, size: number, light = 0, onReady?: () =
   const c = document.createElement('canvas');
   c.width = c.height = size;
   const img = new Image();
+  img.crossOrigin = 'anonymous';
   img.onload = () => {
     const g = c.getContext('2d')!;
     const r = size / 2;
@@ -93,6 +93,6 @@ export function globeSprite(map: string, size: number, light = 0, onReady?: () =
     g.restore();
     onReady?.();
   };
-  img.src = `${base}textures/${map}`;
+  img.src = assetUrl(`textures/${map}`);
   return c;
 }

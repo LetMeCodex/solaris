@@ -10,6 +10,7 @@ import { vela, type Mood } from './vela/bus';
 import type { Costume } from './vela/sprite';
 import { TERMS } from './terms';
 import { REFS } from './refs';
+import { assetUrl } from '../utils/assetUrl';
 
 gsap.registerPlugin(ScrollTrigger, SplitText, DrawSVGPlugin, ScrambleTextPlugin, MotionPathPlugin, useGSAP);
 
@@ -169,21 +170,20 @@ export const VelaNote: React.FC<{ children: string }> = ({ children }) => {
 export const Loop: React.FC<{ src: string; label?: string; onHover?: string }> = ({ src, label, onHover }) => {
   const ref = useRef<HTMLVideoElement>(null);
   const cell = useRef<HTMLDivElement>(null);
-  const base = import.meta.env.BASE_URL;
   React.useEffect(() => {
     const v = ref.current!;
     const io = new IntersectionObserver(([e]) => {
       if (e.isIntersecting) {
-        if (!v.src) v.src = `${base}report/media/${src}.mp4`;
+        if (!v.src) v.src = assetUrl(`report/media/${src}.mp4`);
         v.play().catch(() => {});
       } else v.pause();
     }, { rootMargin: '200px' });
     io.observe(v);
     return () => io.disconnect();
-  }, [src, base]);
+  }, [src]);
   return (
     <div ref={cell} className="media-cell" onPointerEnter={() => onHover && vela.say({ text: onHover, target: cell.current, mood: 'excited', priority: 2 })}>
-      <video ref={ref} poster={`${base}report/media/${src}.jpg`} muted loop playsInline preload="none" />
+      <video ref={ref} poster={assetUrl(`report/media/${src}.jpg`)} muted loop playsInline preload="none" />
       {label && <span className="mc-label">{label}</span>}
     </div>
   );

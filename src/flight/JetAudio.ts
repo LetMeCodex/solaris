@@ -37,6 +37,7 @@
  *  pull up" for terrain; "Warning, overheat" for heat). Thunder: delayed by the speed of sound.
  */
 import { RadioChain, type RadioSpeaker } from './audio/RadioChain';
+import { assetUrl } from '../utils/assetUrl';
 
 export interface JetAudioState {
   throttle: number;
@@ -623,9 +624,8 @@ export class JetAudio {
 
   /** Fetches the recordings; each sound uses its recording as soon as it has arrived. */
   private loadRecordings(ctx: AudioContext): void {
-    const base = `${import.meta.env.BASE_URL || '/'}audio/jet/`;
     for (const name of JET_RECORDINGS) {
-      void fetch(`${base}${name}.mp3`)
+      void fetch(assetUrl(`audio/jet/${name}.mp3`))
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(name))))
         .then((d) => ctx.decodeAudioData(d))
         .then((buf) => {
@@ -896,7 +896,7 @@ export class JetAudio {
   private playStart(): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    void fetch(`${import.meta.env.BASE_URL || '/'}audio/jet/engine_start.mp3`)
+    void fetch(assetUrl('audio/jet/engine_start.mp3'))
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('no start'))))
       .then((d) => ctx.decodeAudioData(d))
       .then((buf) => {

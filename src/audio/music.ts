@@ -1,5 +1,6 @@
 import { CatalogueManager } from '../data/CatalogueManager';
 import { audioCtx, voice } from '../companion/voice';
+import { assetUrl } from '../utils/assetUrl';
 
 /**
  * The Solaris soundtrack (Slowed + Reverb, Lofi Edition): one track for each world and one for the
@@ -30,9 +31,8 @@ export const TRACKS: Track[] = [
   { n: '09', title: 'Event Horizon Silence', mood: 'Eternal stillness at the edge of time', slug: '09-event-horizon-silence', world: 'Sagittarius A*' },
 ];
 
-const BASE = `${import.meta.env.BASE_URL || '/'}music/`;
-export const coverUrl = (t: Track): string => `${BASE}${t.slug}.jpg`;
-const audioUrl = (t: Track): string => `${BASE}${t.slug}.mp3`;
+export const coverUrl = (t: Track): string => assetUrl(`music/${t.slug}.jpg`);
+const audioUrl = (t: Track): string => assetUrl(`music/${t.slug}.mp3`);
 
 /** Which track belongs to a place: its own, its planet's, or the nearest world's by distance from the Sun. */
 export function trackFor(body: string): number {

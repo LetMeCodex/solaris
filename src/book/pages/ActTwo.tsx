@@ -3,8 +3,7 @@ import { Band, Cap, Clip, Grid, Ink, Note, Opener, P, Plate, Ref, Say, Sfx, Txt,
 import { AirPlate, BendPlate, StandPlate, SunPlate, TilesPlate } from '../plates2';
 import type { Look } from '../ink';
 import type { PageDef } from './registry';
-
-const base = import.meta.env.BASE_URL;
+import { assetUrl } from '../../utils/assetUrl';
 
 // ------------------------------------------------------------------------------- 04 sun
 const LAYERS: Array<[string, string]> = [
@@ -48,7 +47,7 @@ const IMAGERY: Array<[string, string, string, string, number]> = [
 const C5: React.FC = () => (
   <Opener n="05" kicker="Surface imagery" title={<>Down to the <em>ground</em></>}>
     <div className="op-wide a-p" style={{ height: 250 }}>
-      <Ink src={{ kind: 'image', url: `${base}textures/2k_earth_daymap.jpg` }} look="engrave" spot="green" cell={5} gain={2.4} zoom={1.5} x={0.55} y={0.36} alt="The real map of Earth, engraved" />
+      <Ink src={{ kind: 'image', url: assetUrl('textures/2k_earth_daymap.jpg') }} look="engrave" spot="green" cell={5} gain={2.4} zoom={1.5} x={0.55} y={0.36} alt="The real map of Earth, engraved" />
     </div>
     <Txt cols={2} style={{ marginTop: 12 }}>
       <p>Fly close to Earth, the Moon, Mars, Mercury or Venus and the globe turns into real spacecraft imagery, sharper the closer you go.</p>
@@ -133,7 +132,7 @@ const Bands: React.FC = () => (
   <>
     <Band size={30}>ONE PHOTOGRAPH, SEVEN DEPTHS</Band>
     <div className="stack a-f" role="img" aria-label="The Cosmic Cliffs split into seven brightness bands, stacked at seven depths">
-      {[0, 1, 2, 3, 4, 5, 6].map((i) => <div key={i} style={{ left: 16 + i * 62, top: 8 + i * 30, zIndex: i }}><img src={`${base}book/band-${i}.webp`} alt="" /></div>)}
+      {[0, 1, 2, 3, 4, 5, 6].map((i) => <div key={i} style={{ left: 16 + i * 62, top: 8 + i * 30, zIndex: i }}><img src={assetUrl(`book/band-${i}.webp`)} alt="" /></div>)}
       <span className="st-a">faint haze at the back</span>
       <span className="st-b">hot cores at the front</span>
     </div>

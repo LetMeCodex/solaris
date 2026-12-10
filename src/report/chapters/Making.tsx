@@ -5,6 +5,7 @@ import { Chapter, Fig, T, VelaNote } from '../kit';
 import { vela } from '../vela/bus';
 import { REFS, type Ref } from '../refs';
 import COMMITS from '../commits.json';
+import { assetUrl } from '../../utils/assetUrl';
 
 // ---------------------------------------------------------------------------------------------
 const Clock: React.FC = () => {
@@ -48,7 +49,6 @@ const Clock: React.FC = () => {
 };
 
 export const Film: React.FC = () => {
-  const base = import.meta.env.BASE_URL;
   return (
     <Chapter
       id="film"
@@ -72,7 +72,7 @@ export const Film: React.FC = () => {
         <Clock />
       </Fig>
       <Fig n={22} title="Light Travel · the launch film" vela="Here it is! Turn the sound on. Every light you see has already left." caption={<><b>SOLARIS: Light Travel.</b> 76.6 s. A photon leaves the Sun; a light-clock counts its journey to each world.</>}>
-        <video className="media" src={`${base}report/media/film.mp4`} poster={`${base}report/media/film.jpg`} controls playsInline preload="none" />
+        <video className="media" src={assetUrl('report/media/film.mp4')} poster={assetUrl('report/media/film.jpg')} controls playsInline preload="none" />
       </Fig>
     </Chapter>
   );

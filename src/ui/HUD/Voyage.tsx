@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FlightRoute } from '../../rendering/SolarSystemScene';
 import { DecodeText, useViewFrame, ViewStateGetter } from './Instruments';
+import { assetUrl } from '../../utils/assetUrl';
 
 /* ==========================================================================
    VOYAGE — everything that makes a flight feel like a journey.
@@ -294,6 +295,7 @@ let galaxyDisk: HTMLCanvasElement | null = null;
 function loadGalaxyDisk(onReady: () => void) {
   if (galaxyDisk) return;
   const img = new Image();
+  img.crossOrigin = 'anonymous';
   img.onload = () => {
     const size = (21.33 / 16) * G_R * 2; // image half-width spans 21.3 kpc (see MilkyWayGalaxy.ts)
     const pad = G_R + 18;
@@ -315,7 +317,7 @@ function loadGalaxyDisk(onReady: () => void) {
     galaxyDisk = c;
     onReady();
   };
-  img.src = `${import.meta.env.BASE_URL || '/'}textures/milky_way_disk.webp`;
+  img.src = assetUrl('textures/milky_way_disk.webp');
 }
 
 function plotScale(): number {

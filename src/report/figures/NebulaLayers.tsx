@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
 import { vela } from '../vela/bus';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * How a flat photograph becomes a nebula you can fly around: it is cut into brightness bands
@@ -13,7 +14,6 @@ const BANDS = ['faintest haze', 'outer haze', 'dust edges', 'cloud body', 'brigh
 
 export const NebulaLayers: React.FC = () => {
   const ref = useRef<HTMLDivElement>(null);
-  const base = import.meta.env.BASE_URL;
   useGSAP(
     () => {
       const layers = gsap.utils.toArray<HTMLElement>('.nl-layer');
@@ -37,7 +37,7 @@ export const NebulaLayers: React.FC = () => {
               className="nl-layer"
               onPointerEnter={(e) => vela.say({ text: `Layer ${i + 1}: the ${b}. In Solaris this band sits at its own depth and moves its own way, so the nebula has parallax when you swing around it.`, target: e.currentTarget, mood: 'excited', priority: 2, hold: 2.4 })}
             >
-              <img src={`${base}report/media/neb-band-${i}.webp`} alt="" draggable={false} />
+              <img src={assetUrl(`report/media/neb-band-${i}.webp`)} alt="" draggable={false} />
               <span className="nl-tag">{String(i + 1).padStart(2, '0')} · {b}</span>
             </div>
           ))}

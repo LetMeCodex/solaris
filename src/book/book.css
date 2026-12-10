@@ -33,7 +33,7 @@ a { color: inherit; }
 .edge.right { right: 0; cursor: e-resize; }
 
 /* ---------------------------------------- a page */
-.pg { position: relative; width: 760px; height: 1040px; overflow: hidden; padding: 40px 40px 52px; background: var(--paper) url(/book/paper.webp) center / cover; color: var(--ink); font-family: var(--text); display: flex; flex-direction: column; gap: 12px; }
+.pg { position: relative; width: 760px; height: 1040px; overflow: hidden; padding: 40px 40px 52px; background: var(--paper) var(--book-paper-url, url(/book/paper.webp)) center / cover; color: var(--ink); font-family: var(--text); display: flex; flex-direction: column; gap: 12px; }
 .pg.blank { background: var(--paper-2); }
 .pg-ink { background: var(--ink); color: var(--paper); }
 .pg-orange { background: var(--orange); }

@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import COMMITS from '../report/commits.json';
 import { Vela } from './kit';
-
-const base = import.meta.env.BASE_URL;
+import { assetUrl } from '../utils/assetUrl';
 
 /** Moons are pushed out of their swollen parents: scale · min(d, 4R) + max(0, d − 4R). */
 export const MoonPlate: React.FC = () => {
@@ -240,7 +239,7 @@ export const Take: React.FC = () => {
   const [info, setInfo] = useState('');
   const [on, setOn] = useState(false);
   const au = useRef<HTMLAudioElement | null>(null);
-  const url = `${base}voice/vela/joke.2.mp3`;
+  const url = assetUrl('voice/vela/joke.2.mp3');
   useEffect(() => {
     let dead = false;
     const AC = window.AudioContext;
@@ -266,8 +265,13 @@ export const Take: React.FC = () => {
   const play = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (on) { au.current?.pause(); setOn(false); return; }
-    const a = au.current ?? new Audio(url);
-    au.current = a;
+    let a = au.current;
+    if (!a) {
+      a = new Audio();
+      a.crossOrigin = 'anonymous';
+      a.src = url;
+      au.current = a;
+    }
     a.currentTime = 0;
     a.onended = () => setOn(false);
     a.play().catch(() => {});

@@ -3,6 +3,7 @@ import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
 import { INK, INNER, OUTER, STAR, STROKE, SUN, WORLD_IN, WORLD_OUT, orbitPath, starPoints, worldAt } from '../ui/brand/logo';
 import { Num } from './kit';
+import { assetUrl } from '../utils/assetUrl';
 
 /** The Solaris mark, drawn in: orbits trace themselves, the Sun swells, worlds drop on, the star flares. */
 export const LiveMark: React.FC<{ size: number; delay?: number }> = ({ size, delay = 0 }) => {
@@ -60,8 +61,6 @@ export const LiveMark: React.FC<{ size: number; delay?: number }> = ({ size, del
 import { motion } from 'motion/react';
 import COMMITS from './commits.json';
 import { REFS } from './refs';
-
-const base = import.meta.env.BASE_URL;
 
 /** Tiny visuals for the numbers band, each drawn from the real data behind its number. */
 const Spark: React.FC = () => {
@@ -132,7 +131,7 @@ const NEB = ['cosmic-cliffs', 'mystic-mountain', 'helix', 'orion-cloud', 'rosett
 const Nebs: React.FC = () => (
   <div className="cell-nebs">
     {NEB.map((n, i) => (
-      <span key={n} style={{ backgroundImage: `url(${base}textures/nebulae/${n}_lite.webp)`, borderColor: i < 3 ? 'rgba(243,231,211,0.6)' : 'transparent' }} title={n} />
+      <span key={n} style={{ backgroundImage: `url(${assetUrl(`textures/nebulae/${n}_lite.webp`)})`, borderColor: i < 3 ? 'rgba(243,231,211,0.6)' : 'transparent' }} title={n} />
     ))}
   </div>
 );

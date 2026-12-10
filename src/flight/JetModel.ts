@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { assetUrl } from '../utils/assetUrl';
 import type { CockpitLayout } from './CockpitControls';
 import {
   buildAirframeEnvelope,
@@ -178,6 +180,20 @@ function fin(points: Array<[number, number]>, thickness: number, bevel: number):
 let sharedPanelTextures: { color: THREE.CanvasTexture; rough: THREE.CanvasTexture; bump: THREE.CanvasTexture } | null = null;
 /** Shared GLB ArrayBuffer download cache so AI traffic jets reuse the exact downloaded SU-30 / Gripen binary without refetching. */
 const sharedGlbBufferCache = new Map<string, Promise<ArrayBuffer>>();
+let sharedDracoLoader: DRACOLoader | null = null;
+
+/** Shared same-origin Draco WASM decoder pool for player, hangar, and AI bot GLB loads. */
+export function getSharedDracoLoader(): DRACOLoader {
+  if (!sharedDracoLoader) {
+    const base = (
+      (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) ||
+      '/'
+    ).replace(/\/?$/, '/');
+    sharedDracoLoader = new DRACOLoader();
+    sharedDracoLoader.setDecoderPath(`${base}draco/`);
+  }
+  return sharedDracoLoader;
+}
 
 export function fetchCachedGlbBuffer(url: string): Promise<ArrayBuffer> {
   const cached = sharedGlbBufferCache.get(url);
@@ -1254,7 +1270,7 @@ export class JetModel {
         this.skinU.uMythReliefTex.value = tex;
         this.disposables.push(tex);
       };
-      img.src = `${import.meta.env.BASE_URL}textures/myth_relief_atlas.webp`;
+      img.src = assetUrl('textures/myth_relief_atlas.webp');
     }
     return fallback;
   }
@@ -1284,7 +1300,7 @@ export class JetModel {
         this.skinU.uMythFxTex.value = tex;
         this.disposables.push(tex);
       };
-      img.src = `${import.meta.env.BASE_URL}textures/myth_fx_atlas.webp`;
+      img.src = assetUrl('textures/myth_fx_atlas.webp');
     }
     return fallback;
   }
@@ -3624,6 +3640,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       await MeshoptDecoder.ready;
     }
     const loader = new GLTFLoader();
+    loader.setCrossOrigin('anonymous');
+    loader.setDRACOLoader(getSharedDracoLoader());
     loader.setMeshoptDecoder(MeshoptDecoder);
     let gltf: Awaited<ReturnType<GLTFLoader['loadAsync']>>;
     if (typeof fetch === 'function') {

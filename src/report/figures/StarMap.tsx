@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { CONSTELLATION_EDGES } from '../../data/constellations';
 import { vela } from '../vela/bus';
+import { assetUrl } from '../../utils/assetUrl';
 
 /**
  * The whole sky as Solaris ships it: the Gaia all-sky map in galactic coordinates (centre of the
@@ -29,10 +30,10 @@ export const StarMap: React.FC = () => {
   useEffect(() => {
     const c = ref.current!;
     const ctx = c.getContext('2d')!;
-    const base = import.meta.env.BASE_URL;
     let pts: Array<{ hip: number; x: number; y: number; m: number; d: number | null; r: number; col: string }> = [];
     const img = new Image();
-    img.src = `${base}textures/gaia_sky.webp`;
+    img.crossOrigin = 'anonymous';
+    img.src = assetUrl('textures/gaia_sky.webp');
     const W = 2000;
     const H = 1000;
     c.width = W;
@@ -81,7 +82,7 @@ export const StarMap: React.FC = () => {
       for (const p of pts) if (NAMES[p.hip] && p.m < 1.4) ctx.fillText(NAMES[p.hip].split(' ')[0], p.x + 7, p.y - 6);
     };
     img.onload = draw;
-    fetch(`${base}data/stars.json`)
+    fetch(assetUrl('data/stars.json'))
       .then((r) => r.json())
       .then((d: { stars: Row[] }) => {
         pts = d.stars.map((s) => {

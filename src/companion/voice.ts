@@ -4,18 +4,18 @@
  * orb can follow the real loudness of her speech. No robotic browser speech synthesis.
  */
 import { settings } from '../ui/settings';
+import { assetUrl } from '../utils/assetUrl';
 
 interface ManifestEntry {
   file: string;
   seconds: number;
 }
 
-const BASE = `${import.meta.env.BASE_URL || '/'}voice/vela/`;
 let manifest: Record<string, ManifestEntry> | null = null;
 let manifestLoading: Promise<void> | null = null;
 
 function loadManifest(): Promise<void> {
-  manifestLoading ??= fetch(`${BASE}manifest.json`)
+  manifestLoading ??= fetch(assetUrl('voice/vela/manifest.json'))
     .then((r) => (r.ok ? r.json() : {}))
     .then((m) => {
       manifest = m as Record<string, ManifestEntry>;
@@ -58,9 +58,10 @@ function element(id: string): HTMLAudioElement | null {
   if (!entry) return null;
   let el = cache.get(id);
   if (!el) {
-    el = new Audio(`${BASE}${entry.file}`);
-    el.preload = 'auto';
+    el = new Audio();
     el.crossOrigin = 'anonymous';
+    el.preload = 'auto';
+    el.src = assetUrl(`voice/vela/${entry.file}`);
     const c = audioCtx();
     if (c && analyser) {
       try {
