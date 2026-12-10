@@ -450,38 +450,43 @@ const PLUME_FRAG = /* glsl */ `
     float aCore = bodyCore * fadeCore * (0.08 * pwr + diamondHalo * 0.52 * pwr + diamonds * 1.75 * pwr);
     vec3 outRgb = mix(envCol * aOuter, mix(abOuter, diamondCol, clamp(diamonds * 1.05 + 0.16, 0.0, 1.0)) * aCore, uCore);
     if (uSkinMode > 4.5) {
-      // Myth x Machine (Pass 27): intense icy-cyan supersonic plasma sheath + razor biconical Mach shock diamonds (><)
-      float swirlA = noise(vec2(ang * 4.2 + uTime * 6.8, t * 9.5 - uTime * 38.0));
-      float swirlB = noise(vec2(ang * 10.6 - uTime * 11.4, t * 23.0 - uTime * 68.0));
-      float swirlC = noise(vec2(ang * 6.0 - t * 14.0 + swirlA * 4.2, t * 16.0 - uTime * 48.0));
-      float ragged = clamp(swirlA * 0.46 + swirlB * 0.34 + swirlC * 0.20, 0.0, 1.0);
-      float shearErode = clamp(facing - pow(1.0 - ragged, 1.35) * (0.20 + 0.34 * smoothstep(0.05, 0.55, t)), 0.0, 1.0);
-      float edgeErode = smoothstep(0.10, 0.78, shearErode);
-      float ribbon = pow(smoothstep(0.24, 0.88, swirlC), 1.45);
-      float flowTurb = smoothstep(0.14, 0.88, ragged) * (0.45 + 0.55 * ribbon);
-      float throatEntry = smoothstep(0.0, 0.04, t);
-      float tailFadeOuter = (1.0 - smoothstep(0.26, 0.98, t + (ragged - 0.5) * 0.24)) * lipFade;
-      float tailFadeCore = (1.0 - smoothstep(0.58, 0.94, t)) * throatEntry;
-      // Continuous volumetric inner core flow + subtle compression modulation (SHOCK_DISC_FRAG draws solid radial diamond nodes inside!)
+      // Myth x Machine (Ultra Parallax): electric icy-cyan-to-ultraviolet supersonic plasma sheath + razor Mach shock diamonds (frame_8.6s)
+      float swirlA = noise(vec2(ang * 4.4 + uTime * 7.2, t * 9.5 - uTime * 40.0));
+      float swirlB = noise(vec2(ang * 11.0 - uTime * 12.2, t * 24.0 - uTime * 72.0));
+      float swirlC = noise(vec2(ang * 6.2 - t * 14.5 + swirlA * 4.4, t * 16.5 - uTime * 52.0));
+      float ragged = clamp(swirlA * 0.45 + swirlB * 0.35 + swirlC * 0.20, 0.0, 1.0);
+      float shearErode = clamp(facing - pow(1.0 - ragged, 1.32) * (0.18 + 0.34 * smoothstep(0.05, 0.55, t)), 0.0, 1.0);
+      float edgeErode = smoothstep(0.09, 0.76, shearErode);
+      float ribbon = pow(smoothstep(0.22, 0.86, swirlC), 1.40);
+      float flowTurb = smoothstep(0.14, 0.88, ragged) * (0.48 + 0.52 * ribbon);
+      float elecFlicker = 0.88 + 0.12 * sin(uTime * 68.0 + t * 28.0) * cos(uTime * 41.0 + ang * 3.0);
+      float throatEntry = smoothstep(0.0, 0.038, t);
+      float tailFadeOuter = (1.0 - smoothstep(0.28, 0.98, t + (ragged - 0.5) * 0.22)) * lipFade;
+      float tailFadeCore = (1.0 - smoothstep(0.62, 0.96, t)) * throatEntry;
+      // 5 crisp electric icy-cyan -> ultraviolet Mach shock diamonds along exhaust centerline
       float dShock = 0.0;
-      for (int k = 0; k < 4; k++) {
-        float kx = 0.14 + float(k) * 0.175;
-        float dc = (t - kx) / 0.068;
-        float w = pow(1.0 - float(k) / 4.4, 0.55);
+      for (int k = 0; k < 5; k++) {
+        float kx = 0.11 + float(k) * 0.165;
+        float dc = (t - kx) / 0.054;
+        float w = pow(1.0 - float(k) / 5.4, 0.52);
         dShock += exp(-dc * dc) * w;
       }
       dShock *= airMask * tailFadeCore;
-      float bodyOuterIon = pow(edgeErode, 1.35) * (0.48 + 0.52 * flowTurb);
-      float pwrIon = mix(0.06 + 0.22 * uThrottle, 0.96 + 1.02 * uBoost, smoothstep(0.04, 0.32, uBoost));
-      float aIon = bodyOuterIon * tailFadeOuter * pwrIon * 0.88;
-      float coreAxis = pow(facing, 2.85);
-      float axialJet = 0.34 + dShock * 0.95;
+      float bodyOuterIon = pow(edgeErode, 1.30) * (0.50 + 0.50 * flowTurb) * elecFlicker;
+      float pwrIon = mix(0.07 + 0.24 * uThrottle, 1.05 + 1.15 * uBoost, smoothstep(0.04, 0.30, uBoost));
+      float aIon = bodyOuterIon * tailFadeOuter * pwrIon * 0.92;
+      float coreAxis = pow(facing, 2.55);
+      float axialJet = (0.36 + dShock * 1.18) * elecFlicker;
       float aCore = coreAxis * tailFadeCore * axialJet * pwrIon;
-      vec3 sapphireSheath = mix(vec3(0.06, 0.48, 1.00), vec3(0.32, 0.88, 1.00), smoothstep(0.0, 0.45, ribbon) * 0.65 + (1.0 - t) * 0.35);
-      sapphireSheath = mix(sapphireSheath, vec3(0.42, 0.24, 1.00), smoothstep(0.55, 0.95, t) * 0.42);
-      vec3 diamondCore = mix(vec3(0.28, 0.84, 1.00), vec3(1.00, 0.62, 0.26), smoothstep(0.18, 0.72, dShock));
-      diamondCore = mix(diamondCore, vec3(1.00, 0.98, 0.90), smoothstep(0.62, 1.00, dShock));
-      outRgb = mix(sapphireSheath * aIon, diamondCore * aCore, uCore);
+      // Ultraviolet collar at nozzle lip -> vivid electric icy-cyan sheath -> deep plasma violet tail
+      vec3 uvCollar = vec3(0.56, 0.22, 1.00);
+      vec3 cyanSheath = mix(vec3(0.10, 0.62, 1.00), vec3(0.42, 0.92, 1.00), smoothstep(0.0, 0.45, ribbon) * 0.62 + (1.0 - t) * 0.38);
+      vec3 mythSheath = mix(uvCollar, cyanSheath, smoothstep(0.02, 0.18, t));
+      mythSheath = mix(mythSheath, vec3(0.54, 0.24, 1.00), smoothstep(0.52, 0.94, t) * 0.62);
+      // Icy-cyan envelope -> radiant ultraviolet-lavender -> white-hot shock diamond tips (frame_8.6s)
+      vec3 diamondCore = mix(vec3(0.26, 0.88, 1.00), vec3(0.76, 0.44, 1.00), smoothstep(0.18, 0.62, dShock));
+      diamondCore = mix(diamondCore, vec3(0.98, 0.94, 1.00), smoothstep(0.56, 0.98, dShock));
+      outRgb = mix(mythSheath * aIon, diamondCore * aCore, uCore);
     }
     outRgb *= mix(1.0, 0.45, uVacuum);
     gl_FragColor = vec4(outRgb, 1.0);
@@ -512,13 +517,14 @@ const SHOCK_DISC_FRAG = /* glsl */ `
     float vis = (1.0 - uVacuum) * smoothstep(0.08, 0.55, uBoost) * uWeight * pulse;
     vec3 col = mix(vec3(0.98, 0.32, 0.04), vec3(1.0, 0.80, 0.30), core);
     if (uSkinMode > 4.5) {
-      // Myth x Machine: solid volumetric supersonic shock diamond node filling core with icy-cyan envelope & amber-white tip
-      if (uWeight < 0.38) discard;
-      float mCore = exp(-r * r * 48.0);
-      float mHalo = exp(-r * r * 12.0);
-      vec3 mythShockCol = mix(vec3(0.24, 0.84, 1.00), vec3(1.00, 0.68, 0.34), smoothstep(0.20, 0.72, mCore));
-      mythShockCol = mix(mythShockCol, vec3(1.00, 0.98, 0.94), pow(mCore, 2.2));
-      float mythInt = (mHalo * 0.32 + mCore * 0.88) * vis * (0.50 + 0.55 * uBoost);
+      // Myth x Machine: vivid electric icy-cyan-to-ultraviolet Mach shock diamond node with micro-flicker (frame_8.6s)
+      if (uWeight < 0.30) discard;
+      float mCore = exp(-r * r * 42.0);
+      float mHalo = exp(-r * r * 10.5);
+      float microArc = 0.88 + 0.12 * sin(uTime * 74.0 + uWeight * 19.0);
+      vec3 mythShockCol = mix(vec3(0.22, 0.86, 1.00), vec3(0.72, 0.36, 1.00), smoothstep(0.18, 0.66, mCore));
+      mythShockCol = mix(mythShockCol, vec3(0.98, 0.94, 1.00), pow(mCore, 1.9));
+      float mythInt = (mHalo * 0.38 + mCore * 0.98) * vis * microArc * (0.55 + 0.62 * uBoost);
       gl_FragColor = vec4(mythShockCol * mythInt, 1.0);
       return;
     }
@@ -1105,6 +1111,16 @@ export class JetModel {
   private markingsTex: THREE.CanvasTexture | null = null;
   private mythReliefTex: THREE.Texture | null = null;
   private mythFxTex: THREE.Texture | null = null;
+  private mythVoidTex: THREE.Texture | null = null;
+  private mythSpriteTex: THREE.Texture | null = null;
+  private mythGroundMode = false;
+  private mythStormFlash = 0;
+  private mythRitualClimaxFired = false;
+  private mythPrevMach = 0;
+  private readonly mythStrikePoint = new THREE.Vector3();
+  private mythStrikeAge = 99;
+  private mythSuppressNextShockwave = false;
+  private disposed = false;
   private airframeDisposables: Array<{ dispose(): void }> = [];
   private loadToken = 0;
   private readonly skinTmpV = new THREE.Vector3();
@@ -1129,10 +1145,21 @@ export class JetModel {
     uMarkingsTex: { value: null as THREE.Texture | null },
     uMythReliefTex: { value: null as THREE.Texture | null },
     uMythFxTex: { value: null as THREE.Texture | null },
+    uMythVoidTex: { value: null as THREE.Texture | null },
+    uMythCharge: { value: 0.25 },
+    uMythRitual: { value: 0 },
+    uMythRitualPhase: { value: 99 },
   };
   private holoAuraGroup: THREE.Group | null = null;
   private holoAuraQuads: THREE.Mesh[] = [];
   private holoAuraMat: THREE.ShaderMaterial | null = null;
+  private mythShockwaveGroup: THREE.Group | null = null;
+  private mythShockwaveMat: THREE.ShaderMaterial | null = null;
+  private mythShockwaveDiscA: THREE.Mesh | null = null;
+  private mythShockwaveDiscB: THREE.Mesh | null = null;
+  private mythShockwaveAge = 99;
+  private mythShockwaveSpin = 0;
+  private mythStormLight: THREE.PointLight | null = null;
   private emberPoints: THREE.Points | null = null;
   private emberMat: THREE.ShaderMaterial | null = null;
   private emberState: {
@@ -1149,9 +1176,16 @@ export class JetModel {
   private mythArcState: {
     timer: number;
     rng: number;
-    pts: Float32Array;
-    segSeeds: Float32Array;
-    segTs: Float32Array;
+    segIdx: number;
+    maxSegs: number;
+    scratchX: Float32Array;
+    scratchY: Float32Array;
+    scratchZ: Float32Array;
+    posBuf: Float32Array | null;
+    tanBuf: Float32Array | null;
+    uvBuf: Float32Array | null;
+    alpBuf: Float32Array | null;
+    sedBuf: Float32Array | null;
   } | null = null;
 
   /** Set the active 3D livery (`'flame_phantom'`, `'plasma_ion'`, `'nebula_prism'`, `'aurora_jade'`, or `'stock'`) without shader recompilation. */
@@ -1175,12 +1209,66 @@ export class JetModel {
   public setHoloAuraEnabled(enabled: boolean): void {
     this.holoAuraEnabled = enabled;
     if (this.holoAuraGroup) {
-      this.holoAuraGroup.visible = enabled && this.skinId !== 'stock' && !this.insideOn;
+      this.holoAuraGroup.visible = enabled && this.skinId === 'myth_sovereign' && !this.insideOn;
     }
   }
 
   public getHoloAuraEnabled(): boolean {
     return this.holoAuraEnabled;
+  }
+
+  /** Trigger the choreographed 2.6 s Valorant-tier Myth × Machine Awaken Ritual (implosion -> fracture wave -> Singularity climax). */
+  public triggerMythRitual(): void {
+    this.skinU.uMythRitualPhase.value = 0;
+    this.skinU.uMythRitual.value = 1;
+    this.mythRitualClimaxFired = false;
+    this.skinU.uMythCharge.value = 1.0;
+    this.mythStormFlash = 0.85;
+    this.mythSuppressNextShockwave = true;
+    this.triggerSkinPulse();
+    this.mythSuppressNextShockwave = false;
+    if (this.skinId === 'myth_sovereign' && this.mythArcState) {
+      this.rebuildMythArcs();
+    }
+  }
+
+  /** Return current live Myth × Machine kinetic Storm Charge [0..1]. */
+  public getMythCharge(): number {
+    return this.skinU.uMythCharge.value;
+  }
+
+  /** Return discrete Storm Charge tier 0..5 (0 Idle <0.28, 1 Spark <0.45, 2 Surge <0.62, 3 Tempest <0.78, 4 Sovereign <0.92, 5 Overload >=0.92). */
+  public getMythChargeTier(): number {
+    const c = this.skinU.uMythCharge.value;
+    if (c < 0.28) return 0;
+    if (c < 0.45) return 1;
+    if (c < 0.62) return 2;
+    if (c < 0.78) return 3;
+    if (c < 0.92) return 4;
+    return 5;
+  }
+
+  /** Enable or disable Hangar floor grounding lightning bolts snapping from ventral wings/intakes to the epoxy deck. */
+  public setMythGroundMode(onGround: boolean): void {
+    if (this.mythGroundMode === onGround) return;
+    this.mythGroundMode = onGround;
+    if (this.skinId === 'myth_sovereign' && this.mythArcState) {
+      this.rebuildMythArcs();
+    }
+  }
+
+  /** Return live flickering ultraviolet lightning flash intensity [0..1] for Hangar floor/lighting reactivity. */
+  public getMythStormFlash(): number {
+    return this.mythStormFlash;
+  }
+
+  private triggerMythShockwave(): void {
+    if (this.skinId !== 'myth_sovereign' || this.insideOn) return;
+    this.mythShockwaveAge = 0;
+    this.mythShockwaveSpin = 0;
+    if (this.mythShockwaveGroup) {
+      this.mythShockwaveGroup.visible = true;
+    }
   }
 
   /** Set the ambient planet/sky rim color reflected cleanly through thin-film clearcoat and nebula depth. */
@@ -1205,11 +1293,22 @@ export class JetModel {
       } else {
         this.skinU.uSkinPulseOrigin.value.copy(pos);
       }
+      this.mythStrikePoint.copy(this.skinU.uSkinPulseOrigin.value);
+      this.mythStrikeAge = 0;
     } else {
       const zNose = this.airframeId === 'gripen' ? -5.6 : this.airframeId === 'su30' ? -9.8 : -7.5;
       this.skinU.uSkinPulseOrigin.value.set(0, 0.2, zNose);
     }
     this.skinU.uSkinPulseAge.value = 0;
+    if (this.skinId === 'myth_sovereign') {
+      this.skinU.uMythCharge.value = Math.min(1.0, this.skinU.uMythCharge.value + 0.34);
+      if (!this.mythSuppressNextShockwave) {
+        this.triggerMythShockwave();
+      }
+      if (this.mythArcState && pos) {
+        this.rebuildMythArcs();
+      }
+    }
   }
 
   /** Set exterior canopy film tint (`'clear'`, `'smoked'`, or `'gold'`) without obscuring cockpit view. */
@@ -1301,6 +1400,80 @@ export class JetModel {
         this.disposables.push(tex);
       };
       img.src = assetUrl('textures/myth_fx_atlas.webp');
+    }
+    return fallback;
+  }
+
+  /** Lazy-init seamless toroidal deep obsidian-void singularity chamber texture for Myth × Machine 3D parallax (sRGB). */
+  private getMythVoidTexture(): THREE.Texture {
+    if (this.mythVoidTex) return this.mythVoidTex;
+    const fallback = new THREE.DataTexture(new Uint8Array([14, 7, 28, 255]), 1, 1, THREE.RGBAFormat);
+    fallback.colorSpace = THREE.SRGBColorSpace;
+    fallback.wrapS = THREE.RepeatWrapping;
+    fallback.wrapT = THREE.RepeatWrapping;
+    fallback.needsUpdate = true;
+    this.mythVoidTex = fallback;
+    this.skinU.uMythVoidTex.value = fallback;
+    this.disposables.push(fallback);
+
+    if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (this.disposed) return;
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.anisotropy = 16;
+        tex.needsUpdate = true;
+        this.mythVoidTex = tex;
+        this.skinU.uMythVoidTex.value = tex;
+        this.disposables.push(tex);
+      };
+      img.src = assetUrl('textures/myth_parallax_void.webp');
+    }
+    return fallback;
+  }
+
+  /** Lazy-init 4x4 additive Myth VFX sprite sheet (ONLY bound on separate additive VFX ShaderMaterials, ZERO hull samplers). */
+  private getMythSpriteTexture(): THREE.Texture {
+    if (this.mythSpriteTex) return this.mythSpriteTex;
+    const fallback = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat);
+    fallback.colorSpace = THREE.SRGBColorSpace;
+    fallback.wrapS = THREE.ClampToEdgeWrapping;
+    fallback.wrapT = THREE.ClampToEdgeWrapping;
+    fallback.needsUpdate = true;
+    this.mythSpriteTex = fallback;
+    this.disposables.push(fallback);
+
+    if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (this.disposed) return;
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.anisotropy = 16;
+        tex.needsUpdate = true;
+        this.mythSpriteTex = tex;
+        if (this.holoAuraMat) {
+          this.holoAuraMat.uniforms.uMythSpriteTex.value = tex;
+        }
+        if (this.mythShockwaveMat) {
+          this.mythShockwaveMat.uniforms.uMythSpriteTex.value = tex;
+        }
+        this.disposables.push(tex);
+      };
+      img.src = assetUrl('textures/myth_fx_sprites.webp');
     }
     return fallback;
   }
@@ -1829,9 +2002,12 @@ float gMicroScratch(vec2 uv) {
     if (this.bubble) this.bubble.visible = on;
     if (this.canopyFrame) this.canopyFrame.visible = on;
     const fxVisible = this.skinId !== 'stock' && !on;
-    if (this.holoAuraGroup) this.holoAuraGroup.visible = fxVisible && this.holoAuraEnabled;
+    const isMyth = this.skinId === 'myth_sovereign';
+    if (this.holoAuraGroup) this.holoAuraGroup.visible = isMyth && this.holoAuraEnabled && !on;
     if (this.emberPoints) this.emberPoints.visible = fxVisible;
-    if (this.mythArcsMesh) this.mythArcsMesh.visible = this.skinId === 'myth_sovereign' && this.holoAuraEnabled && !on;
+    if (this.mythArcsMesh) this.mythArcsMesh.visible = isMyth && this.holoAuraEnabled && !on;
+    if (this.mythShockwaveGroup && on) this.mythShockwaveGroup.visible = false;
+    if (this.mythStormLight && on) this.mythStormLight.intensity = 0;
   }
 
   private addInsideClip(
@@ -1977,6 +2153,7 @@ if (uClipOn > 0.5) {
     this.getMarkingsTexture();
     this.getMythReliefTexture();
     this.getMythFxTexture();
+    this.getMythVoidTexture();
     const prev = mat.onBeforeCompile;
     const prevKey = mat.customProgramCacheKey;
     const isRivetU = { value: isRivetLayer ? 1 : 0 };
@@ -2022,6 +2199,10 @@ uniform float uIsRivetOverlay;
 uniform sampler2D uMarkingsTex;
 uniform sampler2D uMythReliefTex;
 uniform sampler2D uMythFxTex;
+uniform sampler2D uMythVoidTex;
+uniform float uMythCharge;
+uniform float uMythRitual;
+uniform float uMythRitualPhase;
 varying vec3 vRestPos;
 varying vec3 vRestNormal;
 
@@ -2040,6 +2221,11 @@ float fpMirror01(float x) {
 }
 vec2 fpMirror2(vec2 p) {
   return vec2(fpMirror01(p.x), fpMirror01(p.y));
+}
+vec2 fpRot2(vec2 p, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
 }
 vec3 fpBumpNormal(vec3 surfPos, vec3 n, float h, float scale) {
   vec3 dPosX = dFdx(surfPos);
@@ -2679,8 +2865,65 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
     realCol = mix(realCol, vec3(0.085, 0.095, 0.115), irstMask * 0.94);
     realCol = mix(realCol, vec3(0.008, 0.008, 0.013), canopyFrameMask);
 
-    // Layer 3 (Pass 27): Organic asymmetrical jagged FBM lightning veins (NO parallel wireframe rings or blurry X globs!)
-    float tMyth = uSkinTime * (1.45 + uSkinAB * 2.0 + gNorm * 1.2);
+    // =========================================================================
+    // VALORANT ULTRA-TIER 4-LAYER 3D PARALLAX INTERIOR VOID CHAMBER + RITUAL
+    // =========================================================================
+    // Choreographed 2.6 s Awaken Ritual shader beat (0-0.45s implosion -> 0.45-1.35s narrow fracture wave -> 1.35-2.20s storm harmonic -> settle)
+    float ritActive = step(uMythRitualPhase, 2.60) * uMythRitual;
+    float ritImplodeT = clamp(uMythRitualPhase / 0.45, 0.0, 1.0);
+    float ritImplodeEnv = ritActive * (1.0 - smoothstep(0.36, 0.50, uMythRitualPhase));
+    float distHeart = length(vec3(mp.x * 0.75, mp.y * 1.10, mp.z + 1.50));
+    float implodeRing = exp(-pow(distHeart - mix(11.5, 0.45, ritImplodeT), 2.0) * 0.72) * ritImplodeEnv;
+    float ritWaveT = clamp((uMythRitualPhase - 0.45) / 0.90, 0.0, 1.0);
+    float ritWaveZ = mix(-10.5, 8.2, ritWaveT);
+    float ritWaveEnv = ritActive * smoothstep(0.42, 0.50, uMythRitualPhase) * (1.0 - smoothstep(1.30, 1.52, uMythRitualPhase));
+    float ritWaveFront = exp(-pow((mp.z - ritWaveZ) / 0.48, 2.0)) * ritWaveEnv;
+    float ritFlashEnv = ritActive * smoothstep(1.28, 1.36, uMythRitualPhase) * (1.0 - smoothstep(2.05, 2.58, uMythRitualPhase));
+    float ritStrobe = (0.55 + 0.45 * sin(uMythRitualPhase * 34.0 + mp.z * 0.65)) * exp(-max(0.0, uMythRitualPhase - 1.35) * 1.85) * ritFlashEnv;
+
+    // Accurate tangent-space view ray matched to triplanar horizontal (wings/belly/stabs) vs vertical (twin fins/flanks) axes
+    float sideVoidBlend = clamp(max(finApply, smoothstep(0.56, 0.84, abs(rn.x))), 0.0, 1.0);
+    vec3 rawVoidT = mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), sideVoidBlend);
+    vec3 rawVoidB = mix(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), sideVoidBlend);
+    vec3 voidT = normalize(rawVoidT - rn * dot(rawVoidT, rn) + vec3(1e-5, 0.0, 0.0));
+    vec3 voidB = normalize(rawVoidB - rn * dot(rawVoidB, rn) - voidT * dot(rawVoidB, voidT) + vec3(0.0, 1e-5, 0.0));
+    float ndvVoidSafe = max(abs(dot(rn, viewDir)), 0.32);
+    vec2 viewTS = clamp(vec2(dot(viewDir, voidT), dot(viewDir, voidB)) / ndvVoidSafe, vec2(-1.65), vec2(1.65));
+    vec2 baseVoidUv = mix(vec2(mp.x, mp.z) * 0.24, vec2(mp.z, mp.y) * 0.26, sideVoidBlend);
+
+    // Parallax Cavity Mask: locked to midnight obsidian pockets + ultra-selective high-threshold plasma cracks (NEVER bleaches carved black-ink Lion relief!)
+    float fxCrackOpen = smoothstep(0.62, 0.92, fxData.g) * (0.24 + 0.52 * clamp(uMythCharge, 0.0, 1.0)) * (1.0 - mythStabZone) * (1.0 - su30NacelleShroudObs);
+    float voidWindowRaw = clamp(max(obsPocketMask * 0.98, fxCrackOpen * 0.72), 0.0, 1.0);
+    float voidWindowMask = voidWindowRaw
+      * (1.0 - decalClear)
+      * (1.0 - radomeMask)
+      * (1.0 - nozzleMask)
+      * (1.0 - canopyFrameMask)
+      * (1.0 - windscreenCollar)
+      * (1.0 - irstMask);
+
+    // Depth 1 (Mid-Depth Containment Turbine & Hex Baffles) & Depth 2 (Deep Counter-Drifting Singularity Storm Core)
+    float breathScale = 1.0 + 0.016 * sin(uSkinTime * 1.45) - implodeRing * 0.07;
+    vec2 uvMid = baseVoidUv * breathScale - viewTS * 0.052;
+    vec2 uvDeep = fpRot2(baseVoidUv * 0.72 + vec2(uSkinTime * 0.014, -uSkinTime * 0.011), 0.42) - viewTS * 0.135;
+    vec3 voidMid = texture2D(uMythVoidTex, uvMid).rgb;
+    vec3 voidDeep = texture2D(uMythVoidTex, uvDeep).rgb;
+    // High-contrast gamma shaping preserves TRUE pitch-dark velvet obsidian (#05050A) with crisp recessed metallic rings & thin plasma filaments
+    vec3 vMid = pow(max(voidMid, vec3(0.0)), vec3(2.4));
+    vec3 vDeep = pow(max(voidDeep, vec3(0.0)), vec3(2.6));
+
+    float midBolt = smoothstep(0.28, 0.78, vMid.b);
+    float deepBolt = smoothstep(0.26, 0.76, vDeep.b);
+    float boltMask = max(midBolt, deepBolt);
+    float lipBevelMask = pow(smoothstep(0.04, 0.36, voidWindowMask) * (1.0 - smoothstep(0.40, 0.84, voidWindowMask)), 1.8);
+    float cavityDepthShade = mix(0.55, 1.0, smoothstep(0.14, 0.72, voidWindowMask));
+
+    // Preserve TRUE DEEP VELVET OBSIDIAN (#05050A) in pockets while revealing subtle brushed-titanium 3D parallax reactor depth underneath
+    vec3 chamberAlbedo = vec3(0.004, 0.004, 0.008) + (vMid * 0.22 + vDeep * 0.14) * vec3(0.54, 0.48, 0.82) * cavityDepthShade;
+    realCol = mix(realCol, chamberAlbedo, voidWindowMask * 0.94);
+
+    // Layer 3 (Pass 27 + Kinetic Surge): Organic asymmetrical jagged FBM lightning veins (NO parallel wireframe rings or blurry X globs!)
+    float tMyth = uSkinTime * (1.45 + uSkinAB * 2.0 + gNorm * 1.2 + uMythCharge * 1.4);
     float stingKink = (fpFbm2(vec2(mp.z * 2.6, 1.7)) - 0.5) * 0.28 + (fpFbm2(vec2(mp.z * 7.2, 4.3)) - 0.5) * 0.11;
     float stingPerp = rp.x * 1.55 - 0.16 * sin(mp.z * 1.25 + uSkinTime * 0.15) - stingKink * 0.72;
     float stingFork1 = (rp.x - (0.04 + (mp.z - 6.1) * 0.24)) * 1.85 - stingKink * 0.65;
@@ -2741,7 +2984,7 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
       + (exp(-stabD2 * stabD2 * 2100.0) + exp(-stabD2 * stabD2 * 280.0) * 0.56) * step(0.18, stabSpan) * step(stabSpan, 0.86)
       + (exp(-stabFork * stabFork * 2400.0) + exp(-stabFork * stabFork * 320.0) * 0.48) * step(0.42, stabSpan) * step(stabSpan, 0.92),
       0.0, 1.0
-    ) * su30StabObs * 1.22;
+    ) * su30StabObs * 1.12;
 
     // Ventral nacelle razor-crisp aft plasma arc (zero blurry smudge in 09!)
     float nacKink = (fpFbm2(vec2(rp.z * 2.8, 5.4)) - 0.5) * 0.16;
@@ -2778,29 +3021,57 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
     );
     // Completely suppress blurry baked purple smudge aft of wing roundels, on wingtips, on horizontal stabs & Gripen spine/rudder
     float wingBlurTrim = isSu30 > 0.5 ? (1.0 - mythUseWing * smoothstep(0.18, 0.34, uwSpan)) : (1.0 - smoothstep(0.15, 0.55, clamp((ax - 0.5) / 2.5, 0.0, 1.0)));
-    float fxEmRaw = pow(fxData.g, 3.85) * wingBlurTrim * (1.0 - finBlackFade * 0.94) * (isGripen > 0.5 ? (1.0 - gripenFinAftObs * 0.98) * 0.72 : 1.0) * (1.0 - mythStabZone) * (1.0 - su30NacelleShroudObs);
+    float fxEmRaw = pow(fxData.g, 4.4) * wingBlurTrim * (1.0 - finBlackFade * 0.94) * (isGripen > 0.5 ? (1.0 - gripenFinAftObs * 0.98) * 0.72 : 1.0) * (1.0 - mythStabZone) * (1.0 - su30NacelleShroudObs);
     float emMask = clamp(max(fxEmRaw, sparseBolt), 0.0, 1.0) * (1.0 - decalClear * 0.96);
 
-    // Warm Mediterranean travertine preservation (stops Earth sky blue ambient from turning ivory cold slate-blue)
-    float ivoryWarmth = clamp((1.0 - emMask) * (1.0 - obsPocketMask) * smoothstep(0.24, 0.65, pomH), 0.0, 1.0);
+    // Warm Mediterranean travertine preservation (keeps carved ivory Lion crisp & legible!)
+    float ivoryWarmth = clamp((1.0 - emMask) * (1.0 - obsPocketMask) * (1.0 - voidWindowMask * 0.7) * smoothstep(0.24, 0.65, pomH), 0.0, 1.0);
     realCol *= mix(vec3(1.0), vec3(1.045, 1.008, 0.935), ivoryWarmth);
 
-    float plasmaWave = 0.5 + 0.5 * sin(mp.z * 1.65 - tMyth * 3.8 + sin(mp.x * 2.1 + tMyth * 2.0) * 2.1);
-    float plasmaCrackle = 0.72 + 0.28 * sin((uvTopPom.x + uvFinPom.x) * 165.0 + (uvTopPom.y + uvUnderPom.y) * 125.0 + tMyth * 11.0);
-    float boostGain = clamp(0.76 + uSkinAB * 0.88 + gNorm * 0.52 + uSkinDarkness * 0.28 + shockRing * 1.40, 0.62, 1.56);
+    // Traveling kinetic electrical charge pulses racing nose -> tail through razor-sharp veins & subterranean parallax bolts
+    float travelWave = 0.5 + 0.5 * sin(mp.z * 1.65 - uSkinTime * (4.5 + uMythCharge * 8.0) + sin(mp.x * 2.1 + uSkinTime * 2.2) * 1.7);
+    float plasmaCrackle = 0.76 + 0.24 * sin((uvTopPom.x + uvFinPom.x) * 165.0 + (uvTopPom.y + uvUnderPom.y) * 125.0 + tMyth * 11.0);
+    // Keep normal vein gain restrained (0.52..1.18) so JetMaterials' white-core boost ONLY hits razor-sharp vein centers (NEVER bleaches black ink!)
+    float boostGain = clamp(0.58 + uMythCharge * 0.38 + uSkinAB * 0.28 + gNorm * 0.22 + uSkinDarkness * 0.18 + shockRing * 0.55 + ritWaveFront * 0.95, 0.52, 1.42);
 
-    float haloScale = mix(0.45, 0.85, clamp(uSkinAB + gNorm * 0.35, 0.0, 1.0));
-    vec3 auraViolet = vec3(0.54, 0.08, 1.00) * smoothstep(0.02, 0.48, emMask) * (haloScale + 0.48 * plasmaWave * plasmaCrackle);
-    vec3 hotCore = vec3(0.98, 0.94, 1.00) * pow(emMask, 6.8) * (0.82 + 0.75 * plasmaWave);
+    float haloScale = mix(0.32, 0.62, clamp(uMythCharge * 0.65 + uSkinAB * 0.35 + gNorm * 0.25, 0.0, 1.0));
+    vec3 auraViolet = vec3(0.46, 0.08, 0.96) * smoothstep(0.12, 0.62, emMask) * (haloScale + 0.36 * travelWave * plasmaCrackle);
+    vec3 hotCore = vec3(0.98, 0.94, 1.00) * pow(emMask, 7.5) * (0.68 + 0.52 * travelWave);
 
-    // Layer 4: Tight grazing indigo-violet rim catchlight ONLY at extreme edge angles (separates black tails in 04 while keeping sunlit 09 deep pitch black!)
+    // Subterranean 2-Layer Parallax Singularity Plasma Filaments ONLY (ZERO flat purple fog wash over obsidian pockets!)
+    float deepPulse = 0.72 + 0.28 * sin(uSkinTime * 5.2 - mp.z * 0.9 + mp.x * 1.3);
+    float voidIntensity = (0.45 + 0.55 * uMythCharge + ritWaveFront * 0.95 + shockRing * 0.45) * 0.58;
+    vec3 midBoltCol = mix(vec3(0.43, 0.14, 1.00), vec3(0.96, 0.90, 1.00), smoothstep(0.55, 0.94, midBolt));
+    vec3 deepBoltCol = mix(vec3(0.32, 0.07, 0.92), vec3(0.71, 0.42, 1.00), smoothstep(0.46, 0.92, deepBolt));
+    vec3 voidParallaxEm = (deepBoltCol * deepBolt * (0.58 + 0.36 * deepPulse) + midBoltCol * midBolt * (0.72 + 0.42 * travelWave)) * voidWindowMask * voidIntensity;
+
+    // Ultra-selective obsidian-pocket bevel glint + hairline vein rim ONLY (strictly gated away from carved Lion ink!)
+    float selectiveRim = clamp(
+      lipBevelMask * (0.35 + 0.50 * travelWave) * (0.35 + 0.55 * uMythCharge)
+      + smoothstep(0.76, 0.96, emMask) * (0.28 + 0.44 * uMythCharge),
+      0.0, 0.95
+    );
+    vec3 fractureBevelCol = mix(vec3(0.43, 0.14, 1.00), vec3(0.76, 0.52, 1.00), smoothstep(0.25, 0.85, travelWave));
+    vec3 fractureRimEm = fractureBevelCol * selectiveRim * (0.28 + 0.42 * uMythCharge + ritWaveFront * 0.95) * (1.0 - decalClear) * (1.0 - radomeMask) * (1.0 - nozzleMask);
+
+    // Narrow Awaken Ritual wave front (crisp thin fracture sweep; never bleaches black Lion ink into flat white!)
+    float ritVeinGate = clamp(max(emMask * 0.9, max(boltMask * voidWindowMask, lipBevelMask * 0.65)), 0.0, 1.0);
+    vec3 ritualEm = (
+      vec3(0.48, 0.14, 1.00) * implodeRing * 0.85
+      + mix(vec3(0.62, 0.24, 1.00), vec3(0.98, 0.94, 1.00), smoothstep(0.45, 0.95, ritWaveFront)) * ritWaveFront * (0.38 + 0.85 * ritVeinGate)
+      + vec3(0.56, 0.20, 1.00) * ritStrobe * ritVeinGate * 0.72
+    ) * (1.0 - decalClear * 0.90);
+
+    // Layer 4: Subtle Refractive Fresnel Crystal Seal over parallax void windows + tight grazing indigo-violet rim catchlight
     float fresRim = pow(1.0 - ndv, 4.8);
-    vec3 rimCol = mix(vec3(0.28, 0.14, 0.65), vec3(0.62, 0.74, 1.00), fresRim) * fresRim * mix(0.020 + emMask * 0.10, 0.055 + emMask * 0.08, obsPocketMask);
-    basePaint = clamp(realCol + rimCol, 0.0, 1.0);
+    float crystalSealF = pow(1.0 - ndv, 3.6) * voidWindowMask;
+    vec3 crystalSealCol = mix(vec3(0.36, 0.16, 0.82), vec3(0.72, 0.64, 0.98), crystalSealF) * crystalSealF * (0.10 + 0.14 * uMythCharge);
+    vec3 rimCol = mix(vec3(0.28, 0.14, 0.65), vec3(0.62, 0.74, 1.00), fresRim) * fresRim * mix(0.020 + emMask * 0.08, 0.048 + emMask * 0.06, obsPocketMask);
+    basePaint = clamp(realCol + rimCol + crystalSealCol, 0.0, 1.0);
 
     // Clean Sobel height-channel bump normal (restrained on obsidian & center spine so sunlit ridge never bands)
     res.reliefH = ((pomH - 0.50) + (microStroke - 0.50) * inkZone * 0.08) * (1.0 - decalClear) * (1.0 - radomeMask) * (1.0 - nozzleMask) * (1.0 - clamp(max(finBlackFade, su30StabObs), 0.0, 1.0)) * 0.32;
-    fireBand = clamp(emMask * (0.65 + 0.35 * plasmaWave), 0.0, 1.0) * (1.0 - canopyFrameMask);
+    fireBand = clamp(max(emMask * (0.65 + 0.35 * travelWave), voidWindowMask * boltMask * 0.75), 0.0, 1.0) * (1.0 - canopyFrameMask);
     blackMask = max(max(canopyFrameMask, windscreenCollar), max(obsPocketMask * 0.96, irstMask * 0.85));
 
     // Clean aerospace panel seams ONLY on light wing plates / stabs (NEVER over SB-143 or heavy center spine brushwork!)
@@ -2812,12 +3083,15 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
       ? smoothstep(-0.45, -0.82, rn.z) * (1.0 - smoothstep(0.32, 0.65, abs(ax - 1.24))) * smoothstep(-5.8, -5.1, rp.z) * (1.0 - smoothstep(-3.6, -2.5, rp.z)) * smoothstep(-0.78, -0.58, rp.y) * (1.0 - smoothstep(-0.28, -0.06, rp.y)) * (1.0 - isTop * 0.65)
       : smoothstep(-0.62, -0.88, rn.z) * (1.0 - smoothstep(0.20, 0.44, abs(ax - 0.62))) * smoothstep(-3.75, -3.20, rp.z) * (1.0 - smoothstep(-2.40, -1.80, rp.z)) * (1.0 - isTop * 0.72);
 
-    emissive = (auraViolet + hotCore) * boostGain * (1.0 - radomeMask) * (1.0 - shroudCollar) * (1.0 - nozzleMask) * (1.0 - canopyFrameMask);
-    emissive += vec3(0.42, 0.16, 1.0) * (shockRing * 1.10 + intakeAperture * (0.16 + 0.36 * uSkinAB)) * (1.0 - radomeMask) * (1.0 - nozzleMask);
+    float implodeDim = mix(1.0, 0.36, ritImplodeEnv * 0.70);
+    float mythEmGate = (1.0 - radomeMask) * (1.0 - shroudCollar) * (1.0 - nozzleMask) * (1.0 - canopyFrameMask);
+    emissive = ((auraViolet + hotCore) * boostGain + voidParallaxEm + fractureRimEm) * implodeDim * mythEmGate;
+    emissive += (ritualEm + vec3(0.42, 0.16, 1.0) * (shockRing * 0.65 + intakeAperture * (0.14 + 0.30 * uSkinAB + 0.16 * uMythCharge))) * (1.0 - radomeMask) * (1.0 - nozzleMask) * (1.0 - canopyFrameMask);
 
-    // True satin-matte museum ivory (~0.46..0.56) while obsidian uses stealth velvet matte carbon (~0.82) so sunlit tails stay pitch black!
+    // True satin-matte museum ivory (~0.46..0.56), deep velvet carbon (~0.82), sleek crystal seal over parallax void (~0.26)
     paintRough = clamp(0.46 + cavityAO * 0.32 + (1.0 - pomH) * 0.14 + groove * 0.04, 0.44, 0.90);
     paintRough = mix(paintRough, 0.82, obsPocketMask * 0.94);
+    paintRough = mix(paintRough, 0.26, voidWindowMask * (0.38 + 0.24 * crystalSealF));
     paintRough = mix(paintRough, 0.16, clamp(fireBand, 0.0, 1.0));
     paintRough = mix(paintRough, 0.22, irstMask);
     paintMetal = mix(0.03, 0.86, irstMask);
@@ -3013,9 +3287,14 @@ FpSkinEval fpEvalSkin(vec3 rp, vec3 rnRaw, vec3 baseTex) {
   }
   basePaint = mix(basePaint, nozMetalCol, nozzleMask);
 
-  vec3 throatGlowCol = uSkinMode > 4.5 ? vec3(0.52, 0.34, 0.96) : vec3(0.95, 0.34, 0.08);
-  float mythThroatMask = uSkinMode > 4.5 ? smoothstep(0.60, 0.88, nozRadN) * (0.025 + 0.20 * uSkinAB) : (0.08 + 0.56 * uSkinAB);
-  emissive += throatGlowCol * nozzleMask * (1.0 - smoothstep(0.65, 0.92, nozRadN)) * mythThroatMask;
+  float mythScallop = 0.55 + 0.45 * pow(0.5 + 0.5 * cos(nozAng * 24.0 + sin(uSkinTime * 5.0) * 0.2), 1.8);
+  vec3 throatGlowCol = uSkinMode > 4.5
+    ? mix(vec3(0.48, 0.18, 1.00), vec3(0.96, 0.88, 1.00), smoothstep(0.62, 0.96, mythScallop) * (0.55 + 0.45 * uSkinAB))
+    : vec3(0.95, 0.34, 0.08);
+  float mythThroatMask = uSkinMode > 4.5
+    ? smoothstep(0.56, 0.84, nozRadN) * mythScallop * (0.14 + 0.24 * uMythCharge + 0.52 * uSkinAB)
+    : (0.08 + 0.56 * uSkinAB);
+  emissive += throatGlowCol * nozzleMask * (1.0 - smoothstep(0.68, 0.95, nozRadN)) * mythThroatMask;
 
   paintRough = mix(paintRough, uSkinMode > 4.5 ? 0.58 : 0.50, radomeMask);
   paintRough = mix(paintRough, 0.24, shroudCollar);
@@ -3081,7 +3360,7 @@ if (uSkinMode > 0.5) {
 #endif`,
         );
     };
-    mat.customProgramCacheKey = () => `${prevKey ? `${prevKey.call(mat)}|` : ''}solaris-jet-skin-v38-${isRivetLayer ? 1 : 0}`;
+    mat.customProgramCacheKey = () => `${prevKey ? `${prevKey.call(mat)}|` : ''}solaris-jet-skin-v40-${isRivetLayer ? 1 : 0}`;
     mat.needsUpdate = true;
     if (!this.hullSkinMats.includes(mat)) this.hullSkinMats.push(mat);
   }
@@ -3749,12 +4028,20 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         }
         if (hullPrefixes.some((p) => sm.name.startsWith(p))) {
           // Strip Sketchfab duplicate emissive/AO map bindings (`emissiveMap === map`, `aoMap === roughnessMap`)
-          // so combined GLB + Skin + Micro-PBR + CSM shaders stay strictly <= 13/16 texture units on ANGLE D3D11!
-          if (sm.emissiveMap && sm.emissiveMap === sm.map) {
+          // so combined GLB + Skin + Micro-PBR + CSM shaders stay strictly <= 14/16 texture units on ANGLE D3D11!
+          if (
+            sm.emissiveMap &&
+            (sm.emissiveMap === sm.map ||
+              (sm.emissiveMap.source && sm.map?.source && sm.emissiveMap.source === sm.map.source))
+          ) {
             sm.emissiveMap = null;
             sm.emissive?.setScalar(0);
           }
-          if (sm.aoMap && sm.aoMap === sm.roughnessMap) {
+          if (
+            sm.aoMap &&
+            (sm.aoMap === sm.roughnessMap ||
+              (sm.aoMap.source && sm.roughnessMap?.source && sm.aoMap.source === sm.roughnessMap.source))
+          ) {
             sm.aoMap = null;
           }
           this.patchHullSkinMaterial(sm as THREE.MeshPhysicalMaterial, sm.name.startsWith('a04b'));
@@ -3873,6 +4160,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         node === this.holoAuraGroup ||
         node === this.emberPoints ||
         node === this.mythArcsMesh ||
+        node === this.mythShockwaveGroup ||
+        node === this.mythStormLight ||
         node === this.bubble ||
         node === this.canopyFrame ||
         node === this.crew
@@ -4309,6 +4598,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       uniforms: {
         uTime: { value: 0 },
         uBoost: { value: 0 },
+        uCharge: this.skinU.uMythCharge,
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -4321,26 +4611,36 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         varying vec2 vUv;
         uniform float uTime;
         uniform float uBoost;
+        uniform float uCharge;
         void main() {
           vec2 p = vUv * 2.0 - 1.0;
           float r = length(p);
           float theta = atan(p.y, p.x);
-          // Smooth recessed twilight plasma collar at idle (zero radial cogwheel spokes!); swirls open with AB boost
-          float abVis = smoothstep(0.05, 0.58, uBoost);
-          float idleHarmonic = 0.86 + 0.14 * sin(theta * 3.0 + r * 6.0 - uTime * 4.5);
-          float swirlA = 0.5 + 0.5 * sin(theta * 5.0 + r * 8.0 - uTime * 15.0);
-          float swirlB = 0.5 + 0.5 * cos(theta * 7.0 - r * 9.0 + uTime * 19.0);
-          float wisps = mix(idleHarmonic, pow(mix(swirlA, swirlB, 0.45), 1.35), abVis);
-          // Smooth volumetric turbine glow (idle) & center-filled cobalt-lavender ion core (AB) — ZERO bright flat washer ring!
-          float chamberGlow = exp(-r * r * mix(3.4, 2.2, abVis)) * mix(0.32, 0.72, abVis) * wisps;
-          float rimFade = smoothstep(0.95, 0.48, r);
-          float flicker = 0.92 + 0.08 * sin(uTime * 28.0 + theta * 2.0);
-          float mask = chamberGlow * rimFade * flicker;
+          float abVis = smoothstep(0.05, 0.55, uBoost);
+          // Iconic 24-petal radial scalloped violet-white plasma turbine igniter ring (frame_7.6s.png)
+          float tooth = 0.5 + 0.5 * cos(theta * 24.0 + sin(uTime * 5.5) * 0.16);
+          float toothSharp = pow(tooth, 1.55);
+          float innerEdge = 0.44 + 0.14 * (1.0 - toothSharp);
+          float outerEdge = 0.86 + 0.04 * toothSharp;
+          float scallopedRing = smoothstep(innerEdge - 0.06, innerEdge + 0.05, r) * (1.0 - smoothstep(outerEdge - 0.06, outerEdge + 0.05, r));
+          // Sharp incandescent inner flame-tips pointing radially inward
+          float tipArc = exp(-pow((r - (innerEdge + 0.06)) / 0.065, 2.0)) * (0.45 + 0.55 * toothSharp);
+          float outerHalo = exp(-pow((r - 0.72) / 0.18, 2.0)) * (0.38 + 0.32 * tooth);
+          // Swirling electric plasma fill in center when Afterburner ignites (frame_8.6s.png)
+          float swirlA = 0.5 + 0.5 * sin(theta * 6.0 + r * 9.0 - uTime * 18.0);
+          float swirlB = 0.5 + 0.5 * cos(theta * 9.0 - r * 11.0 + uTime * 22.0);
+          float abCore = exp(-r * r * 2.6) * abVis * (0.55 + 0.45 * mix(swirlA, swirlB, 0.5));
+          float flicker = 0.90 + 0.10 * sin(uTime * 36.0 + theta * 4.0) * cos(uTime * 23.0 + tooth * 6.0);
+          float mask = (scallopedRing * (0.62 + 0.58 * toothSharp) + tipArc * 1.15 + outerHalo * 0.45 + abCore * 1.35) * smoothstep(0.98, 0.84, r) * flicker;
           if (mask < 0.012) discard;
-          vec3 azureRim = vec3(0.16, 0.42, 1.0);
-          vec3 violetCore = vec3(0.62, 0.48, 1.0);
-          vec3 col = mix(azureRim, violetCore, clamp((1.0 - r) * 0.65 + uBoost * 0.35, 0.0, 1.0));
-          float pwr = (0.34 + uBoost * 0.62) * mask;
+          vec3 deepViolet = vec3(0.42, 0.14, 1.00);
+          vec3 elecLavender = vec3(0.76, 0.48, 1.00);
+          vec3 whiteHot = vec3(0.98, 0.94, 1.00);
+          vec3 icyCyan = vec3(0.32, 0.90, 1.00);
+          vec3 ringCol = mix(deepViolet, elecLavender, smoothstep(0.25, 0.75, scallopedRing + toothSharp * 0.4));
+          ringCol = mix(ringCol, whiteHot, clamp(tipArc * 0.92 + pow(toothSharp, 2.2) * scallopedRing * 0.55, 0.0, 1.0));
+          vec3 col = mix(ringCol, mix(icyCyan, whiteHot, smoothstep(0.25, 0.90, abCore)), abVis * smoothstep(0.68, 0.12, r));
+          float pwr = (0.72 + uCharge * 0.48 + uBoost * 0.95) * mask;
           gl_FragColor = vec4(col * pwr, clamp(mask, 0.0, 1.0));
         }
       `,
@@ -6291,15 +6591,20 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.rebuildSolidEnvelope();
   }
 
-  /** Build floating 3D Holo-Aura wing/spine crests & 160-starburst thermal spark field. */
+  /** Build floating 3D Holo-Aura wing/spine crests, 3D Singularity Shockwave Shell, 3D lightning arcs & thermal spark field. */
   private setupSkinFX(): void {
     if (this.holoAuraGroup || this.emberPoints) return;
 
+    const mythSpriteTex = this.getMythSpriteTexture();
+
     const HOLO_VERT = /* glsl */ `
+      attribute float aRole;
       varying vec2 vUv;
       varying vec3 vLocalPos;
+      varying float vRole;
       void main() {
         vUv = uv;
+        vRole = aRole;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vLocalPos = wp.xyz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -6311,14 +6616,33 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       uniform float uGLoad;
       uniform float uPulseAge;
       uniform float uScale;
+      uniform float uSkinMode;
+      uniform float uMythCharge;
+      uniform float uMythRitual;
+      uniform sampler2D uMythSpriteTex;
       uniform vec3 uAccent;
       uniform vec3 uCore;
       uniform vec3 uWorldTint;
       varying vec2 vUv;
       varying vec3 vLocalPos;
+      varying float vRole;
 
       float ringBand(float r, float radius, float width) {
         return exp(-pow((r - radius) / width, 2.0));
+      }
+
+      vec2 holoRot2(vec2 p, float a) {
+        float c = cos(a);
+        float s = sin(a);
+        return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+      }
+
+      vec3 sampleMythCell(vec2 uv01, float col, float rowTop) {
+        if (uv01.x < 0.015 || uv01.x > 0.985 || uv01.y < 0.015 || uv01.y > 0.985) return vec3(0.0);
+        vec2 cellMin = vec2(col * 0.25 + 0.008, (3.0 - rowTop) * 0.25 + 0.008);
+        vec2 cellSize = vec2(0.25 - 0.016);
+        // Strip black-floor compression noise so additive quad edges remain 100% invisible
+        return max(texture2D(uMythSpriteTex, cellMin + uv01 * cellSize).rgb - vec3(0.05), vec3(0.0));
       }
 
       void main() {
@@ -6327,6 +6651,30 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         if (r > 1.0) discard;
 
         float gNorm = clamp((uGLoad - 1.0) / 8.0, 0.0, 1.0);
+        float pulseFlash = exp(-uPulseAge * 1.6) * step(uPulseAge, 3.0);
+
+        if (uSkinMode > 4.5) {
+          // Myth x Machine: restrained crisp additive floating dorsal Roaring Lion + Storm-Rune halo (ZERO grey box / ZERO fuzzy blobs)
+          float rFade = 1.0 - smoothstep(0.36, 0.49, length(vUv - 0.5));
+          if (rFade < 0.005) discard;
+          float spinSpeed = 0.42 + uMythCharge * 1.15 + uAB * 0.65 + uMythRitual * 0.95;
+          vec2 uvMandala = holoRot2(p, -uTime * spinSpeed * 0.72) * 0.5 + 0.5;
+          float breathe = 1.0 + 0.025 * sin(uTime * 2.4) + pulseFlash * 0.05;
+          vec2 uvEmblem = (p / breathe) * 0.5 + 0.5;
+
+          vec3 mandalaCol = sampleMythCell(uvMandala, 2.0, 2.0);
+          vec3 lionCol = sampleMythCell(uvEmblem * 1.12 - 0.06, 0.0, 2.0);
+          vec3 clean = mandalaCol * (0.42 + 0.25 * uMythCharge)
+                     + lionCol * (0.72 + 0.35 * uMythCharge + 0.35 * uMythRitual);
+          if (dot(clean, vec3(0.333)) * rFade < 0.015) discard;
+
+          float chargeVis = clamp(0.32 + 0.22 * uMythCharge + 0.16 * uMythRitual + 0.14 * pulseFlash, 0.30, 0.55) * uScale * rFade;
+          float flicker = 0.94 + 0.06 * sin(uTime * 22.0 + vRole * 9.0 + r * 5.0);
+          vec3 outCol = clean * vec3(0.84, 0.56, 1.0) * chargeVis * flicker;
+          gl_FragColor = vec4(outCol, 1.0);
+          return;
+        }
+
         float spin = uTime * (0.55 + uAB * 1.45 + gNorm * 1.25);
         float theta = atan(p.y, p.x);
 
@@ -6353,7 +6701,6 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         float crest = smoothstep(0.27, 0.255, tri) * smoothstep(0.15, 0.175, tri);
         float centerCore = exp(-r * r * 24.0);
 
-        float pulseFlash = exp(-uPulseAge * 1.6) * step(uPulseAge, 3.0);
         float ringWave = ringBand(r, fract(uTime * 0.32 + uPulseAge * 0.85) * 0.95, 0.032) * (0.30 + 0.70 * pulseFlash);
 
         float alpha = outerArc * (0.45 + 0.55 * max(ticks24, outerDash))
@@ -6381,6 +6728,10 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         uGLoad: { value: 1 },
         uPulseAge: { value: 99 },
         uScale: { value: 1 },
+        uSkinMode: this.skinU.uSkinMode,
+        uMythCharge: this.skinU.uMythCharge,
+        uMythRitual: this.skinU.uMythRitual,
+        uMythSpriteTex: { value: mythSpriteTex },
         uAccent: { value: new THREE.Color(0xff6218) },
         uCore: { value: new THREE.Color(0xffcf54) },
         uWorldTint: { value: new THREE.Color(0x62b6ff) },
@@ -6394,18 +6745,146 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     });
     this.disposables.push(this.holoAuraMat);
 
-    const quadGeo = new THREE.PlaneGeometry(1, 1);
-    quadGeo.rotateX(-Math.PI / 2);
-    this.disposables.push(quadGeo);
+    const makeRoleQuadGeo = (roleVal: number): THREE.PlaneGeometry => {
+      const geo = new THREE.PlaneGeometry(1, 1);
+      geo.rotateX(-Math.PI / 2);
+      const count = geo.attributes.position.count;
+      const roleArr = new Float32Array(count);
+      roleArr.fill(roleVal);
+      geo.setAttribute('aRole', new THREE.BufferAttribute(roleArr, 1));
+      this.disposables.push(geo);
+      return geo;
+    };
+    const wingQuadGeo = makeRoleQuadGeo(0);
+    const dorsalQuadGeo = makeRoleQuadGeo(1);
 
     const group = new THREE.Group();
     group.name = 'jet_holo_aura';
     group.userData.noAO = true;
     group.userData.noEnvelope = true;
-    // Intentionally leave floating reticle discs unattached so the sleek painted silhouette stays museum-pure;
-    // delicate molten trailing embers (below) serve as the refined kinetic particle accent.
+    // Sleek floating dorsal Roaring Lion + Storm-Rune halo only (hide bulky wingtip circles so jet silhouette stays 100% razor-clean!)
+    this.holoAuraQuads = [];
+    for (let i = 0; i < 3; i++) {
+      const m = new THREE.Mesh(i === 2 ? dorsalQuadGeo : wingQuadGeo, this.holoAuraMat);
+      m.name = i === 2 ? 'myth_holo_lion_crest' : `myth_holo_wing_${i}`;
+      m.visible = i === 2;
+      m.frustumCulled = false;
+      m.renderOrder = 7;
+      m.userData.noAO = true;
+      m.userData.noEnvelope = true;
+      group.add(m);
+      this.holoAuraQuads.push(m);
+    }
+    group.visible = false;
     this.holoAuraGroup = group;
     this.root.add(group);
+
+    // 3D Singularity Shockwave Shell (2 intersecting additive quads, visible=false when idle -> 0 GPU cost)
+    const SHOCK_VERT = /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `;
+    const SHOCK_FRAG = /* glsl */ `
+      uniform float uTime;
+      uniform float uAge;
+      uniform float uImplodeWeight;
+      uniform float uExpandProgress;
+      uniform float uIntensity;
+      uniform sampler2D uMythSpriteTex;
+      varying vec2 vUv;
+
+      vec2 swRot2(vec2 p, float a) {
+        float c = cos(a);
+        float s = sin(a);
+        return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+      }
+
+      vec3 swSampleCell(vec2 uv01, float col, float rowTop) {
+        if (uv01.x < 0.015 || uv01.x > 0.985 || uv01.y < 0.015 || uv01.y > 0.985) return vec3(0.0);
+        vec2 cellMin = vec2(col * 0.25 + 0.008, (3.0 - rowTop) * 0.25 + 0.008);
+        vec2 cellSize = vec2(0.25 - 0.016);
+        return max(texture2D(uMythSpriteTex, cellMin + uv01 * cellSize).rgb - vec3(0.06), vec3(0.0));
+      }
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float dist = length(vUv - 0.5);
+        // 100% HOLLOW center (Valorant competitive readability Rule #1: sculpted jet silhouette NEVER buried in white fog!)
+        float hollow = smoothstep(0.16, 0.30, dist) * (1.0 - smoothstep(0.41, 0.495, dist));
+        if (hollow < 0.005 || uIntensity < 0.005) discard;
+
+        // Sleek hollow fractured obsidian-violet shock ring (Row 1 Cell 0) + subtle counter-rotating storm halo (Row 1 Cell 2)
+        vec2 uvRing = swRot2(p, uTime * 1.9) * 0.5 + 0.5;
+        vec2 uvVortex = swRot2(p, -uTime * 4.4) * 0.5 + 0.5;
+
+        vec3 ringCol = swSampleCell(uvRing, 0.0, 1.0);
+        vec3 vortexCol = swSampleCell(uvVortex, 2.0, 1.0);
+
+        float implodeMix = clamp(uImplodeWeight, 0.0, 1.0);
+        float expandMix = 1.0 - implodeMix;
+        float ringMask = max(ringCol.r, max(ringCol.g, ringCol.b)) * (expandMix * 1.15 + implodeMix * 0.65)
+                       + max(vortexCol.r, max(vortexCol.g, vortexCol.b)) * (implodeMix * 0.72 + expandMix * (1.0 - uExpandProgress * 0.75) * 0.42);
+        ringMask *= hollow;
+        if (ringMask < 0.015) discard;
+
+        // Deep saturated electric ultraviolet (#7524FF) with thin crisp lavender-white jagged tips ONLY on sharpest outer ring peaks
+        vec3 deepUv = vec3(0.46, 0.14, 1.00);
+        vec3 crispTip = vec3(0.95, 0.88, 1.00);
+        vec3 tinted = mix(deepUv, crispTip, smoothstep(0.58, 1.08, ringMask) * 0.72);
+        // Strict peak cap <= 0.55 so HDR bloom stays sleek electric violet instead of blowing out to pure white
+        vec3 outRgb = tinted * clamp(ringMask * uIntensity, 0.0, 0.55);
+        gl_FragColor = vec4(outRgb, 1.0);
+      }
+    `;
+    this.mythShockwaveMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uAge: { value: 99 },
+        uImplodeWeight: { value: 0 },
+        uExpandProgress: { value: 0 },
+        uIntensity: { value: 0 },
+        uMythSpriteTex: { value: mythSpriteTex },
+      },
+      vertexShader: SHOCK_VERT,
+      fragmentShader: SHOCK_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.disposables.push(this.mythShockwaveMat);
+
+    // Radius = 1.0 unit plane so mesh.scale directly maps to shockwave radius in metres (2.8 -> 0.55 -> 14.5 m)
+    const shockGeo = new THREE.PlaneGeometry(2, 2);
+    this.disposables.push(shockGeo);
+
+    const swGroup = new THREE.Group();
+    swGroup.name = 'jet_myth_shockwave';
+    swGroup.visible = false;
+    swGroup.userData.noAO = true;
+    swGroup.userData.noEnvelope = true;
+
+    const discA = new THREE.Mesh(shockGeo, this.mythShockwaveMat);
+    discA.rotation.x = -Math.PI / 2; // Horizontal XZ sweep across wings & Hangar floor
+    discA.frustumCulled = false;
+    discA.renderOrder = 9;
+    discA.userData.noAO = true;
+    discA.userData.noEnvelope = true;
+
+    const discB = new THREE.Mesh(shockGeo, this.mythShockwaveMat);
+    discB.frustumCulled = false; // Vertical XY cross-section around fuselage & twin tails
+    discB.renderOrder = 9;
+    discB.userData.noAO = true;
+    discB.userData.noEnvelope = true;
+
+    swGroup.add(discA, discB);
+    this.mythShockwaveDiscA = discA;
+    this.mythShockwaveDiscB = discB;
+    this.mythShockwaveGroup = swGroup;
+    this.root.add(swGroup);
 
     // 48 Whisper-Fine Pinpoint HDR Trailing Embers from the Aft Flame Cores & Nozzles
     const SPARK_COUNT = 48;
@@ -6506,7 +6985,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
   }
 
   private setupMythArcMesh(): void {
-    const MAX_SEGS = 512;
+    const MAX_SEGS = 896;
     const g = new THREE.BufferGeometry();
     const pos = new Float32Array(MAX_SEGS * 4 * 3);
     const tan = new Float32Array(MAX_SEGS * 4 * 3);
@@ -6514,7 +6993,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     const uv = new Float32Array(MAX_SEGS * 4 * 2);
     const alpha = new Float32Array(MAX_SEGS * 4);
     const seed = new Float32Array(MAX_SEGS * 4);
-    const indices: number[] = [];
+    const indices = new Uint16Array(MAX_SEGS * 6);
     for (let i = 0; i < MAX_SEGS; i++) {
       const b = i * 4;
       side[b] = -1;
@@ -6525,7 +7004,13 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       uv[(b + 1) * 2 + 1] = 1;
       uv[(b + 2) * 2 + 1] = -1;
       uv[(b + 3) * 2 + 1] = 1;
-      indices.push(b, b + 1, b + 2, b + 2, b + 1, b + 3);
+      const io = i * 6;
+      indices[io] = b;
+      indices[io + 1] = b + 1;
+      indices[io + 2] = b + 2;
+      indices[io + 3] = b + 2;
+      indices[io + 4] = b + 1;
+      indices[io + 5] = b + 3;
     }
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aTangent', new THREE.BufferAttribute(tan, 3).setUsage(THREE.DynamicDrawUsage));
@@ -6533,7 +7018,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     g.setAttribute('aUv', new THREE.BufferAttribute(uv, 2).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aAlpha', new THREE.BufferAttribute(alpha, 1).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1).setUsage(THREE.DynamicDrawUsage));
-    g.setIndex(indices);
+    g.setIndex(new THREE.BufferAttribute(indices, 1));
     g.setDrawRange(0, 0);
     this.disposables.push(g);
 
@@ -6567,22 +7052,27 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       varying float vAlpha;
       varying float vSeed;
       void main() {
-        float taper = mix(0.55, 1.15, sin(vUv.x * 3.14159));
+        float taper = mix(0.55, 1.12, sin(vUv.x * 3.14159));
         float d = abs(vUv.y) / max(taper, 0.3);
-        float halo = exp(-d * 3.2);
-        float core = exp(-d * d * 55.0);
-        float tip = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x));
-        float flicker = 0.80 + 0.20 * sin(uTime * 42.0 + vSeed * 53.0);
-        float lum = (halo * 0.44 + core * 2.25) * tip * flicker * vAlpha * uBoostGlow;
+        // Razor-thin incandescent filament core wrapped in saturated #6E24FF electric violet plasma (frame_1.5s & frame_5.2s)
+        float halo = exp(-d * 3.8);
+        float midPlasma = exp(-d * d * 22.0);
+        float core = exp(-d * d * 98.0);
+        float tip = smoothstep(0.0, 0.07, vUv.x) * (1.0 - smoothstep(0.93, 1.0, vUv.x));
+        float travelWave = 0.74 + 0.26 * sin(vUv.x * 14.0 - uTime * 28.0 + vSeed * 19.0);
+        float travelSpike = pow(0.5 + 0.5 * sin(vUv.x * 14.0 - uTime * 28.0 + vSeed * 19.0), 4.0);
+        float flicker = 0.82 + 0.18 * sin(uTime * 46.0 + vSeed * 53.0);
+        float lum = (halo * 0.42 + midPlasma * 0.68 + core * (1.75 + travelSpike * 0.65)) * tip * flicker * travelWave * vAlpha * uBoostGlow;
         if (lum < 0.01) discard;
-        vec3 col = mix(vec3(0.44, 0.14, 1.0), vec3(1.0, 0.99, 1.0), clamp(core * 1.4, 0.0, 1.0));
-        gl_FragColor = vec4(col * lum, clamp((halo * 0.62 + core) * tip * vAlpha, 0.0, 1.0));
+        vec3 col = mix(vec3(0.431, 0.141, 1.0), vec3(0.710, 0.420, 1.00), clamp(midPlasma * 1.15, 0.0, 1.0));
+        col = mix(col, vec3(1.0, 0.985, 1.0), clamp(core * 1.35 + travelSpike * core * 0.3, 0.0, 1.0));
+        gl_FragColor = vec4(col * lum, clamp((halo * 0.58 + core) * tip * vAlpha, 0.0, 0.95));
       }
     `;
     this.mythArcsMat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uHalfWidth: { value: 0.125 },
+        uHalfWidth: { value: 0.085 },
         uBoostGlow: { value: 1.0 },
       },
       vertexShader: ARC_VERT,
@@ -6598,15 +7088,35 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     mesh.frustumCulled = false;
     mesh.renderOrder = 8;
     mesh.userData.noAO = true;
+    mesh.userData.noEnvelope = true;
     mesh.visible = false;
     this.mythArcsMesh = mesh;
     this.root.add(mesh);
+
+    // Lightweight live violet storm PointLight casting real flickering purple light onto marble wings & Hangar wet floor
+    const stormLight = new THREE.PointLight(0x9d4edd, 0, 26, 1.6);
+    stormLight.name = 'jet_myth_storm_light';
+    stormLight.castShadow = false;
+    stormLight.position.set(0, 0.35, 1.2);
+    stormLight.userData.noEnvelope = true;
+    this.mythStormLight = stormLight;
+    this.root.add(stormLight);
+    this.disposables.push(stormLight);
+
+    // Pre-allocate ALL scratch arrays ONCE (4 recursion levels x 32 stations = 128 floats each -> ZERO GC in rebuildMythArcs!)
     this.mythArcState = {
       timer: 0,
       rng: 91837,
-      pts: new Float32Array(512 * 3),
-      segSeeds: new Float32Array(MAX_SEGS),
-      segTs: new Float32Array(MAX_SEGS * 2),
+      segIdx: 0,
+      maxSegs: MAX_SEGS,
+      scratchX: new Float32Array(128),
+      scratchY: new Float32Array(128),
+      scratchZ: new Float32Array(128),
+      posBuf: pos,
+      tanBuf: tan,
+      uvBuf: uv,
+      alpBuf: alpha,
+      sedBuf: seed,
     };
     this.rebuildMythArcs();
   }
@@ -6617,118 +7127,238 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     return this.mythArcState.rng / 2147483647;
   }
 
+  /** Zero-allocation recursive multi-branch 3D jagged plasma filament builder writing into pre-allocated mythArcState buffers. */
+  private pushMythChain(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    rawSteps: number,
+    jitter: number,
+    arcAlpha: number,
+    forkDepth: number,
+    recLevel = 0,
+    branchSpread = 0.24,
+  ): void {
+    const st = this.mythArcState;
+    if (!st || !st.posBuf || !st.tanBuf || !st.uvBuf || !st.alpBuf || !st.sedBuf) return;
+    if (recLevel >= 4 || st.segIdx >= st.maxSegs) return;
+
+    const steps = rawSteps > 30 ? 30 : rawSteps < 2 ? 2 : rawSteps;
+    const baseOff = recLevel * 32;
+    const tmpX = st.scratchX;
+    const tmpY = st.scratchY;
+    const tmpZ = st.scratchZ;
+    const seedVal = this.nextMythRand();
+
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const env = Math.sin(t * Math.PI);
+      const k1 = (this.nextMythRand() - 0.5) * jitter * env;
+      const k2 = Math.sin(t * 17.0 + seedVal * 29.0) * jitter * 0.28 * env;
+      const mid = i > 0 && i < steps ? 1 : 0;
+      tmpX[baseOff + i] = x0 + (x1 - x0) * t + mid * (k1 + k2);
+      tmpY[baseOff + i] = y0 + (y1 - y0) * t + mid * ((this.nextMythRand() - 0.5) * jitter * 0.80 * env + 0.04 * env);
+      tmpZ[baseOff + i] = z0 + (z1 - z0) * t + mid * ((this.nextMythRand() - 0.5) * jitter * env);
+    }
+
+    const pos = st.posBuf;
+    const tan = st.tanBuf;
+    const uv = st.uvBuf;
+    const alp = st.alpBuf;
+    const sed = st.sedBuf;
+    const maxSegs = st.maxSegs;
+
+    for (let i = 0; i < steps && st.segIdx < maxSegs; i++) {
+      const ax = tmpX[baseOff + i];
+      const ay = tmpY[baseOff + i];
+      const az = tmpZ[baseOff + i];
+      const bx = tmpX[baseOff + i + 1];
+      const by = tmpY[baseOff + i + 1];
+      const bz = tmpZ[baseOff + i + 1];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const dz = bz - az;
+      const inv = 1 / Math.max(1e-4, Math.hypot(dx, dy, dz));
+      const tx = dx * inv;
+      const ty = dy * inv;
+      const tz = dz * inv;
+      const u0 = i / steps;
+      const u1 = (i + 1) / steps;
+      const b = st.segIdx * 4;
+      for (let k = 0; k < 2; k++) {
+        const v = b + k;
+        pos[v * 3] = ax;
+        pos[v * 3 + 1] = ay;
+        pos[v * 3 + 2] = az;
+        uv[v * 2] = u0;
+      }
+      for (let k = 2; k < 4; k++) {
+        const v = b + k;
+        pos[v * 3] = bx;
+        pos[v * 3 + 1] = by;
+        pos[v * 3 + 2] = bz;
+        uv[v * 2] = u1;
+      }
+      for (let k = 0; k < 4; k++) {
+        const v = b + k;
+        tan[v * 3] = tx;
+        tan[v * 3 + 1] = ty;
+        tan[v * 3 + 2] = tz;
+        alp[v] = arcAlpha;
+        sed[v] = seedVal;
+      }
+      st.segIdx++;
+    }
+
+    if (forkDepth > 0 && recLevel < 3 && st.segIdx + 8 < maxSegs && steps >= 6) {
+      const branches = forkDepth > 1 ? 2 : 1;
+      for (let br = 0; br < branches; br++) {
+        const fi = Math.max(1, Math.floor(steps * (0.24 + this.nextMythRand() * 0.50)));
+        const fx = tmpX[baseOff + fi];
+        const fy = tmpY[baseOff + fi];
+        const fz = tmpZ[baseOff + fi];
+        this.pushMythChain(
+          fx,
+          fy,
+          fz,
+          fx + (this.nextMythRand() - 0.5) * branchSpread,
+          fy + (this.nextMythRand() - 0.45) * branchSpread * 0.85,
+          fz + (0.06 + this.nextMythRand() * 0.45) * branchSpread,
+          6,
+          jitter * 0.48,
+          arcAlpha * 0.62,
+          forkDepth - 1,
+          recLevel + 1,
+          branchSpread * 0.65,
+        );
+      }
+    }
+  }
+
   private rebuildMythArcs(): void {
     const mesh = this.mythArcsMesh;
     const st = this.mythArcState;
     if (!mesh || !st) return;
     const g = mesh.geometry;
-    const posAttr = g.attributes.position as THREE.BufferAttribute;
-    const tanAttr = g.attributes.aTangent as THREE.BufferAttribute;
-    const uvAttr = g.attributes.aUv as THREE.BufferAttribute;
-    const aAttr = g.attributes.aAlpha as THREE.BufferAttribute;
-    const sAttr = g.attributes.aSeed as THREE.BufferAttribute;
-    const pos = posAttr.array as Float32Array;
-    const tan = tanAttr.array as Float32Array;
-    const uv = uvAttr.array as Float32Array;
-    const alp = aAttr.array as Float32Array;
-    const sed = sAttr.array as Float32Array;
-    const MAX_SEGS = 512;
-    let segIdx = 0;
+    st.segIdx = 0;
 
-    const pushChain = (
-      x0: number, y0: number, z0: number,
-      x1: number, y1: number, z1: number,
-      steps: number, jitter: number, arcAlpha: number, forkDepth: number,
-    ): void => {
-      const seedVal = this.nextMythRand();
-      const tmpX = new Float32Array(steps + 1);
-      const tmpY = new Float32Array(steps + 1);
-      const tmpZ = new Float32Array(steps + 1);
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const env = Math.sin(t * Math.PI);
-        // Multi-octave angular zig-zag displacement for realistic jagged plasma discharge (never straight wire segments!)
-        const k1 = (this.nextMythRand() - 0.5) * jitter * env;
-        const k2 = Math.sin(t * 17.0 + seedVal * 29.0) * jitter * 0.28 * env;
-        tmpX[i] = x0 + (x1 - x0) * t + (i > 0 && i < steps ? k1 + k2 : 0);
-        tmpY[i] = y0 + (y1 - y0) * t + (i > 0 && i < steps ? (this.nextMythRand() - 0.5) * jitter * 0.78 * env + 0.04 * env : 0);
-        tmpZ[i] = z0 + (z1 - z0) * t + (i > 0 && i < steps ? (this.nextMythRand() - 0.5) * jitter * env : 0);
-      }
-      for (let i = 0; i < steps && segIdx < MAX_SEGS; i++) {
-        const ax = tmpX[i], ay = tmpY[i], az = tmpZ[i];
-        const bx = tmpX[i + 1], by = tmpY[i + 1], bz = tmpZ[i + 1];
-        const dx = bx - ax, dy = by - ay, dz = bz - az;
-        const inv = 1 / Math.max(1e-4, Math.hypot(dx, dy, dz));
-        const tx = dx * inv, ty = dy * inv, tz = dz * inv;
-        const u0 = i / steps;
-        const u1 = (i + 1) / steps;
-        const b = segIdx * 4;
-        for (let k = 0; k < 2; k++) {
-          const v = b + k;
-          pos[v * 3] = ax; pos[v * 3 + 1] = ay; pos[v * 3 + 2] = az;
-          uv[v * 2] = u0;
-        }
-        for (let k = 2; k < 4; k++) {
-          const v = b + k;
-          pos[v * 3] = bx; pos[v * 3 + 1] = by; pos[v * 3 + 2] = bz;
-          uv[v * 2] = u1;
-        }
-        for (let k = 0; k < 4; k++) {
-          const v = b + k;
-          tan[v * 3] = tx; tan[v * 3 + 1] = ty; tan[v * 3 + 2] = tz;
-          alp[v] = arcAlpha;
-          sed[v] = seedVal;
-        }
-        segIdx++;
-      }
-      if (forkDepth > 0 && segIdx + 8 < MAX_SEGS && steps >= 6) {
-        const branches = forkDepth > 1 ? 2 : 1;
-        for (let br = 0; br < branches; br++) {
-          const fi = Math.max(1, Math.floor(steps * (0.28 + this.nextMythRand() * 0.45)));
-          const fx = tmpX[fi], fy = tmpY[fi], fz = tmpZ[fi];
-          pushChain(
-            fx, fy, fz,
-            fx + (this.nextMythRand() - 0.5) * 0.12,
-            fy + (this.nextMythRand() - 0.45) * 0.10,
-            fz + 0.05 + this.nextMythRand() * 0.10,
-            6, jitter * 0.42, arcAlpha * 0.58, forkDepth - 1,
-          );
-        }
-      }
-    };
+    const charge = this.skinU.uMythCharge.value;
+    const ab = this.skinU.uSkinAB.value;
+    const ritual = this.skinU.uMythRitual.value;
+    const pulseActive = this.skinU.uSkinPulseAge.value < 1.5;
+    const highEnergy = Math.max(charge, ab, ritual);
+    const dynFork = highEnergy > 0.58 ? 2 : 1;
+    const jitBoost = 1.0 + highEnergy * 0.68;
 
     const isGripen = this.airframeId === 'gripen';
     const isKestrel = this.airframeId === 'kestrel';
     if (isGripen) {
-      for (const s of [-1, 1]) {
-        pushChain(s * 0.46, -0.26, -4.65, s * 0.82, -0.22, -2.05, 16, 0.10, 1.0, 1);
-        pushChain(s * 1.12, 0.14, -1.85, s * 3.45, 0.04, 1.85, 18, 0.10, 0.96, 1);
+      for (let s = -1; s <= 1; s += 2) {
+        // Chin intake conduit
+        this.pushMythChain(s * 0.46, -0.26, -4.65, s * 0.84, -0.22, -2.02, 16, 0.11 * jitBoost, 1.0, 1, 0, 0.22);
+        // Canard-to-delta-tip storm forks scaling with charge & AB
+        const tipX = s * (3.15 + highEnergy * 0.92);
+        this.pushMythChain(s * 1.10, 0.18, -2.15, tipX, -0.06 + highEnergy * 0.08, 2.25, 20, 0.14 * jitBoost, 0.98, dynFork, 0, 0.34);
+        if (highEnergy > 0.42) {
+          // Wing trailing-edge storm whip
+          this.pushMythChain(s * 1.15, 0.06, 1.92, s * (3.65 + highEnergy * 0.45), -0.10, 2.55, 16, 0.15 * jitBoost, 0.92, 1, 0, 0.28);
+        }
       }
-      pushChain(0.0, 0.86, 2.25, (this.nextMythRand() - 0.5) * 0.05, 2.20, 4.10, 16, 0.09, 0.96, 1);
+      // Single vertical fin climbing arc
+      this.pushMythChain(0.0, 0.86, 2.25, (this.nextMythRand() - 0.5) * 0.08, 2.40, 4.45, 16, 0.11 * jitBoost, 0.96, dynFork, 0, 0.26);
+      // Hangar floor grounding bolts (y = -1.62)
+      if (this.mythGroundMode && (charge > 0.18 || ritual > 0.05 || pulseActive)) {
+        this.pushMythChain(
+          -1.25, -0.35, 0.55,
+          -1.78 + (this.nextMythRand() - 0.5) * 0.55, -1.62, 0.92 + (this.nextMythRand() - 0.5) * 0.55,
+          16, 0.22 * jitBoost, 0.94, 2, 0, 0.40,
+        );
+        this.pushMythChain(
+          1.28, -0.35, 1.65,
+          1.84 + (this.nextMythRand() - 0.5) * 0.55, -1.62, 1.95 + (this.nextMythRand() - 0.5) * 0.55,
+          16, 0.22 * jitBoost, 0.94, 2, 0, 0.40,
+        );
+      }
     } else if (isKestrel) {
-      for (const s of [-1, 1]) {
-        pushChain(s * 1.35, 0.30, -2.1, s * 5.25, 0.14, 4.1, 18, 0.30, 0.96, 2);
+      for (let s = -1; s <= 1; s += 2) {
+        this.pushMythChain(s * 1.35, 0.30, -2.1, s * (5.15 + highEnergy * 0.55), 0.14, 4.1, 18, 0.28 * jitBoost, 0.96, 2, 0, 0.36);
       }
-      pushChain(-1.8, 2.4, 6.8, 1.8, 2.4, 6.8, 14, 0.28, 0.88, 1);
+      this.pushMythChain(-1.8, 2.4, 6.8, 1.8, 2.4, 6.8, 16, 0.28 * jitBoost, 0.92, 1, 0, 0.32);
+      if (this.mythGroundMode && (charge > 0.18 || ritual > 0.05 || pulseActive)) {
+        this.pushMythChain(-1.65, -0.30, 1.2, -2.15 + (this.nextMythRand() - 0.5) * 0.6, -1.62, 1.6, 16, 0.22 * jitBoost, 0.92, 1, 0, 0.36);
+        this.pushMythChain(1.65, -0.30, 1.8, 2.18 + (this.nextMythRand() - 0.5) * 0.6, -1.62, 2.2, 16, 0.22 * jitBoost, 0.92, 1, 0, 0.36);
+      }
     } else {
-      // Su-30MKI tightly surface-hugging arcs along true measured mesh contours (chin, LERX shoulder, wing chord & vertical fin hinge)
-      for (const s of [-1, 1]) {
-        pushChain(s * 0.52, -0.32, -10.10, s * 1.28, -0.36, -5.50, 18, 0.09, 0.96, 1);
-        pushChain(s * 0.88, 0.48, -4.65, s * 1.78, 0.28, -1.35, 18, 0.09, 0.96, 1);
-        pushChain(s * 1.92, 0.22, 1.75, s * 5.90, 0.04, 2.52, 18, 0.09, 0.94, 1);
-        // Hug true vertical-fin rudder hinge chord at x = ±2.13 (z: 3.92..5.02, y: 1.05..2.88 — ZERO air-gap overhang!)
-        pushChain(s * 2.12, 1.05, 3.92, s * 2.13, 2.88, 5.02, 16, 0.06, 0.92, 0);
+      // Su-30MKI anatomical storm arcs matching frame_1.5s, frame_5.2s, frame_7.6s & frame_8.6s
+      for (let s = -1; s <= 1; s += 2) {
+        // 1. Chin / forward cheek plasma conduit feeding aft toward intake lip (frame_1.5s)
+        this.pushMythChain(s * 0.52, -0.32, -10.10, s * 1.28, -0.36, -5.50, 16, 0.10 * jitBoost, 0.96, 1, 0, 0.24);
+        // 2. LERX shoulder -> roaring Lion brow & mane forks (frame_1.5s)
+        this.pushMythChain(s * 0.86, 0.46, -4.75, s * 1.84, 0.32, -1.25, 18, 0.13 * jitBoost, 0.98, dynFork, 0, 0.36);
+        // 3. Wing leading/mid-chord -> wingtip storm whips (dynamic reach scales to +-7.45 m wingtips with charge & AB! frame_7.6s & 8.6s)
+        const wingEndX = s * (5.55 + highEnergy * 1.92);
+        const wingEndY = 0.04 + highEnergy * 0.14;
+        this.pushMythChain(s * 1.92, 0.22, 1.78, wingEndX, wingEndY, 2.52, 20, 0.16 * jitBoost, 0.96, dynFork, 0, 0.44);
+        // 4. Twin vertical tail rudder climbing bolts (frame_5.2s)
+        this.pushMythChain(s * 2.11, 0.92, 3.88, s * 2.15, 3.42, 5.42, 18, 0.11 * jitBoost, 0.96, dynFork, 0, 0.34);
       }
-      // Single razor-tight dorsal stinger tailcone plasma filament inside tailboom envelope
-      pushChain(0.0, 0.06, 6.05, (this.nextMythRand() - 0.5) * 0.06, 0.14, 7.65, 14, 0.07, 0.88, 1);
+      // 5. High-charge cross-tail Tesla plasma bridge crackling BETWEEN left and right vertical tail tips!
+      if (charge > 0.52 || ritual > 0.15 || ab > 0.42) {
+        this.pushMythChain(-2.14, 3.35, 5.42, 2.14, 3.35, 5.42, 20, 0.34 * jitBoost, 0.94, 2, 0, 0.52);
+      }
+      // 6. Dorsal stinger plasma tail inside tailboom envelope
+      this.pushMythChain(0.0, 0.06, 6.05, (this.nextMythRand() - 0.5) * 0.10, 0.14, 7.85, 14, 0.09 * jitBoost, 0.90, 1, 0, 0.24);
+      // 7. Hangar floor grounding bolts snapping from ventral wing/intake roots down to y = -1.78 wet epoxy deck (frame_1.5s & frame_8.6s!)
+      if (this.mythGroundMode && (charge > 0.18 || ritual > 0.05 || pulseActive)) {
+        // Port forward intake/gear-bay grounding bolt (frame_1.5s)
+        this.pushMythChain(
+          -1.45, -0.66, -2.35,
+          -1.92 + (this.nextMythRand() - 0.5) * 0.65, -1.78, -2.05 + (this.nextMythRand() - 0.5) * 0.65,
+          16, 0.26 * jitBoost, 0.96, 2, 0, 0.46,
+        );
+        // Starboard aft wing/tail-root grounding bolt (frame_8.6s!)
+        this.pushMythChain(
+          2.18, -0.36, 3.35,
+          2.68 + (this.nextMythRand() - 0.5) * 0.72, -1.78, 3.98 + (this.nextMythRand() - 0.5) * 0.72,
+          16, 0.28 * jitBoost, 0.98, 2, 0, 0.48,
+        );
+        if (highEnergy > 0.58) {
+          // Overload third grounding arc from port aft wing root
+          this.pushMythChain(
+            -2.18, -0.36, 3.12,
+            -2.72 + (this.nextMythRand() - 0.5) * 0.72, -1.78, 3.74 + (this.nextMythRand() - 0.5) * 0.72,
+            16, 0.28 * jitBoost, 0.94, 1, 0, 0.44,
+          );
+        }
+      }
     }
 
-    g.setDrawRange(0, segIdx * 6);
-    posAttr.needsUpdate = true;
-    tanAttr.needsUpdate = true;
-    uvAttr.needsUpdate = true;
-    aAttr.needsUpdate = true;
-    sAttr.needsUpdate = true;
+    // 8. Localized click-strike bolts: 3 high-energy branched lightning bolts snapping straight into mythStrikePoint for 0.65 s!
+    if (this.mythStrikeAge < 0.65) {
+      const fade = 1 - this.mythStrikeAge / 0.65;
+      const sx = this.mythStrikePoint.x;
+      const sy = this.mythStrikePoint.y;
+      const sz = this.mythStrikePoint.z;
+      const sideSign = sx >= 0 ? 1 : -1;
+      const finX = isGripen ? 0.0 : isKestrel ? sideSign * 1.6 : sideSign * 2.14;
+      const finY = isGripen ? 2.35 : isKestrel ? 2.3 : 3.35;
+      const finZ = isGripen ? 4.35 : isKestrel ? 6.5 : 5.35;
+      const wingX = isGripen ? sideSign * 3.8 : isKestrel ? sideSign * 5.2 : sideSign * 6.8;
+      const wingZ = isGripen ? 2.4 : isKestrel ? 4.0 : 2.5;
+      this.pushMythChain(0.0, isGripen ? 0.85 : 1.35, isGripen ? -2.2 : -3.2, sx, sy, sz, 16, 0.28, fade, 2, 0, 0.42);
+      this.pushMythChain(finX, finY, finZ, sx, sy, sz, 16, 0.30, fade * 0.95, 2, 0, 0.44);
+      this.pushMythChain(wingX, 0.12, wingZ, sx, sy, sz, 16, 0.28, fade * 0.90, 1, 0, 0.40);
+    }
+
+    g.setDrawRange(0, st.segIdx * 6);
+    (g.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aTangent as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aUv as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aSeed as THREE.BufferAttribute).needsUpdate = true;
   }
 
   private nextEmberRand(): number {
@@ -6799,36 +7429,48 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
 
   private repositionSkinFX(): void {
     const q = this.holoAuraQuads;
-    if (q.length < 3) return;
-    if (this.airframeId === 'gripen') {
-      // Crisp gyro-halos around wingtip launchers & over aft delta spine (clear of roundels)
-      q[0].position.set(-4.05, 0.06, 2.55);
-      q[0].scale.setScalar(1.95);
-      q[0].rotation.set(0, 0, 0.06);
-      q[1].position.set(4.05, 0.06, 2.55);
-      q[1].scale.setScalar(1.95);
-      q[1].rotation.set(0, 0, -0.06);
-      q[2].position.set(0, 1.15, 0.85);
-      q[2].scale.setScalar(2.15);
-      q[2].rotation.set(0, 0, 0);
-    } else if (this.airframeId === 'kestrel') {
-      q[0].position.set(-5.35, 0.14, 3.8);
-      q[0].scale.setScalar(2.2);
-      q[1].position.set(5.35, 0.14, 3.8);
-      q[1].scale.setScalar(2.2);
-      q[2].position.set(0, 1.35, 1.2);
-      q[2].scale.setScalar(2.35);
-    } else {
-      // Su-30MKI wingtip tactical gyro-halos + twin-tail crown crest (clear of wing roundels!)
-      q[0].position.set(-7.15, 0.16, 2.55);
-      q[0].scale.setScalar(2.45);
-      q[0].rotation.set(0, 0, 0.05);
-      q[1].position.set(7.15, 0.16, 2.55);
-      q[1].scale.setScalar(2.45);
-      q[1].rotation.set(0, 0, -0.05);
-      q[2].position.set(0, 2.05, 2.75);
-      q[2].scale.setScalar(3.15);
-      q[2].rotation.set(0, 0, 0);
+    if (q.length >= 3) {
+      q[0].visible = false;
+      q[1].visible = false;
+      q[2].visible = true;
+      if (this.airframeId === 'gripen') {
+        q[0].position.set(-4.05, 0.06, 2.55);
+        q[0].scale.setScalar(1.35);
+        q[0].rotation.set(0, 0, 0.06);
+        q[1].position.set(4.05, 0.06, 2.55);
+        q[1].scale.setScalar(1.35);
+        q[1].rotation.set(0, 0, -0.06);
+        q[2].position.set(0, 1.25, 0.85);
+        q[2].scale.setScalar(1.45);
+        q[2].rotation.set(0, 0, 0);
+      } else if (this.airframeId === 'kestrel') {
+        q[0].position.set(-5.35, 0.14, 3.8);
+        q[0].scale.setScalar(1.50);
+        q[1].position.set(5.35, 0.14, 3.8);
+        q[1].scale.setScalar(1.50);
+        q[2].position.set(0, 1.45, 1.2);
+        q[2].scale.setScalar(1.60);
+      } else {
+        // Su-30MKI: sleek restrained floating dorsal Roaring Lion / Storm-Rune halo above twin tails (zero bulky wingtip circles!)
+        q[0].position.set(-7.15, 0.16, 2.55);
+        q[0].scale.setScalar(1.55);
+        q[0].rotation.set(0, 0, 0.05);
+        q[1].position.set(7.15, 0.16, 2.55);
+        q[1].scale.setScalar(1.55);
+        q[1].rotation.set(0, 0, -0.05);
+        q[2].position.set(0, 2.25, 2.55);
+        q[2].scale.setScalar(2.05);
+        q[2].rotation.set(0, 0, 0);
+      }
+    }
+    if (this.mythShockwaveGroup) {
+      if (this.airframeId === 'gripen') {
+        this.mythShockwaveGroup.position.set(0, 0.15, 0.2);
+      } else if (this.airframeId === 'kestrel') {
+        this.mythShockwaveGroup.position.set(0, 0.20, 0.8);
+      } else {
+        this.mythShockwaveGroup.position.set(0, 0.25, -0.4);
+      }
     }
     if (this.emberState) {
       for (let i = 0; i < this.emberState.age.length; i++) {
@@ -6851,13 +7493,19 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       this.emberMat.uniforms.uCore.value.setHex(spec.coreHex);
     }
     if (this.holoAuraGroup) {
-      this.holoAuraGroup.visible = isCustom && this.holoAuraEnabled;
+      this.holoAuraGroup.visible = isMyth && this.holoAuraEnabled && !this.insideOn;
     }
     if (this.emberPoints) {
       this.emberPoints.visible = isCustom && this.holoAuraEnabled && !isMyth;
     }
     if (this.mythArcsMesh) {
       this.mythArcsMesh.visible = isMyth && this.holoAuraEnabled && !this.insideOn;
+    }
+    if (this.mythShockwaveGroup && (!isMyth || this.insideOn)) {
+      this.mythShockwaveGroup.visible = false;
+    }
+    if (this.mythStormLight && (!isMyth || this.insideOn)) {
+      this.mythStormLight.intensity = 0;
     }
     if (this.rig) {
       for (const rt of this.rig.turbineRotors) rt.visible = true;
@@ -6870,31 +7518,125 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
 
   private updateSkinFX(dt: number, timeSec: number, abBoost: number, gLoad: number, speedNorm: number): void {
     const isCustom = this.skinId !== 'stock' && !this.insideOn;
-    const mythActive = this.skinId === 'myth_sovereign' && this.holoAuraEnabled && !this.insideOn;
+    const isMyth = this.skinId === 'myth_sovereign';
+    const mythActive = isMyth && this.holoAuraEnabled && !this.insideOn;
+    const charge = this.skinU.uMythCharge.value;
+    const ritual = this.skinU.uMythRitual.value;
+    const ritualPhase = this.skinU.uMythRitualPhase.value;
+
+    // Show Myth 3D holographic sprite crests ONLY on Myth × Machine (other painted skins stay 100% untouched!)
     if (this.holoAuraGroup) {
-      this.holoAuraGroup.visible = false;
+      this.holoAuraGroup.visible = mythActive;
     }
     if (this.emberPoints) {
-      this.emberPoints.visible = isCustom && this.holoAuraEnabled && (this.skinId !== 'myth_sovereign' || abBoost > 0.15);
+      this.emberPoints.visible = isCustom && this.holoAuraEnabled && (!isMyth || abBoost > 0.15 || charge > 0.72);
     }
     if (this.mythArcsMesh) {
       this.mythArcsMesh.visible = mythActive;
     }
+
+    // Update 3D Hollow Electric-Violet Shockwave Ring (tight 0.72 s: 0-0.11 s hollow implosion -> 0.11-0.72 s sleek expansion, visible=false when idle)
+    if (this.mythShockwaveGroup && this.mythShockwaveMat) {
+      if (isMyth && !this.insideOn && this.mythShockwaveAge < 0.72) {
+        this.mythShockwaveAge += dt;
+        const age = this.mythShockwaveAge;
+        if (age >= 0.72) {
+          this.mythShockwaveGroup.visible = false;
+        } else {
+          this.mythShockwaveGroup.visible = true;
+          let radM: number;
+          let implodeW: number;
+          let expProg: number;
+          let intensity: number;
+          if (age < 0.11) {
+            const tImp = age / 0.11;
+            const easeImp = tImp * tImp * (3 - 2 * tImp);
+            radM = 2.4 + (0.95 - 2.4) * easeImp;
+            implodeW = 1.0 - easeImp * 0.25;
+            expProg = 0;
+            intensity = 0.24 + 0.28 * easeImp;
+            this.mythShockwaveSpin += dt * 10.5;
+          } else {
+            const tExp = (age - 0.11) / 0.61;
+            const springOut = 1 - Math.pow(1 - tExp, 3.0);
+            radM = 0.95 + (13.5 - 0.95) * springOut;
+            implodeW = 0;
+            expProg = tExp;
+            // Strict peak cap <= 0.55 so shockwave reads as a crisp electric-violet ring instead of a white-out cloud
+            intensity = Math.pow(1 - tExp, 1.65) * 0.55;
+            this.mythShockwaveSpin += dt * (4.0 * (1 - tExp * 0.55));
+          }
+          this.mythShockwaveGroup.scale.setScalar(radM);
+          if (this.mythShockwaveDiscA) this.mythShockwaveDiscA.rotation.z = this.mythShockwaveSpin;
+          if (this.mythShockwaveDiscB) this.mythShockwaveDiscB.rotation.z = -this.mythShockwaveSpin * 0.85;
+          const swu = this.mythShockwaveMat.uniforms;
+          swu.uTime.value = timeSec;
+          swu.uAge.value = age;
+          swu.uImplodeWeight.value = implodeW;
+          swu.uExpandProgress.value = expProg;
+          swu.uIntensity.value = intensity;
+        }
+      } else {
+        this.mythShockwaveGroup.visible = false;
+      }
+    }
+
+    // Compute live flickering purple lightning flash [0..1] & drive real violet PointLight onto marble wings + Hangar wet floor
+    if (isMyth && !this.insideOn) {
+      const swFlash = this.mythShockwaveAge < 0.72 ? Math.exp(-Math.max(0, this.mythShockwaveAge - 0.10) * 4.5) : 0;
+      const ritClimax = ritualPhase < 2.6 ? Math.exp(-Math.pow((ritualPhase - 1.35) / 0.28, 2)) * ritual : 0;
+      const strikeFlash = this.mythStrikeAge < 0.65 ? (1 - this.mythStrikeAge / 0.65) * 0.85 : 0;
+      const strobe =
+        0.55 +
+        0.25 * Math.sin(timeSec * 31.0) * Math.cos(timeSec * 19.0) +
+        0.20 * Math.pow(0.5 + 0.5 * Math.sin(timeSec * 53.0 + charge * 7.0), 3.0);
+      const baseFlash = (0.14 + charge * 0.52 + abBoost * 0.28) * strobe;
+      this.mythStormFlash = THREE.MathUtils.clamp(Math.max(baseFlash, swFlash, ritClimax, strikeFlash), 0, 1);
+
+      if (this.mythStormLight) {
+        this.mythStormLight.intensity = 1.2 + this.mythStormFlash * (9.5 + charge * 6.5 + ritClimax * 8.0);
+        if (this.mythStrikeAge < 0.65) {
+          this.mythStormLight.position.set(
+            this.mythStrikePoint.x * 0.65,
+            this.mythStrikePoint.y + 0.25,
+            this.mythStrikePoint.z,
+          );
+        } else {
+          const ly = this.mythGroundMode ? -0.35 : 0.45;
+          const lz = this.airframeId === 'gripen' ? 0.4 : 1.2;
+          this.mythStormLight.position.set(Math.sin(timeSec * 11.0) * 0.55, ly, lz + Math.cos(timeSec * 8.5) * 0.65);
+        }
+      }
+    } else {
+      this.mythStormFlash = 0;
+      if (this.mythStormLight) {
+        this.mythStormLight.intensity = 0;
+      }
+    }
+
     if (!isCustom || !this.holoAuraEnabled) return;
 
     if (mythActive && this.mythArcState && this.mythArcsMat) {
       const gNormArc = Math.max(0, (gLoad - 1) / 8);
       const pulseAge = this.skinU.uSkinPulseAge.value;
-      const pulseBoost = pulseAge < 2.2 ? Math.exp(-pulseAge * 1.6) * 1.4 : 0;
-      const stepPeriod = Math.max(0.032, 0.072 - abBoost * 0.030 - gNormArc * 0.022);
+      const pulseBoost = pulseAge < 2.2 ? Math.exp(-pulseAge * 1.6) * 1.1 : 0;
+      const stepPeriod = Math.max(0.026, 0.070 - abBoost * 0.024 - charge * 0.024 - gNormArc * 0.016 - ritual * 0.016);
       this.mythArcState.timer += dt;
       if (this.mythArcState.timer >= stepPeriod) {
         this.mythArcState.timer = 0;
         this.rebuildMythArcs();
       }
       this.mythArcsMat.uniforms.uTime.value = timeSec;
-      this.mythArcsMat.uniforms.uHalfWidth.value = 0.095 + abBoost * 0.048 + pulseBoost * 0.036;
-      this.mythArcsMat.uniforms.uBoostGlow.value = 0.88 + abBoost * 0.75 + gNormArc * 0.55 + pulseBoost * 0.85;
+      this.mythArcsMat.uniforms.uHalfWidth.value = THREE.MathUtils.clamp(
+        0.062 + charge * 0.022 + abBoost * 0.014 + pulseBoost * 0.012 + ritual * 0.014,
+        0.062,
+        0.105,
+      );
+      this.mythArcsMat.uniforms.uBoostGlow.value = THREE.MathUtils.clamp(
+        0.85 + charge * 0.28 + abBoost * 0.16 + gNormArc * 0.10 + pulseBoost * 0.16 + ritual * 0.16,
+        0.85,
+        1.35,
+      );
     }
 
     if (this.holoAuraMat) {
@@ -6907,7 +7649,18 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     }
     for (let i = 0; i < this.holoAuraQuads.length; i++) {
       const bob = Math.sin(timeSec * 1.85 + i * 1.7) * 0.045;
-      const baseY = this.airframeId === 'gripen' ? (i === 2 ? 1.15 : 0.06) : this.airframeId === 'kestrel' ? (i === 2 ? 1.35 : 0.14) : (i === 2 ? 2.05 : 0.16);
+      const baseY =
+        this.airframeId === 'gripen'
+          ? i === 2
+            ? 1.25
+            : 0.06
+          : this.airframeId === 'kestrel'
+            ? i === 2
+              ? 1.45
+              : 0.14
+            : i === 2
+              ? 2.25
+              : 0.16;
       this.holoAuraQuads[i].position.y = baseY + bob;
     }
 
@@ -6987,12 +7740,74 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     }
     const airspeedNorm = THREE.MathUtils.clamp((visual?.airspeedMps ?? 0) / 450, 0, 2.5);
     const kSmooth = dt > 0 ? 1 - Math.exp(-10 * dt) : 1;
+    const rawMach = visual?.mach ?? 0;
+    const rawGLoad = visual?.gLoad ?? 1;
+    const rawJerk = THREE.MathUtils.clamp(visual?.maneuverJerk ?? 0, 0, 2);
+    const rawAb = THREE.MathUtils.clamp(abBoost, 0, 1);
     su.uSkinAirspeed.value += (airspeedNorm - su.uSkinAirspeed.value) * kSmooth;
-    su.uSkinMach.value += ((visual?.mach ?? 0) - su.uSkinMach.value) * kSmooth;
-    su.uSkinGLoad.value += ((visual?.gLoad ?? 1) - su.uSkinGLoad.value) * kSmooth;
-    su.uSkinAB.value += (THREE.MathUtils.clamp(abBoost, 0, 1) - su.uSkinAB.value) * kSmooth;
+    su.uSkinMach.value += (rawMach - su.uSkinMach.value) * kSmooth;
+    su.uSkinGLoad.value += (rawGLoad - su.uSkinGLoad.value) * kSmooth;
+    su.uSkinAB.value += (rawAb - su.uSkinAB.value) * kSmooth;
     su.uSkinDarkness.value += (THREE.MathUtils.clamp(visual?.ambientDarkness ?? 0, 0, 1) - su.uSkinDarkness.value) * kSmooth;
-    su.uSkinJerk.value += (THREE.MathUtils.clamp(visual?.maneuverJerk ?? 0, 0, 2) - su.uSkinJerk.value) * kSmooth;
+    su.uSkinJerk.value += (rawJerk - su.uSkinJerk.value) * kSmooth;
+
+    const isMyth = this.skinId === 'myth_sovereign';
+
+    // Advance Myth × Machine click-strike timer, 2.6 s Awaken Ritual phase & kinetic Storm Charge [0..1]
+    if (this.mythStrikeAge < 5) {
+      this.mythStrikeAge += dt;
+    }
+    if (su.uMythRitualPhase.value < 2.6) {
+      su.uMythRitualPhase.value += dt;
+      const ph = su.uMythRitualPhase.value;
+      if (ph >= 1.30 && !this.mythRitualClimaxFired) {
+        this.mythRitualClimaxFired = true;
+        if (isMyth) {
+          this.triggerMythShockwave();
+          if (this.mythArcState) this.rebuildMythArcs();
+        }
+      }
+      if (ph < 0.08) {
+        su.uMythRitual.value = 0.55 + 0.45 * (ph / 0.08);
+      } else if (ph < 2.2) {
+        su.uMythRitual.value = 1.0;
+      } else if (ph < 2.6) {
+        su.uMythRitual.value = Math.max(0, 1 - (ph - 2.2) / 0.4);
+      } else {
+        su.uMythRitual.value = 0;
+      }
+    } else {
+      su.uMythRitual.value = 0;
+    }
+
+    // Trigger 3D Singularity Shockwave on Mach 1.0 transonic barrier crossing
+    if (isMyth && this.mythPrevMach < 1.0 && rawMach >= 1.0) {
+      this.triggerMythShockwave();
+      su.uMythCharge.value = Math.min(1.0, su.uMythCharge.value + 0.35);
+    }
+    this.mythPrevMach = rawMach;
+
+    // Smooth kinetic Storm Charge: builds from High-G (>2.2), AB (>0.25), Mach (>0.85), Jerk, Shockwave Pulse & Ritual; breathes gracefully to ~0.22 idle floor
+    const idleFloor = 0.22 + 0.03 * Math.sin(timeSec * 1.85);
+    const gExc = THREE.MathUtils.clamp((rawGLoad - 2.2) / 5.5, 0, 1);
+    const abExc = THREE.MathUtils.clamp((rawAb - 0.25) / 0.75, 0, 1);
+    const machExc = THREE.MathUtils.clamp((rawMach - 0.85) / 0.85, 0, 1);
+    const jerkExc = THREE.MathUtils.clamp(rawJerk * 0.55, 0, 1);
+    const pulseExc = su.uSkinPulseAge.value < 1.2 ? (1 - su.uSkinPulseAge.value / 1.2) * 0.88 : 0;
+    const targetCharge = THREE.MathUtils.clamp(
+      Math.max(
+        idleFloor,
+        idleFloor + abExc * 0.72 + gExc * 0.64 + machExc * 0.44 + jerkExc * 0.36,
+        pulseExc,
+        su.uMythRitual.value,
+      ),
+      0.18,
+      1.0,
+    );
+    const chargeRate = targetCharge > su.uMythCharge.value ? 3.8 : 0.68;
+    const kCharge = dt > 0 ? 1 - Math.exp(-chargeRate * dt) : 1;
+    su.uMythCharge.value += (targetCharge - su.uMythCharge.value) * kCharge;
+
     this.updateSkinFX(dt, timeSec, su.uSkinAB.value, su.uSkinGLoad.value, su.uSkinAirspeed.value);
 
     const u = this.plumeMat.uniforms;
@@ -7002,9 +7817,8 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     u.uTime.value = timeSec;
     // Subtle translucent blue heat shimmer in dry cruise expanding into a vivid 7-10 m Mach-diamond
     // flame jet under Afterburner Zones 1..3
-    const isMyth = this.skinId === 'myth_sovereign';
     const dryVis = THREE.MathUtils.smoothstep(throttle, 0.08, 1.0);
-    const len = (0.85 + dryVis * 1.75 + abBoost * 6.8 + vacuum * 2.5) * (isMyth ? 0.45 : 1.0);
+    const len = (0.85 + dryVis * 1.75 + abBoost * 6.8 + vacuum * 2.5) * (isMyth ? 0.68 : 1.0);
     // Under-expanded in vacuum: a little wider, never a balloon
     const widen = 1 + vacuum * 0.45 * (0.3 + throttle);
     const r = widen * (0.82 + 0.16 * dryVis + abBoost * 0.34) * this.plumeScale;
@@ -7061,6 +7875,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.clearLoadedAirframe();
     this.loadedExtras.clear();
     this.kestrelExtras.clear();

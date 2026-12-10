@@ -2801,6 +2801,10 @@ export class SolarSystemScene {
     this.hangarStudio.triggerPulse();
   }
 
+  public triggerHangarAwaken(): void {
+    this.hangarStudio.triggerAwaken();
+  }
+
   public getHangarState(): HangarState {
     return this.hangarStudio.getState();
   }

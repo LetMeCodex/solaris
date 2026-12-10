@@ -51,6 +51,16 @@
     radial-gradient(95% 85% at 50% 48%, transparent 56%, rgba(2, 2, 6, 0.48) 100%);
 }
 
+/* Full-bleed Myth × Machine Valorant hitmarker, ritual & crest banner canvas */
+.hangar-myth-fx {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 4;
+  pointer-events: none;
+}
+
 /* ==========================================================================
    TOP BAR — BACK · WORDMARK · WORLDS · LIGHTING & CAMERA PRESETS
    ========================================================================== */
@@ -365,6 +375,34 @@
   -webkit-backdrop-filter: blur(18px) saturate(1.2);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48);
   pointer-events: auto;
+  transition: border-color 0.35s, box-shadow 0.35s;
+}
+
+.hangar-spotlight.is-myth {
+  background:
+    radial-gradient(120% 90% at 15% 0%, rgba(147, 51, 234, 0.16), transparent 58%),
+    linear-gradient(165deg, rgba(14, 9, 26, 0.78), rgba(6, 4, 14, 0.70));
+  border-color: rgba(192, 132, 252, 0.38);
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.54),
+    0 0 28px rgba(147, 51, 234, 0.18),
+    inset 0 1px 0 rgba(233, 213, 255, 0.14);
+}
+
+.hangar-spotlight.is-myth::before,
+.hangar-spotlight.is-myth::after {
+  border-color: rgba(192, 132, 252, 0.82);
+}
+
+.hangar-spotlight.is-myth .hangar-badge {
+  border-color: rgba(192, 132, 252, 0.55);
+  background: rgba(147, 51, 234, 0.18);
+  color: #e9d5ff;
+}
+
+.hangar-spotlight.is-myth .hangar-badge-dot {
+  background: #c084fc;
+  box-shadow: 0 0 9px #a855f7;
 }
 
 /* Delicate Solaris corner brackets */
@@ -661,6 +699,24 @@
   background: color-mix(in srgb, var(--hangar-skin-accent, var(--hangar-amber)) 16%, rgba(12, 14, 22, 0.6));
 }
 
+.hangar-fx-btn.is-awaken {
+  color: #f5ecff;
+  border-color: rgba(192, 132, 252, 0.68);
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.34), rgba(192, 132, 252, 0.16));
+  box-shadow: 0 0 16px rgba(147, 51, 234, 0.28);
+}
+
+.hangar-fx-btn.is-awaken:hover {
+  color: #ffffff;
+  border-color: #e9d5ff;
+  background: linear-gradient(135deg, rgba(147, 51, 234, 0.48), rgba(216, 180, 254, 0.26));
+  box-shadow: 0 0 22px rgba(168, 85, 247, 0.52);
+}
+
+.hangar-fx-btn--wide {
+  grid-column: 1 / -1;
+}
+
 .hangar-dock {
   position: absolute;
   right: max(18px, env(safe-area-inset-right, 0px));
@@ -833,6 +889,25 @@
   color: #ffffff;
   border-color: rgba(244, 205, 114, 0.65);
   background: rgba(244, 205, 114, 0.13);
+}
+
+.hangar-opt-pill.is-myth-storm {
+  background: linear-gradient(135deg, rgba(36, 13, 68, 0.84), rgba(14, 6, 28, 0.92));
+  border-color: rgba(168, 85, 247, 0.36);
+  color: rgba(233, 213, 255, 0.86);
+}
+
+.hangar-opt-pill.is-myth-storm:hover {
+  color: #faf5ff;
+  border-color: rgba(192, 132, 252, 0.72);
+  background: linear-gradient(135deg, rgba(59, 18, 107, 0.92), rgba(22, 9, 44, 0.94));
+}
+
+.hangar-opt-pill.is-myth-storm.is-active {
+  color: #faf5ff;
+  border-color: #c084fc;
+  background: linear-gradient(135deg, rgba(88, 28, 135, 0.72), rgba(28, 10, 54, 0.92));
+  box-shadow: 0 0 14px rgba(192, 132, 252, 0.38);
 }
 
 .hangar-opt-pill:focus-visible {

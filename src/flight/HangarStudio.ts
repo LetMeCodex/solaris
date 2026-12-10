@@ -29,6 +29,9 @@ import {
   type JetSkinId,
 } from './JetSkins';
 import { createJetSurfaceState } from './JetTelemetry';
+import { MythAudioSynth } from './MythAudio';
+
+const MYTH_TIER_ROMAN = ['I', 'II', 'III', 'IV', 'V'] as const;
 
 export type HangarLightingPreset = 'hero' | 'studio';
 
@@ -72,6 +75,14 @@ export interface HangarState {
   afterburner: number;
   gLoad: number;
   loading: boolean;
+  mythCharge?: number;
+  mythEventSeq?: number;
+  mythEventKind?: 'hitmarker' | 'ritual' | 'shockwave';
+  mythEventLabel?: string;
+  mythEventSub?: string;
+  mythEventTier?: number;
+  mythEventX?: number;
+  mythEventY?: number;
 }
 
 interface WorldMood {
@@ -411,6 +422,16 @@ export class HangarStudio {
   private readonly ptrNdc = new THREE.Vector2();
   private pointerDownClient = new Map<number, { x: number; y: number }>();
 
+  // Myth × Machine · Legend interactive audio, combo & dynamic storm lighting
+  private mythAudio = new MythAudioSynth();
+  private mythEventSeq = 0;
+  private mythClickCombo = 0;
+  private mythLastClickMs = 0;
+  private wasMythLighting = false;
+  private readonly mythProjTmp = new THREE.Vector3();
+  private readonly mythStormColor = new THREE.Color(0x9d4edd);
+  private readonly mythFillBaseColor = new THREE.Color(0xdbe4f2);
+
   // Camera & pointer interaction state
   private dom: HTMLElement | null = null;
   private activePointers = new Map<number, { x: number; y: number }>();
@@ -590,7 +611,7 @@ export class HangarStudio {
     if (w === this.state.world) return;
     this.state.world = w;
     this.applyWorldMood(w);
-    this.triggerPulse();
+    this.triggerPulse(undefined, true);
     this.emit();
   }
 
@@ -608,13 +629,55 @@ export class HangarStudio {
     this.emit();
   }
 
+  private emitMythEvent(
+    kind: 'hitmarker' | 'ritual' | 'shockwave',
+    label: string,
+    sub: string,
+    tier: number,
+    x?: number,
+    y?: number,
+  ): void {
+    this.mythEventSeq += 1;
+    this.state.mythEventSeq = this.mythEventSeq;
+    this.state.mythEventKind = kind;
+    this.state.mythEventLabel = label;
+    this.state.mythEventSub = sub;
+    this.state.mythEventTier = tier;
+    this.state.mythEventX = x;
+    this.state.mythEventY = y;
+  }
+
+  /** Trigger the choreographed Valorant-tier Myth × Machine Awaken Ritual in the 3D Hangar. */
+  public triggerAwaken(): void {
+    this.floorPulseAge = 0;
+    const reflMat = this.reflector.material as THREE.ShaderMaterial;
+    if (reflMat.uniforms?.uPulseOriginXZ) {
+      reflMat.uniforms.uPulseOriginXZ.value.set(0, -1.5);
+    }
+    this.activeModel?.triggerMythRitual();
+    this.mythAudio.playAwakenRitual();
+    this.state.mythCharge = this.activeModel?.getMythCharge() ?? 1.0;
+    this.emitMythEvent('ritual', 'AWAKENED', 'MYTH × MACHINE · ULTRA PARALLAX', 5);
+    this.emit();
+  }
+
   public setSkin(skin: JetSkinId): void {
+    const wasMyth = this.state.skin === 'myth_sovereign';
     this.state.skin = skin;
     setChosenJetSkin(skin);
     this.activeModel?.setSkin(skin);
     this.activeEnhancer?.syncSkin(skin);
     this.syncReflectorAccent();
-    this.triggerPulse();
+    if (skin === 'myth_sovereign') {
+      this.triggerAwaken();
+      return;
+    }
+    if (wasMyth) {
+      this.wasMythLighting = false;
+      this.state.mythCharge = 0;
+      this.applyLightingPreset(this.state.lighting);
+    }
+    this.triggerPulse(undefined, true);
     this.emit();
   }
 
@@ -622,17 +685,56 @@ export class HangarStudio {
     this.state.holoAura = on;
     setChosenHoloAura(on);
     this.activeModel?.setHoloAuraEnabled(on);
-    if (on) this.triggerPulse();
+    if (on) this.triggerPulse(undefined, true);
     this.emit();
   }
 
-  public triggerPulse(worldPoint?: THREE.Vector3): void {
+  public triggerPulse(worldPoint?: THREE.Vector3, silentMyth = false): void {
     this.floorPulseAge = 0;
     const reflMat = this.reflector.material as THREE.ShaderMaterial;
     if (reflMat.uniforms?.uPulseOriginXZ) {
       reflMat.uniforms.uPulseOriginXZ.value.set(worldPoint?.x ?? 0, worldPoint?.z ?? -1.5);
     }
     this.activeModel?.triggerSkinPulse(worldPoint, Boolean(worldPoint));
+
+    if (!silentMyth && this.state.skin === 'myth_sovereign') {
+      this.state.mythCharge = this.activeModel?.getMythCharge() ?? this.state.mythCharge ?? 0.5;
+      if (worldPoint) {
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (nowMs - this.mythLastClickMs > 3500) {
+          this.mythClickCombo = 0;
+        }
+        this.mythLastClickMs = nowMs;
+        this.mythClickCombo = Math.min(5, this.mythClickCombo + 1);
+        const comboTier = this.mythClickCombo;
+
+        this.camera.updateMatrixWorld();
+        this.mythProjTmp.copy(worldPoint).project(this.camera);
+        const rect = this.dom?.getBoundingClientRect();
+        const viewW = rect?.width || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+        const viewH = rect?.height || (typeof window !== 'undefined' ? window.innerHeight : 720);
+        const sx = (this.mythProjTmp.x * 0.5 + 0.5) * viewW + (rect?.left ?? 0);
+        const sy = (-this.mythProjTmp.y * 0.5 + 0.5) * viewH + (rect?.top ?? 0);
+        const pan = THREE.MathUtils.clamp(this.mythProjTmp.x * 0.8, -0.85, 0.85);
+
+        this.mythAudio.playHitmarker(comboTier);
+        this.mythAudio.playArcCrackle(0.9, pan);
+        this.emitMythEvent(
+          'hitmarker',
+          comboTier >= 5 ? 'OVERLOAD STRIKE' : 'ARC STRIKE',
+          `TIER ${MYTH_TIER_ROMAN[comboTier - 1]}`,
+          comboTier,
+          sx,
+          sy,
+        );
+        this.emit();
+      } else {
+        this.mythAudio.playShockwave();
+        this.mythAudio.playHitmarker(5);
+        this.emitMythEvent('shockwave', 'VOID SHOCKWAVE', 'SINGULARITY DISCHARGE', 5);
+        this.emit();
+      }
+    }
   }
 
   private syncReflectorAccent(): void {
@@ -653,7 +755,7 @@ export class HangarStudio {
   public setSmoke(smoke: AirshowSmokeId): void {
     this.state.smoke = smoke;
     setChosenAirshowSmoke(smoke);
-    this.triggerPulse();
+    this.triggerPulse(undefined, true);
     this.emit();
   }
 
@@ -674,7 +776,7 @@ export class HangarStudio {
     const prev = this.state.afterburner;
     const next = THREE.MathUtils.clamp(Number.isFinite(ab) ? ab : 0, 0, 1);
     this.state.afterburner = next;
-    if (next >= 0.5 && prev < 0.5) this.triggerPulse();
+    if (next >= 0.5 && prev < 0.5) this.triggerPulse(undefined, true);
     this.emit();
   }
 
@@ -682,7 +784,7 @@ export class HangarStudio {
     const prev = this.state.gLoad;
     const next = THREE.MathUtils.clamp(Number.isFinite(g) ? g : 1, 1, 9);
     this.state.gLoad = next;
-    if (next >= 6.0 && prev < 6.0) this.triggerPulse();
+    if (next >= 6.0 && prev < 6.0) this.triggerPulse(undefined, true);
     this.emit();
   }
 
@@ -773,20 +875,6 @@ export class HangarStudio {
       });
     }
 
-    const isMyth = this.state.skin === 'myth_sovereign';
-    this.abGlowLight.intensity = ab > 0.02
-      ? (isMyth ? 3.5 + ab * 26.0 : 2.5 + ab * 26.0)
-      : (isMyth ? 3.4 : 0.25);
-    if (isMyth) {
-      this.abGlowLight.color.setRGB(0.48 + 0.14 * ab, 0.22 + 0.18 * ab, 1.0);
-    } else {
-      this.abGlowLight.color.setRGB(1.0, 0.42 + 0.34 * ab, 0.1 + 0.25 * ab);
-    }
-    const abPosZ = isMyth && ab <= 0.02
-      ? (this.state.airframe === 'su30' ? 1.6 : 0.8)
-      : (this.state.airframe === 'su30' ? 8.2 : 6.4);
-    this.abGlowLight.position.set(0, isMyth && ab <= 0.02 ? 0.55 : (this.state.airframe === 'su30' ? 1.7 : 1.4), abPosZ);
-
     if (this.activeModel) {
       const s = this.surfacesScratch;
       s.gear = 1;
@@ -803,6 +891,7 @@ export class HangarStudio {
       const airspeedMps = 210 * (0.28 + 0.72 * ab) + (g - 1) * 32;
       this.activeModel.setSkinCameraWorld(this.camera.position);
       this.activeModel.setWorldTint(mood.rimColor);
+      this.activeModel.setMythGroundMode(true);
       const visual: JetVisualState = {
         dt: this.snapGearOnNextUpdate ? 0 : clampedDt,
         surfaces: s,
@@ -826,6 +915,58 @@ export class HangarStudio {
       this.activeModel.crew.visible = false;
       if (this.activeModel.crewHead) this.activeModel.crewHead.visible = false;
     }
+
+    const isMyth = this.state.skin === 'myth_sovereign';
+    const baseFillHex = isHero ? 0xdbe4f2 : 0xeef2f8;
+    const baseFillInt = isHero ? 0.44 : 0.56;
+    if (isMyth) {
+      const flash = this.activeModel ? this.activeModel.getMythStormFlash() : 0;
+      const stormFlicker = flash * (0.78 + 0.22 * Math.sin(timeSec * 47.0));
+      this.state.mythCharge = this.activeModel ? this.activeModel.getMythCharge() : (this.state.mythCharge ?? 0.25);
+
+      this.abGlowLight.intensity = ab > 0.02
+        ? 3.5 + ab * 26.0 + stormFlicker * 18.0
+        : 3.4 + stormFlicker * 16.0;
+      this.abGlowLight.color.setRGB(
+        THREE.MathUtils.clamp(0.48 + 0.14 * ab + stormFlicker * 0.24, 0, 1),
+        THREE.MathUtils.clamp(0.22 + 0.18 * ab + stormFlicker * 0.12, 0, 1),
+        1.0,
+      );
+
+      const flashMix = THREE.MathUtils.clamp(0.22 + stormFlicker * 0.78, 0, 1);
+      this.mythFillBaseColor.setHex(baseFillHex);
+      this.underFillL.color.copy(this.mythFillBaseColor).lerp(this.mythStormColor, flashMix);
+      this.underFillR.color.copy(this.mythFillBaseColor).lerp(this.mythStormColor, flashMix);
+      const leftPulse = 0.85 + 0.15 * Math.sin(timeSec * 31.0);
+      const rightPulse = 0.85 + 0.15 * Math.cos(timeSec * 29.0 + 1.4);
+      this.underFillL.intensity = baseFillInt + stormFlicker * 4.2 * leftPulse;
+      this.underFillR.intensity = baseFillInt + stormFlicker * 4.2 * rightPulse;
+
+      if (reflMat.uniforms?.uSkinAccent) {
+        const spec = JET_SKIN_BY_ID.myth_sovereign;
+        reflMat.uniforms.uSkinAccent.value.setHex(spec.accentHex);
+        if (stormFlicker > 0.01) {
+          reflMat.uniforms.uSkinAccent.value.lerp(this.mythStormColor, Math.min(1, stormFlicker * 0.55));
+          reflMat.uniforms.uSkinAccent.value.multiplyScalar(1.0 + stormFlicker * 0.95);
+        }
+      }
+      this.wasMythLighting = true;
+    } else {
+      this.abGlowLight.intensity = ab > 0.02 ? 2.5 + ab * 26.0 : 0.25;
+      this.abGlowLight.color.setRGB(1.0, 0.42 + 0.34 * ab, 0.1 + 0.25 * ab);
+      if (this.wasMythLighting) {
+        this.underFillL.color.setHex(baseFillHex);
+        this.underFillR.color.setHex(baseFillHex);
+        this.underFillL.intensity = baseFillInt;
+        this.underFillR.intensity = baseFillInt;
+        this.syncReflectorAccent();
+        this.wasMythLighting = false;
+      }
+    }
+    const abPosZ = isMyth && ab <= 0.02
+      ? (this.state.airframe === 'su30' ? 1.6 : 0.8)
+      : (this.state.airframe === 'su30' ? 8.2 : 6.4);
+    this.abGlowLight.position.set(0, isMyth && ab <= 0.02 ? 0.55 : (this.state.airframe === 'su30' ? 1.7 : 1.4), abPosZ);
   }
 
   // ------------------------------------------------------------------ airframe & chocks
@@ -846,6 +987,7 @@ export class HangarStudio {
 
     const model = new JetModel();
     model.setSkin(this.state.skin);
+    model.setMythGroundMode(true);
     model.setCanopyTint(this.state.canopyTint);
     model.setHoloAuraEnabled(this.state.holoAura);
 
@@ -879,6 +1021,7 @@ export class HangarStudio {
     }
     model.root.visible = true;
     model.setSkin(this.state.skin);
+    model.setMythGroundMode(true);
     model.setCanopyTint(this.state.canopyTint);
     model.setHoloAuraEnabled(this.state.holoAura);
     model.setInsideView(false);
@@ -1738,7 +1881,7 @@ export class HangarStudio {
         if (hits.length > 0) {
           this.triggerPulse(hits[0].point);
         } else {
-          this.triggerPulse();
+          this.triggerPulse(undefined, true);
         }
       }
     }
@@ -1753,6 +1896,7 @@ export class HangarStudio {
   public dispose(): void {
     this.disposed = true;
     this.detachDom();
+    this.mythAudio.dispose();
     this.shadowRig?.dispose();
     for (const enh of Object.values(this.enhancerCache)) {
       enh?.dispose();

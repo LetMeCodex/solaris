@@ -37,6 +37,7 @@
  *  pull up" for terrain; "Warning, overheat" for heat). Thunder: delayed by the speed of sound.
  */
 import { RadioChain, type RadioSpeaker } from './audio/RadioChain';
+import { MythAudioSynth } from './MythAudio';
 import { assetUrl } from '../utils/assetUrl';
 
 export interface JetAudioState {
@@ -100,6 +101,7 @@ export class JetAudio {
   private duck!: GainNode;
   private radioBus!: GainNode;
   private radioChain: RadioChain | null = null;
+  private mythSynth: MythAudioSynth | null = null;
   /** The radio is talking until then (context time): the pilot holds their breath. */
   private radioUntil = 0;
   private nextCalm = 0;
@@ -202,6 +204,8 @@ export class JetAudio {
     this.radioBus.gain.value = 1.0;
     this.radioBus.connect(this.master);
     this.radioChain = new RadioChain(ctx, this.radioBus);
+    this.mythSynth = new MythAudioSynth(ctx, this.master);
+    this.mythSynth.setMuted(this.muted);
     this.engineBus = ctx.createGain();
     this.engineBus.connect(this.hull);
     // The pilot's own sounds: close, inside the helmet, never through the hull filter
@@ -420,6 +424,9 @@ export class JetAudio {
     this.lastT = t;
     const tc = 0.12;
     this.master.gain.setTargetAtTime(this.muted ? 0 : 0.9, t, 0.15);
+    if (this.mythSynth && this.mythSynth.muted !== this.muted) {
+      this.mythSynth.setMuted(this.muted);
+    }
 
     const atmos = Math.min(1, s.air * 6);
     this.hull.frequency.setTargetAtTime(500 + 9000 * atmos, t, 0.3);
@@ -964,6 +971,46 @@ export class JetAudio {
     src.stop(t0 + 6);
   }
 
+  /** Plays the 2.4 s Myth × Machine Sovereign Awaken Ritual synth. */
+  public playMythAwaken(): void {
+    if (!this.ctx || this.muted) return;
+    if (!this.mythSynth && this.master) {
+      this.mythSynth = new MythAudioSynth(this.ctx, this.master);
+    }
+    this.mythSynth?.setMuted(this.muted);
+    this.mythSynth?.playAwakenRitual();
+  }
+
+  /** Plays the escalating Valorant-style Myth hitmarker chime (tier 1..5). */
+  public playMythHitmarker(tier = 1): void {
+    if (!this.ctx || this.muted) return;
+    if (!this.mythSynth && this.master) {
+      this.mythSynth = new MythAudioSynth(this.ctx, this.master);
+    }
+    this.mythSynth?.setMuted(this.muted);
+    this.mythSynth?.playHitmarker(tier);
+  }
+
+  /** Plays the Myth Singularity void-pull + 42 Hz sub-bass shockwave boom. */
+  public playMythShockwave(): void {
+    if (!this.ctx || this.muted) return;
+    if (!this.mythSynth && this.master) {
+      this.mythSynth = new MythAudioSynth(this.ctx, this.master);
+    }
+    this.mythSynth?.setMuted(this.muted);
+    this.mythSynth?.playShockwave();
+  }
+
+  /** Plays a crisp stereo high-voltage electrostatic arc crackle (rate-limited). */
+  public playMythArcCrackle(intensity = 0.7, pan = 0): void {
+    if (!this.ctx || this.muted) return;
+    if (!this.mythSynth && this.master) {
+      this.mythSynth = new MythAudioSynth(this.ctx, this.master);
+    }
+    this.mythSynth?.setMuted(this.muted);
+    this.mythSynth?.playArcCrackle(intensity, pan);
+  }
+
   public suspend(): void {
     if (!this.ctx) return;
     this.master.gain.setTargetAtTime(0, this.ctx.currentTime, 0.2);
@@ -978,6 +1025,8 @@ export class JetAudio {
   }
 
   public dispose(): void {
+    this.mythSynth?.dispose();
+    this.mythSynth = null;
     if (this.ctx) void this.ctx.close();
     this.ctx = null;
   }

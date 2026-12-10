@@ -22,6 +22,7 @@ import {
 import { Landmark, landmarksFor } from '../explorer/Landmarks';
 import { EverestProceduralRegion, EVEREST_VANTAGES } from '../explorer/EverestProceduralRegion';
 import { CatalogueManager } from '../data/CatalogueManager';
+import { MythHudFx } from './MythHudFx';
 
 /**
  * The SX-1's head-up display, drawn on a canvas in the same frame the scene renders (so every
@@ -1067,6 +1068,9 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const mythHud = new MythHudFx();
+    let lastMythEventSeq = controller.telemetry.mythEventSeq ?? 0;
+    let wasMythSkin = controller.telemetry.skinId === 'myth_sovereign';
     let lastSlow = 0;
     let lastManeuver: ManeuverKind = 'none';
     let lastTelemetry: JetTelemetry | null = null;
@@ -1081,6 +1085,53 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
         canvas.height = H;
       }
       draw(ctx, t, dpr);
+      const isMyth = t.skinId === 'myth_sovereign';
+      if (isMyth) {
+        const seq = t.mythEventSeq ?? 0;
+        if (seq !== lastMythEventSeq) {
+          lastMythEventSeq = seq;
+          const kind = t.mythEventKind;
+          const label = t.mythEventLabel ?? '';
+          const sub = t.mythEventSub ?? '';
+          const tier = t.mythEventTier ?? Math.max(1, t.mythChargeTier ?? 1);
+          if (kind === 'ritual') {
+            mythHud.triggerRitualOverlay();
+            if (label) mythHud.triggerCrestBanner(label, sub, tier);
+          } else if (kind === 'banner') {
+            mythHud.triggerCrestBanner(label, sub, tier);
+          } else if (kind === 'shockwave') {
+            mythHud.triggerHitmarker(label, tier, t.mythEventScreenX, t.mythEventScreenY);
+            mythHud.triggerCrestBanner(label, sub, tier);
+          } else if (kind === 'hitmarker') {
+            mythHud.triggerHitmarker(label, tier, t.mythEventScreenX, t.mythEventScreenY);
+            if (t.mythEventBanner) {
+              mythHud.triggerCrestBanner(label, sub, tier);
+            }
+          }
+        }
+        const rawRitual = t.mythRitualPhase ?? 0;
+        const ritualPhase = rawRitual > 0 && rawRitual < 1 ? rawRitual : 0;
+        mythHud.render(ctx, {
+          width: t.width,
+          height: t.height,
+          dpr,
+          timeSec: performance.now() * 0.001,
+          active: true,
+          charge: t.mythCharge ?? 0.25,
+          tier: t.mythChargeTier ?? 0,
+          ritualPhase,
+          ab: t.boost > 0 ? 1 : Math.max(0, (t.throttle - 0.85) / 0.15),
+          gLoad: t.gLoad,
+          mach: t.mach,
+          reticleX: t.fpv?.x ?? t.nose?.x ?? t.width / 2,
+          reticleY: t.fpv?.y ?? t.nose?.y ?? t.height / 2,
+          showReticle: t.view !== 'flyby',
+        });
+      } else if (wasMythSkin) {
+        mythHud.reset();
+        lastMythEventSeq = t.mythEventSeq ?? 0;
+      }
+      wasMythSkin = isMyth;
     };
     const onResize = (): void => {
       insetsAt = 0;
@@ -1198,6 +1249,7 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
     });
     return () => {
       unsub();
+      mythHud.reset();
       ro?.disconnect();
       window.visualViewport?.removeEventListener('resize', onResize);
     };

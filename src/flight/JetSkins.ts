@@ -13,7 +13,7 @@ export type JetSkinId =
 
 export type CanopyTintId = 'clear' | 'smoked' | 'gold';
 
-export type AirshowSmokeId = 'off' | 'crimson' | 'cobalt' | 'gold' | 'ember';
+export type AirshowSmokeId = 'off' | 'crimson' | 'cobalt' | 'gold' | 'ember' | 'myth_storm';
 
 export interface JetSkinPbrProfile {
   /** Clearcoat layer strength [0..1] (Filament F0 = 0.04 dielectric coat). */
@@ -184,10 +184,10 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
   {
     id: 'myth_sovereign',
     name: 'Myth × Machine · Legend',
-    subtitle: 'Sculpted Bas-Relief · SB-143',
+    subtitle: '3D Parallax Relief · SB-143',
     description:
-      'Carved ivory guardian relief surging with ultraviolet lightning veins over midnight carbon.',
-    badge: 'MYTH × MACHINE · ATELIER',
+      'Carved ivory guardian relief fractured over a 3D parallax singularity abyss surging with living ultraviolet lightning.',
+    badge: 'MYTH × MACHINE · ULTRA PARALLAX',
     shaderMode: 5,
     accentHex: 0xa855f7,
     coreHex: 0xf3e8ff,
@@ -289,6 +289,7 @@ export const AIRSHOW_SMOKES: ReadonlyArray<AirshowSmokeSpec> = [
   { id: 'crimson', name: 'Crimson', colorHex: 0xe6293d, accentHex: 0xff6e7a },
   { id: 'cobalt', name: 'Cobalt', colorHex: 0x267dff, accentHex: 0x73c4ff },
   { id: 'gold', name: 'Gold', colorHex: 0xf0ad2b, accentHex: 0xffe48a },
+  { id: 'myth_storm', name: 'Storm Veil', colorHex: 0x3b126b, accentHex: 0xc084fc },
 ];
 
 export const AIRSHOW_SMOKE_BY_ID: Readonly<Record<AirshowSmokeId, AirshowSmokeSpec>> = {
@@ -297,6 +298,7 @@ export const AIRSHOW_SMOKE_BY_ID: Readonly<Record<AirshowSmokeId, AirshowSmokeSp
   crimson: AIRSHOW_SMOKES[2],
   cobalt: AIRSHOW_SMOKES[3],
   gold: AIRSHOW_SMOKES[4],
+  myth_storm: AIRSHOW_SMOKES[5],
 };
 
 function readStorage(key: string): string | null {
@@ -331,7 +333,14 @@ export function isCanopyTintId(v: unknown): v is CanopyTintId {
 }
 
 export function isAirshowSmokeId(v: unknown): v is AirshowSmokeId {
-  return v === 'off' || v === 'crimson' || v === 'cobalt' || v === 'gold' || v === 'ember';
+  return (
+    v === 'off' ||
+    v === 'crimson' ||
+    v === 'cobalt' ||
+    v === 'gold' ||
+    v === 'ember' ||
+    v === 'myth_storm'
+  );
 }
 
 export function chosenJetSkin(): JetSkinId {
@@ -371,7 +380,14 @@ export function setChosenAirshowSmoke(id: AirshowSmokeId): void {
 }
 
 export function nextAirshowSmoke(current: AirshowSmokeId): AirshowSmokeId {
-  const order: ReadonlyArray<AirshowSmokeId> = ['off', 'ember', 'crimson', 'cobalt', 'gold'];
+  const order: ReadonlyArray<AirshowSmokeId> = [
+    'off',
+    'ember',
+    'crimson',
+    'cobalt',
+    'gold',
+    'myth_storm',
+  ];
   const idx = order.indexOf(current);
   return order[(idx + 1) % order.length];
 }

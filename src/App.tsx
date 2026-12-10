@@ -657,6 +657,7 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
           onSelectSmoke={(s) => sceneRef.current?.setHangarSmoke(s)}
           onSelectHoloAura={(on) => sceneRef.current?.setHangarHoloAura(on)}
           onTriggerPulse={() => sceneRef.current?.triggerHangarPulse()}
+          onTriggerAwaken={() => sceneRef.current?.triggerHangarAwaken()}
           onSelectLighting={(l) => sceneRef.current?.setHangarLighting(l)}
           onSelectCameraPreset={(c) => sceneRef.current?.setHangarCameraPreset(c)}
           onAfterburnerChange={(ab) => sceneRef.current?.setHangarAfterburner(ab)}

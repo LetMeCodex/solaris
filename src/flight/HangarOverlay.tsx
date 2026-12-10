@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Aperture, ChevronLeft, ChevronRight, Sparkles, Sun, Zap } from 'lucide-react';
 import {
   AIRSHOW_SMOKES,
@@ -15,6 +15,7 @@ import {
   type HangarLightingPreset,
   type HangarState,
 } from './HangarStudio';
+import { MythHudFx } from './MythHudFx';
 import './hangar.css';
 
 export interface HangarOverlayProps {
@@ -28,6 +29,7 @@ export interface HangarOverlayProps {
   onSelectSmoke: (smoke: AirshowSmokeId) => void;
   onSelectHoloAura: (enabled: boolean) => void;
   onTriggerPulse: () => void;
+  onTriggerAwaken?: () => void;
   onSelectLighting: (lighting: HangarLightingPreset) => void;
   onSelectCameraPreset: (preset: HangarCameraPreset) => void;
   onAfterburnerChange: (value: number) => void;
@@ -81,11 +83,20 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
   onSelectSmoke,
   onSelectHoloAura,
   onTriggerPulse,
+  onTriggerAwaken,
   onSelectLighting,
   onSelectCameraPreset,
   onAfterburnerChange,
   onGLoadChange,
 }) => {
+  const mythCanvasRef = useRef<HTMLCanvasElement>(null);
+  const mythFxRef = useRef<MythHudFx | null>(null);
+  const lastMythSeqRef = useRef(0);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+
+  const isMyth = state.skin === 'myth_sovereign';
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
@@ -97,6 +108,100 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onExit]);
+
+  // Dispatch incoming Hangar Myth events (Awaken ritual, 3D click Arc Strikes, Void Shockwave)
+  useEffect(() => {
+    if (!isMyth) {
+      mythFxRef.current?.reset();
+      lastMythSeqRef.current = state.mythEventSeq ?? 0;
+      return;
+    }
+    const seq = state.mythEventSeq ?? 0;
+    if (seq <= 0 || seq === lastMythSeqRef.current) return;
+    lastMythSeqRef.current = seq;
+    mythFxRef.current ??= new MythHudFx();
+    const fx = mythFxRef.current;
+    const label = state.mythEventLabel ?? '';
+    const sub = state.mythEventSub ?? '';
+    const tier = state.mythEventTier ?? 5;
+    if (state.mythEventKind === 'ritual') {
+      fx.triggerRitualOverlay();
+      if (label) fx.triggerCrestBanner(label, sub, tier);
+    } else if (state.mythEventKind === 'shockwave') {
+      fx.triggerHitmarker(label, tier);
+      fx.triggerCrestBanner(label, sub, tier);
+    } else if (state.mythEventKind === 'hitmarker') {
+      fx.triggerHitmarker(label, tier, state.mythEventX, state.mythEventY);
+      if (tier >= 5 && label) {
+        fx.triggerCrestBanner(label, sub, tier);
+      }
+    }
+  }, [
+    isMyth,
+    state.mythEventSeq,
+    state.mythEventKind,
+    state.mythEventLabel,
+    state.mythEventSub,
+    state.mythEventTier,
+    state.mythEventX,
+    state.mythEventY,
+  ]);
+
+  // Run lightweight full-bleed MythHudFx canvas loop strictly while `myth_sovereign` is active
+  useEffect(() => {
+    if (!isMyth) return;
+    const canvas = mythCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    mythFxRef.current ??= new MythHudFx();
+    const fx = mythFxRef.current;
+
+    let rafId = 0;
+    const drawFrame = (): void => {
+      const s = latestStateRef.current;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = canvas.clientWidth || window.innerWidth || 1280;
+      const ch = canvas.clientHeight || window.innerHeight || 720;
+      const W = Math.max(1, Math.round(cw * dpr));
+      const H = Math.max(1, Math.round(ch * dpr));
+      if (canvas.width !== W || canvas.height !== H) {
+        canvas.width = W;
+        canvas.height = H;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      const ab = Math.max(0, Math.min(1, s.afterburner));
+      const gNorm = Math.max(0, Math.min(1, (s.gLoad - 1) / 8));
+      const charge = Math.max(0.22, Math.min(1, Math.max(s.mythCharge ?? 0.25, 0.22 + ab * 0.62 + gNorm * 0.52)));
+      const tier = charge < 0.45 ? 1 : charge < 0.62 ? 2 : charge < 0.78 ? 3 : charge < 0.92 ? 4 : 5;
+
+      fx.render(ctx, {
+        width: cw,
+        height: ch,
+        dpr,
+        timeSec: performance.now() * 0.001,
+        active: true,
+        charge,
+        tier,
+        ritualPhase: 0,
+        ab,
+        gLoad: s.gLoad,
+        mach: 0.32 + 1.15 * ab,
+        reticleX: cw * 0.5,
+        reticleY: ch * 0.5,
+        showReticle: false,
+      });
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+    rafId = requestAnimationFrame(drawFrame);
+    return () => {
+      cancelAnimationFrame(rafId);
+      fx.reset();
+    };
+  }, [isMyth]);
 
   const activeWorld = HANGAR_WORLDS.find((w) => w.id === state.world) ?? HANGAR_WORLDS[0];
   const worldTheme = WORLD_THEMES[activeWorld?.id ?? 'Earth'] ?? WORLD_THEMES.Earth;
@@ -128,6 +233,14 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
       role="region"
       aria-label="Solaris 3D Hangar"
     >
+      {isMyth && (
+        <canvas
+          ref={mythCanvasRef}
+          className="hangar-myth-fx"
+          aria-hidden
+        />
+      )}
+
       {/* Top Bar: Back, Editorial Wordmark, World Pills, Lighting Toggle, Camera Presets */}
       <header className="hangar-topbar">
         <div className="hangar-topbar-row">
@@ -250,7 +363,7 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
 
       {/* Bottom-Left Livery Spotlight Panel */}
       <section
-        className="hangar-spotlight"
+        className={`hangar-spotlight ${isMyth ? 'is-myth' : ''}`}
         aria-label="Active livery spotlight and live shader controls"
         onPointerDown={stopPointer}
         onMouseDown={stopPointer}
@@ -325,6 +438,17 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
         </div>
 
         <div className="hangar-action-strip">
+          {isMyth && onTriggerAwaken && (
+            <button
+              type="button"
+              className="hangar-fx-btn is-awaken"
+              onClick={onTriggerAwaken}
+              title="Trigger the Myth × Machine Sovereign Awaken Ritual (implosion, fracture wave & Singularity climax)"
+            >
+              <Sparkles size={12} />
+              <span>AWAKEN</span>
+            </button>
+          )}
           <button
             type="button"
             className="hangar-fx-btn"
@@ -337,7 +461,7 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
           <button
             type="button"
             aria-pressed={state.holoAura}
-            className={`hangar-fx-btn ${state.holoAura ? 'is-on' : ''}`}
+            className={`hangar-fx-btn ${state.holoAura ? 'is-on' : ''} ${isMyth && onTriggerAwaken ? 'hangar-fx-btn--wide' : ''}`}
             onClick={() => onSelectHoloAura(!state.holoAura)}
             title="Toggle fine molten trailing turbine & flame ember motes"
           >
@@ -473,7 +597,7 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
                   key={sm.id}
                   type="button"
                   aria-pressed={isActive}
-                  className={`hangar-opt-pill ${isActive ? 'is-active' : ''}`}
+                  className={`hangar-opt-pill ${isActive ? 'is-active' : ''} ${sm.id === 'myth_storm' ? 'is-myth-storm' : ''}`}
                   onClick={() => onSelectSmoke(sm.id)}
                 >
                   <span

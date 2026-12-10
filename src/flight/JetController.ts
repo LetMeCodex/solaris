@@ -194,6 +194,20 @@ export class JetController {
   private airframeLoadSeq = 0;
   private lastAirshowWorld = new THREE.Vector3();
   private lastAirshowValid = false;
+  // Myth × Machine · Legend reactive flight FX / Valorant trigger state
+  private mythEventSeq = 0;
+  private mythRitualAge = 99;
+  private mythPrevMach = 0;
+  private mythPrevGLoad = 1;
+  private mythPrevManeuver = 'none';
+  private mythPrevTier = 0;
+  private mythMachBreakAt = -100;
+  private mythHighGAt = -100;
+  private mythCobraAt = -100;
+  private mythOverloadAt = -100;
+  private mythBotFlybyAt = new Map<string, number>();
+  private mythFlybyStreak = 0;
+  private mythFlybyLastAt = -100;
   public active = false;
   public readonly flightCamera = new FlightCameraController();
   public get view(): JetView {
@@ -509,6 +523,7 @@ export class JetController {
     this.overlayScene.add(this.smoke.mesh, this.flare.group, this.asteroids.group, this.weather.group, this.sky.group);
     this.smoke.setAirshowSmoke(this.airshowSmoke);
     this.vortex.setAirshowSmoke(this.airshowSmoke);
+    this.syncMythVfxMode();
     if (typeof document !== 'undefined') {
       this.botTraffic = new BotTrafficManager();
       this.overlayScene.add(this.botTraffic.pool.root);
@@ -543,11 +558,59 @@ export class JetController {
     return this.botTraffic.enabled;
   }
 
+  private syncMythVfxMode(): void {
+    const isMyth = this.skinId === 'myth_sovereign';
+    const charge = this.model?.getMythCharge() ?? 0.25;
+    this.telemetry.skinId = this.skinId;
+    this.smoke.setMythMode(isMyth, charge);
+    this.vortex.setMythMode(isMyth, charge);
+    this.shock.setMythMode(isMyth);
+  }
+
+  private emitMythEvent(
+    kind: 'hitmarker' | 'ritual' | 'shockwave' | 'banner',
+    label: string,
+    sub: string,
+    tier: number,
+    screenX?: number,
+    screenY?: number,
+    banner?: boolean,
+  ): void {
+    this.mythEventSeq += 1;
+    const t = this.telemetry;
+    t.mythEventSeq = this.mythEventSeq;
+    t.mythEventKind = kind;
+    t.mythEventLabel = label;
+    t.mythEventSub = sub;
+    t.mythEventTier = tier;
+    t.mythEventScreenX = screenX;
+    t.mythEventScreenY = screenY;
+    t.mythEventBanner = banner;
+  }
+
+  /** Trigger the Myth × Machine Awaken Ritual (3D skin wave + audio synth + HUD ritual overlay). */
+  public triggerMythAwaken(): void {
+    if (this.skinId !== 'myth_sovereign') return;
+    this.mythRitualAge = 0;
+    this.model?.triggerMythRitual();
+    this.audio.playMythAwaken();
+    this.emitMythEvent('ritual', 'AWAKENED', 'MYTH × MACHINE · ULTRA PARALLAX', 5, undefined, undefined, true);
+    this.telemetry.mythRitualPhase = 0.001;
+    if (this.active) this.emit();
+  }
+
   public setSkin(id: JetSkinId): void {
     this.skinId = id;
     setChosenJetSkin(id);
     this.model?.setSkin(id);
     this.materialEnhancer?.syncSkin(id);
+    this.syncMythVfxMode();
+    if (id === 'myth_sovereign' && this.active) {
+      this.triggerMythAwaken();
+    } else if (id !== 'myth_sovereign') {
+      this.mythRitualAge = 99;
+      this.telemetry.mythRitualPhase = 0;
+    }
   }
 
   public getShadowRig(): ShadowRig | null {
@@ -632,7 +695,14 @@ export class JetController {
 
   /** Sync skin, canopy tint, Holo Aura, and airshow smoke from persisted Hangar/browser settings. */
   public syncCosmetics(): void {
-    this.setSkin(chosenJetSkin());
+    const nextSkin = chosenJetSkin();
+    if (nextSkin !== this.skinId) {
+      this.setSkin(nextSkin);
+    } else {
+      this.model?.setSkin(nextSkin);
+      this.materialEnhancer?.syncSkin(nextSkin);
+      this.syncMythVfxMode();
+    }
     this.setCanopyTint(chosenCanopyTint());
     this.setHoloAuraEnabled(chosenHoloAura());
     this.setAirshowSmoke(chosenAirshowSmoke());
@@ -912,6 +982,19 @@ export class JetController {
     this.lastAirshowValid = false;
     this.maneuverJerk = 0;
     this.prevJetRates.set(0, 0, 0);
+    this.mythRitualAge = 99;
+    this.mythPrevMach = 0;
+    this.mythPrevGLoad = 1;
+    this.mythPrevManeuver = 'none';
+    this.mythPrevTier = 0;
+    this.mythMachBreakAt = -100;
+    this.mythHighGAt = -100;
+    this.mythCobraAt = -100;
+    this.mythOverloadAt = -100;
+    this.mythBotFlybyAt.clear();
+    this.mythFlybyStreak = 0;
+    this.mythFlybyLastAt = -100;
+    this.telemetry.mythRitualPhase = 0;
     this.vortex.clear();
     this.smoke.clear();
 
@@ -1287,7 +1370,13 @@ export class JetController {
     else if (k === '[') this.shiftTime(-1);
     else if (k === ']') this.shiftTime(1);
     else if (k === 'y') this.cycleWeather();
-    else if (k === 'k') this.abArmed = !this.abArmed;
+    else if (k === 'k') {
+      if (this.skinId === 'myth_sovereign' && !e.shiftKey) {
+        this.triggerMythAwaken();
+      } else {
+        this.abArmed = !this.abArmed;
+      }
+    }
     else if (k === 'i') this.setPitchPreference(!this.invertPitch);
     else if (k === 'o') this.nextTimeOfDay();
     else if (k === 'home') this.flyHome();
@@ -3549,6 +3638,7 @@ export class JetController {
     const ambientDarkness = THREE.MathUtils.clamp(1 - dayLit, 0, 1);
     this.model.setSkinCameraWorld(this.overlayCamera.getWorldPosition(this.v1));
     this.model.setWorldTint(col);
+    this.model.setMythGroundMode(f.onGround);
     this.model.update(timeSec, this.throttle, boost, 1 - Math.min(1, density * 8), {
       dt,
       surfaces: f.surfaces,
@@ -3565,6 +3655,7 @@ export class JetController {
       onGround: f.onGround,
       groundSpeedMs: speedMps,
     });
+    this.syncMythVfxMode();
     const baseRh =
       this.weather.mode === 'rain' || this.weather.mode === 'storm'
         ? 0.92
@@ -3931,6 +4022,9 @@ export class JetController {
         });
       }
     }
+
+    // --- Myth × Machine · Legend Valorant-style reactive flight triggers
+    this.updateMythFlightTriggers(dt, timeSec, mach, density);
 
     // --- Telemetry for the HUD, then the cockpit displays
     this.fillTelemetry(camera, width, height, toScreen, nearest, kmPerUnit, density, mach, speedMps, timeSec, tgt);
@@ -4612,7 +4706,114 @@ export class JetController {
       t.botTrafficCount = this.botTraffic.bots.length;
       t.botTrafficEnabled = this.botTraffic.enabled;
     }
+    t.skinId = this.skinId;
+    if (this.skinId === 'myth_sovereign' && this.model) {
+      t.mythCharge = this.model.getMythCharge();
+      t.mythChargeTier = this.model.getMythChargeTier();
+      t.mythRitualPhase = this.mythRitualAge < 2.4 ? this.mythRitualAge / 2.4 : 0;
+    } else {
+      t.mythCharge = 0;
+      t.mythChargeTier = 0;
+      t.mythRitualPhase = 0;
+    }
     this.emit();
+  }
+
+  /** Evaluates Valorant-style live flight reactive hitmarkers, chimes, & crest banners strictly for `myth_sovereign`. */
+  private updateMythFlightTriggers(dt: number, timeSec: number, mach: number, density: number): void {
+    if (this.mythRitualAge < 2.6) {
+      this.mythRitualAge += dt;
+    }
+    if (this.skinId !== 'myth_sovereign' || !this.model) return;
+
+    const f = this.flight;
+    const tier = this.model.getMythChargeTier();
+
+    if (!this.hold && !this.scripted) {
+      let triggered = false;
+
+      // 1. Mach 1.0 Break (4.5s cooldown)
+      if (!triggered && density > 0.02 && this.mythPrevMach < 1.0 && mach >= 1.0 && timeSec - this.mythMachBreakAt >= 4.5) {
+        this.mythMachBreakAt = timeSec;
+        const mTier = Math.max(4, tier);
+        this.model.triggerSkinPulse();
+        this.audio.playMythShockwave();
+        this.audio.playMythHitmarker(mTier);
+        this.emitMythEvent('shockwave', 'MACH BREAK', 'SUPERSONIC SINGULARITY', mTier, undefined, undefined, true);
+        triggered = true;
+      }
+
+      // 2. Close Fly-By Ace past AI Bot (< 350 m, 5.0s per-bot cooldown, escalating streak tier 1..5)
+      if (!triggered && this.botTraffic && this.botTraffic.contacts.length > 0) {
+        for (const bot of this.botTraffic.contacts) {
+          if (bot.distKm >= 0.35) continue;
+          const prevAt = this.mythBotFlybyAt.get(bot.callsign) ?? -100;
+          if (timeSec - prevAt < 5.0) continue;
+          this.mythBotFlybyAt.set(bot.callsign, timeSec);
+          if (timeSec - this.mythFlybyLastAt > 25.0) {
+            this.mythFlybyStreak = 0;
+          }
+          this.mythFlybyStreak = Math.min(5, this.mythFlybyStreak + 1);
+          this.mythFlybyLastAt = timeSec;
+          this.model.triggerSkinPulse();
+          this.audio.playMythHitmarker(this.mythFlybyStreak);
+          const sx = bot.on ? bot.x : undefined;
+          const sy = bot.on ? bot.y : undefined;
+          this.emitMythEvent(
+            'hitmarker',
+            'FLY-BY ACE',
+            `INTERCEPT · ${bot.callsign}`,
+            this.mythFlybyStreak,
+            sx,
+            sy,
+            true,
+          );
+          triggered = true;
+          break;
+        }
+      }
+
+      // 3. Cobra / PSM Maneuver Entry (4.0s cooldown)
+      const isPsmManeuver = f.maneuver === 'cobra' || f.maneuver === 'kulbit' || f.maneuver === 'herbst';
+      if (!triggered && isPsmManeuver && this.mythPrevManeuver !== f.maneuver && timeSec - this.mythCobraAt >= 4.0) {
+        this.mythCobraAt = timeSec;
+        this.model.triggerSkinPulse();
+        this.audio.playMythHitmarker(Math.max(3, tier));
+        this.emitMythEvent('hitmarker', 'COBRA PSM', 'APEX OVERDRIVE', 4, undefined, undefined, true);
+        triggered = true;
+      }
+
+      // 4. High-G Surge (gLoad >= 6.0 crossing, 3.5s cooldown)
+      if (!triggered && this.mythPrevGLoad < 6.0 && f.gLoad >= 6.0 && timeSec - this.mythHighGAt >= 3.5) {
+        this.mythHighGAt = timeSec;
+        const gTier = Math.max(2, tier);
+        this.audio.playMythHitmarker(gTier);
+        this.audio.playMythArcCrackle(0.85);
+        this.emitMythEvent(
+          'hitmarker',
+          f.gLoad >= 8.0 ? '9G OVERLOAD' : '6G SURGE',
+          'KINETIC STORM CHARGE',
+          gTier,
+          undefined,
+          undefined,
+          false,
+        );
+        triggered = true;
+      }
+
+      // 5. Storm Charge Overload (tier reaching 5 from < 5, 6.0s cooldown)
+      if (!triggered && this.mythPrevTier < 5 && tier >= 5 && timeSec - this.mythOverloadAt >= 6.0) {
+        this.mythOverloadAt = timeSec;
+        this.audio.playMythHitmarker(5);
+        this.audio.playMythArcCrackle(1.0);
+        this.emitMythEvent('banner', 'OVERLOAD · TIER V', 'SOVEREIGN STORM PEAK', 5, undefined, undefined, true);
+      }
+    }
+
+    this.mythPrevMach = mach;
+    this.mythPrevGLoad = f.gLoad;
+    this.mythPrevManeuver = f.maneuver;
+    this.mythPrevTier = tier;
   }
 
   /** Oriented bounding-box + sphere hull collision against NASA spacecraft & comets. */

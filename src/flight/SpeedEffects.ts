@@ -666,6 +666,8 @@ export class Trail {
         uOpacityGain: { value: 1.0 },
         uAirshowOn: { value: 0.0 },
         uEmberOn: { value: 0.0 },
+        uMythMode: { value: 0.0 },
+        uMythCharge: { value: 0.35 },
         uSunDir: { value: this.lightSync.sunDir.clone() },
         uSunColor: { value: this.lightSync.sunColor.clone() },
         uSkyColor: { value: this.lightSync.skyColor.clone() },
@@ -710,6 +712,8 @@ export class Trail {
         uniform float uOpacityGain;
         uniform float uAirshowOn;
         uniform float uEmberOn;
+        uniform float uMythMode;
+        uniform float uMythCharge;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform vec3 uSkyColor;
@@ -802,6 +806,30 @@ export class Trail {
             float emberRim = core * (1.0 - vAge * 0.85) * exp(-distNoz * 0.14);
             col += vec3(0.95, 0.46, 0.18) * (emberRim * 0.22);
           }
+          if (uMythMode > 0.5) {
+            // Ionized electric-violet wingtip/LERX plasma luminescence (#7C3AED -> #E9D5FF)
+            float freshFade = 1.0 - smoothstep(0.08, 0.90, vAge);
+            float edgeBand = smoothstep(0.18, 0.84, abs(u)) * smoothstep(1.0, 0.68, abs(u));
+            float viewFres = pow(1.0 - abs(dot(N, -viewDir)), 1.65);
+            float iridWave = 0.5 + 0.5 * sin(vAge * 16.0 - uTime * 8.5 + u * 3.4);
+            vec3 violetDeep = vec3(0.486, 0.227, 0.929); // #7C3AED
+            vec3 violetHot = vec3(0.914, 0.835, 1.0);    // #E9D5FF
+            vec3 iridCol = mix(violetDeep, violetHot, clamp(viewFres * 0.68 + iridWave * 0.38, 0.0, 1.0));
+            float rimStrength = (edgeBand * 0.72 + viewFres * 0.35) * freshFade * (0.48 + 0.52 * uMythCharge);
+            col = mix(col, col * vec3(0.76, 0.58, 1.12) + iridCol * 1.15, clamp(rimStrength, 0.0, 0.88));
+
+            // Crackling high-G plasma arc filaments pulsing along the vortex ribbon core
+            float arcWarp1 = (noise(vec2(vAge * 26.0 - uTime * 15.5, 3.7)) - 0.5) * 0.58;
+            float arcWarp2 = (noise(vec2(vAge * 62.0 - uTime * 29.0, 9.1)) - 0.5) * 0.20;
+            float arcDist = abs(u - (arcWarp1 + arcWarp2));
+            float arcCore = exp(-arcDist * 28.0);
+            float arcHalo = exp(-arcDist * 8.5);
+            float burstGate = smoothstep(0.32 - 0.16 * uMythCharge, 0.86, noise(vec2(vAge * 9.5 - uTime * 7.8, 1.9)));
+            float chargeBoost = (0.24 + 1.18 * uMythCharge) * freshFade * burstGate;
+            col += violetDeep * (arcHalo * chargeBoost * 0.72);
+            col += mix(violetDeep, vec3(0.98, 0.94, 1.0), arcCore) * (arcCore * chargeBoost * 1.55);
+            a = clamp(a + (arcCore * 0.24 + edgeBand * 0.08) * chargeBoost * vA, 0.0, 0.78);
+          }
           gl_FragColor = vec4(col, a);
         }
       `,
@@ -862,6 +890,11 @@ export class Trail {
     this.material.uniforms.uOpacityGain.value = opacityGain;
     this.material.uniforms.uAirshowOn.value = airshowOn ? 1.0 : 0.0;
     this.material.uniforms.uEmberOn.value = emberOn ? 1.0 : 0.0;
+  }
+
+  public setMythMode(active: boolean, charge = 0.35): void {
+    this.material.uniforms.uMythMode.value = active ? 1.0 : 0.0;
+    this.material.uniforms.uMythCharge.value = THREE.MathUtils.clamp(charge, 0, 1);
   }
 
   public clear(): void {
@@ -1094,16 +1127,26 @@ export class VortexRig {
       this.contrails[1].setAppearance(0xf2f7ff, 1.0, false, false);
       return;
     }
+    const isMythStorm = (mode as string) === 'myth_storm';
     const spec = AIRSHOW_SMOKE_BY_ID[mode];
+    const colorHex = spec ? spec.colorHex : isMythStorm ? 0x6d28d9 : 0xd8dce4;
+    const accentHex = spec ? spec.accentHex : isMythStorm ? 0xc084fc : 0xd8dce4;
     const isEmber = mode === 'ember';
     // Sleek, airy sunlit airshow tint (never muddy orange-brown opaque stripes)
-    this.tmpColA.set(0xf6faff).lerp(this.tmpColB.set(spec.accentHex), 0.56);
+    this.tmpColA.set(0xf6faff).lerp(this.tmpColB.set(accentHex), 0.56);
     this.wingtips[0].setAppearance(this.tmpColA, 0.88, true, isEmber);
     this.wingtips[1].setAppearance(this.tmpColA, 0.88, true, isEmber);
 
-    this.tmpColA.set(spec.colorHex).lerp(this.tmpColB.set(0xf4f8ff), 0.44);
+    this.tmpColA.set(colorHex).lerp(this.tmpColB.set(0xf4f8ff), isMythStorm ? 0.28 : 0.44);
     this.contrails[0].setAppearance(this.tmpColA, 0.82, true, isEmber);
     this.contrails[1].setAppearance(this.tmpColA, 0.82, true, isEmber);
+  }
+
+  public setMythMode(active: boolean, charge = 0.35): void {
+    const clamped = THREE.MathUtils.clamp(charge, 0, 1);
+    for (let i = 0; i < this.all.length; i++) {
+      this.all[i].setMythMode(active, clamped);
+    }
   }
 
   public addTo(parent: THREE.Object3D): void {
@@ -1221,6 +1264,7 @@ export class ShockEffects {
         uOpacity: { value: 0 },
         uTime: { value: 0 },
         uMach: { value: 1 },
+        uMythMode: { value: 0 },
         uSunDir: { value: this.lightSync.sunDir.clone() },
         uSunColor: { value: this.lightSync.sunColor.clone() },
         uSkyColor: { value: this.lightSync.skyColor.clone() },
@@ -1256,6 +1300,7 @@ export class ShockEffects {
       fragmentShader: /* glsl */ `
         uniform float uOpacity;
         uniform float uTime;
+        uniform float uMythMode;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform vec3 uSkyColor;
@@ -1303,7 +1348,26 @@ export class ShockEffects {
           vec3 hemiAmb = mix(uGroundColor * 0.85 + uSkyColor * 0.35, uSkyColor * 1.15 + vec3(0.20, 0.26, 0.35), clamp(0.5 + 0.5 * N.y, 0.0, 1.0));
           vec3 litCol = hemiAmb * 0.62 + uSunColor * (wrapSun * powder * 1.12) + uSunColor * min(mie * 1.25, 2.0) * (0.35 + 0.65 * (1.0 - ndv));
           vec3 shockTint = mix(vec3(0.90, 0.95, 1.0), vec3(1.0), clamp(shockWall * 0.65, 0.0, 1.0));
-          gl_FragColor = vec4(litCol * shockTint, a);
+          vec3 finalCol = litCol * shockTint;
+          if (uMythMode > 0.5) {
+            // Electric-violet Singularity Mach Vapor Cone with crisp rippling ultraviolet shockwave rings
+            float ringPhase1 = fract(vAxial * 4.4 - uTime * 4.4);
+            float ringPhase2 = fract(vAxial * 8.8 - uTime * 7.2 + 0.35);
+            float shockRing1 = exp(-pow((ringPhase1 - 0.5) / 0.072, 2.0));
+            float shockRing2 = exp(-pow((ringPhase2 - 0.5) / 0.055, 2.0)) * 0.60;
+            float ringMask = (shockRing1 + shockRing2) * smoothstep(0.10, 0.36, vAxial) * rearCut * coreClear;
+            float plasmaRibs = pow(max(0.0, sin(vAng * 10.0 + vAxial * 9.0 - uTime * 14.0)), 5.0) * 0.45 * front;
+            vec3 voidBase = vec3(0.18, 0.06, 0.38);
+            vec3 uvElectric = vec3(0.56, 0.26, 1.0);
+            vec3 uvCore = vec3(0.95, 0.89, 1.0);
+            vec3 singCol = mix(voidBase, uvElectric, clamp(0.32 + 0.52 * (1.0 - ndv) + 0.36 * wrapSun, 0.0, 1.0));
+            singCol = mix(singCol, uvCore, clamp(shockWall * 0.72 + ringMask * 0.65, 0.0, 1.0));
+            singCol += uvElectric * (min(mie * 1.1, 1.8) * (1.0 - ndv) * 0.55 + plasmaRibs);
+            singCol += uvCore * (ringMask * 1.25 + shockWall * 0.65);
+            finalCol = singCol;
+            a = clamp(a * 1.16 + uOpacity * ringMask * 0.24, 0.0, 0.64);
+          }
+          gl_FragColor = vec4(finalCol, a);
         }
       `,
       transparent: true,
@@ -1323,6 +1387,7 @@ export class ShockEffects {
       uniforms: {
         uOpacity: { value: 0 },
         uTime: { value: 0 },
+        uMythMode: { value: 0 },
         uSunDir: { value: this.lightSync.sunDir.clone() },
         uSunColor: { value: this.lightSync.sunColor.clone() },
         uSkyColor: { value: this.lightSync.skyColor.clone() },
@@ -1331,6 +1396,7 @@ export class ShockEffects {
       fragmentShader: /* glsl */ `
         uniform float uOpacity;
         uniform float uTime;
+        uniform float uMythMode;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform vec3 uSkyColor;
@@ -1354,6 +1420,11 @@ export class ShockEffects {
           if (a < 0.003) discard;
           float mie = hgPhase(dot(normalize(vWorldPos), normalize(uSunDir)), 0.72);
           vec3 col = uSkyColor * 0.68 + uSunColor * (0.76 + min(mie * 0.85, 1.5));
+          if (uMythMode > 0.5) {
+            float ringWave = exp(-pow((fract(r * 5.0 - uTime * 3.2) - 0.5) / 0.11, 2.0));
+            col = mix(vec3(0.42, 0.16, 0.88), vec3(0.94, 0.86, 1.0), clamp(0.35 + ringWave * 0.65, 0.0, 1.0));
+            a = clamp(a * (1.35 + ringWave * 0.8), 0.0, 0.34);
+          }
           gl_FragColor = vec4(col, a);
         }
       `,
@@ -1383,11 +1454,14 @@ export class ShockEffects {
     };
 
     this.collarMat = new THREE.ShaderMaterial({
-      uniforms: { uOpacity: { value: 0 } },
+      uniforms: { uOpacity: { value: 0 }, uMythMode: { value: 0 } },
       vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-      fragmentShader: `uniform float uOpacity; varying vec2 vUv; void main(){
+      fragmentShader: `uniform float uOpacity; uniform float uMythMode; varying vec2 vUv; void main(){
         float ring = pow(sin(vUv.y * 3.14159265), 1.6);
-        gl_FragColor = vec4(vec3(0.84, 0.93, 1.0) * ring * uOpacity, 1.0);
+        vec3 baseCol = vec3(0.84, 0.93, 1.0);
+        vec3 mythCol = mix(vec3(0.58, 0.24, 1.0), vec3(0.96, 0.90, 1.0), ring * 0.65);
+        vec3 col = mix(baseCol, mythCol * 1.25, step(0.5, uMythMode));
+        gl_FragColor = vec4(col * ring * uOpacity, 1.0);
       }`,
       transparent: true,
       depthWrite: false,
@@ -1404,6 +1478,7 @@ export class ShockEffects {
         uOpacity: { value: 0 },
         uMach: { value: 1 },
         uTime: { value: 0 },
+        uMythMode: { value: 0 },
       },
       vertexShader: `
         varying vec3 vN;
@@ -1421,6 +1496,7 @@ export class ShockEffects {
         uniform float uOpacity;
         uniform float uMach;
         uniform float uTime;
+        uniform float uMythMode;
         varying vec3 vN;
         varying vec3 vV;
         varying vec2 vUv;
@@ -1428,8 +1504,8 @@ export class ShockEffects {
           float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.2);
           float rings = 0.82 + 0.18 * sin(vUv.y * 42.0 - uTime * 24.0);
           float lengthFade = smoothstep(1.0, 0.2, vUv.y) * smoothstep(0.0, 0.08, vUv.y);
-          vec3 core = vec3(0.92, 0.98, 1.0);
-          vec3 rim = vec3(0.25, 0.75, 1.0);
+          vec3 core = mix(vec3(0.92, 0.98, 1.0), vec3(0.96, 0.90, 1.0), step(0.5, uMythMode));
+          vec3 rim = mix(vec3(0.25, 0.75, 1.0), vec3(0.56, 0.24, 1.0), step(0.5, uMythMode));
           vec3 col = mix(rim, core, fres);
           float a = uOpacity * pow(fres, 3.0) * rings * lengthFade;
           gl_FragColor = vec4(col * a * 0.9, 1.0);
@@ -1461,6 +1537,14 @@ export class ShockEffects {
     (this.coneDiscMat.uniforms.uSunDir.value as THREE.Vector3).copy(this.lightSync.sunDir);
     (this.coneDiscMat.uniforms.uSunColor.value as THREE.Color).copy(this.lightSync.sunColor);
     (this.coneDiscMat.uniforms.uSkyColor.value as THREE.Color).copy(this.lightSync.skyColor);
+  }
+
+  public setMythMode(active: boolean): void {
+    const v = active ? 1.0 : 0.0;
+    this.coneMat.uniforms.uMythMode.value = v;
+    this.coneDiscMat.uniforms.uMythMode.value = v;
+    this.collarMat.uniforms.uMythMode.value = v;
+    this.hypersonicConeMat.uniforms.uMythMode.value = v;
   }
 
   public triggerVapourCone(): void {
@@ -1585,6 +1669,7 @@ export class ExhaustSmoke {
   private readonly tmp = new THREE.Vector3();
   private readonly tmpCol = new THREE.Color();
   private airshowMode: AirshowSmokeId = 'off';
+  private mythCharge = 0.35;
   private rngSeed = 73;
 
   constructor() {
@@ -1605,6 +1690,8 @@ export class ExhaustSmoke {
         uLight: { value: 1.0 },
         uAirshowOn: { value: 0 },
         uEmberGlow: { value: 0 },
+        uMythSmoke: { value: 0.0 },
+        uMythCharge: { value: 0.35 },
         uSunDir: { value: this.lightSync.sunDir.clone() },
         uSunColor: { value: this.lightSync.sunColor.clone() },
         uSkyColor: { value: this.lightSync.skyColor.clone() },
@@ -1655,6 +1742,8 @@ export class ExhaustSmoke {
         uniform float uLight;
         uniform float uAirshowOn;
         uniform float uEmberGlow;
+        uniform float uMythSmoke;
+        uniform float uMythCharge;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
         uniform vec3 uSkyColor;
@@ -1727,9 +1816,10 @@ export class ExhaustSmoke {
 
           // Soft GPU Gems 3 depth-buffer fade (eliminates hard clipping into runways/wings/mountains)
           float depthFade = computeSoftDepthFade(tDepth, uHasDepth, uResolution, uCamNearFar, vViewDepth, uSoftness);
-          float maxAlpha = uAirshowOn > 0.5 ? 0.54 : 0.36;
-          float gain = uAirshowOn > 0.5 ? 0.88 : 0.72;
-          float alpha = clamp(d0 * vAlpha * gain * depthFade, 0.0, maxAlpha);
+          float effDensity = uMythSmoke > 0.5 ? pow(d0, 0.80) : d0;
+          float maxAlpha = uMythSmoke > 0.5 ? 0.78 : (uAirshowOn > 0.5 ? 0.54 : 0.36);
+          float gain = uMythSmoke > 0.5 ? 1.32 : (uAirshowOn > 0.5 ? 0.88 : 0.72);
+          float alpha = clamp(effDensity * vAlpha * gain * depthFade, 0.0, maxAlpha);
           if (alpha < 0.003) discard;
 
           // Synthesize 6-way volumetric surface normal in billboard space -> world space
@@ -1788,7 +1878,70 @@ export class ExhaustSmoke {
             : uColor * vTint;
 
           vec3 col = albedo * totalLight;
-          if (uEmberGlow > 0.5) {
+          if (uMythSmoke > 0.5) {
+            // High-contrast daylight-readable Storm Veil: deep obsidian-violet core + vivid electric amethyst rim
+            vec3 stormCore = vec3(0.10, 0.04, 0.20);
+            vec3 stormMid = vec3(0.28, 0.10, 0.54);
+            vec3 uvRim = vec3(0.65, 0.28, 1.0);
+            vec3 silverViolet = vec3(0.95, 0.88, 1.0);
+
+            float coreDensity = smoothstep(0.10, 0.78, d0);
+            float billowShade = clamp(wrapNdl * sunTrans * 0.72 + 0.28 * skyW, 0.0, 1.0);
+            // Preserve deep obsidian-violet silhouette contrast even over bright sunlit clouds & skyline
+            vec3 stormCloud = mix(stormMid * (0.72 + 0.38 * litGain), stormCore * (0.76 + 0.24 * litGain), coreDensity * (1.0 - billowShade * 0.48));
+            float outerRim = clamp((1.0 - d0 * 0.68) * smoothstep(0.04, 0.38, d0), 0.0, 1.0);
+            float mieLift = clamp(min(mieFwd * 1.10, 1.45) + wrapNdl * 0.42 + crestPop * 1.25, 0.0, 1.35);
+            float rimMask = clamp(outerRim * (0.58 + 0.62 * mieLift) + (1.0 - coreDensity) * 0.24, 0.0, 1.0);
+            stormCloud += mix(uvRim, silverViolet, clamp(min(mieFwd * 0.50, 0.72) + crestPop * 1.3, 0.0, 1.0)) * (rimMask * (0.88 + 0.46 * litGain));
+            stormCloud += vec3(0.62, 0.26, 1.0) * (abBounce * 0.48);
+
+            // Brief bright white-violet jagged micro-lightning arcs & flickering sparks inside the plume behind nozzles
+            float ageFade = (1.0 - smoothstep(0.04, 0.86, vAge)) * smoothstep(0.0, 0.025, vAge + 0.025);
+            float freshNozzleBoost = 1.0 + 0.75 * (1.0 - smoothstep(0.0, 0.42, vAge));
+            float rate = 8.2 + uMythCharge * 9.0;
+            float phase = uTime * rate + vSeed * 47.0;
+            float tCell = floor(phase);
+            float subT = fract(phase);
+            float flashRoll = hash(vec2(tCell, vSeed * 131.7));
+            float flashGate = step(mix(0.48, 0.22, uMythCharge), flashRoll) * exp(-subT * 3.8) * ageFade;
+
+            // Random orientation per lightning discharge inside the rotated puff plane
+            float arcAng = hash(vec2(tCell * 1.73, vSeed * 59.3)) * 6.2831853;
+            float ac = cos(arcAng);
+            float as = sin(arcAng);
+            vec2 lq = vec2(q.x * ac - q.y * as, q.x * as + q.y * ac);
+            float jag =
+              (noise(vec2(lq.x * 6.2 + tCell * 3.1, vSeed * 19.3)) - 0.5) * 0.44 +
+              (noise(vec2(lq.x * 15.5 - tCell * 5.7, vSeed * 37.1)) - 0.5) * 0.16;
+            float dMain = abs(lq.y - jag);
+            float spanMask = smoothstep(0.88, 0.12, abs(lq.x)) * smoothstep(0.95, 0.24, r2);
+            float arcCore = exp(-dMain * 23.0) * spanMask;
+            float arcHalo = exp(-dMain * 6.8) * spanMask;
+
+            // Secondary forked lightning branch
+            float bJag = (noise(vec2(lq.x * 12.5 + tCell * 2.3, vSeed * 29.7)) - 0.5) * 0.15;
+            float dBranch = abs((lq.y - jag * 0.52) - lq.x * 0.54 - bJag);
+            float branchCore = exp(-dBranch * 25.0) * smoothstep(0.0, 0.10, lq.x) * smoothstep(0.78, 0.18, lq.x);
+
+            // Crisp flickering white-violet micro-sparks suspended in the billowing plume
+            vec2 spGrid = q * 4.9 + vec2(vSeed * 17.3 + uTime * 0.55, -vSeed * 11.7 + uTime * 1.35);
+            vec2 spCell = floor(spGrid);
+            vec2 spLocal = fract(spGrid) - 0.5;
+            float spRnd = hash(spCell + vec2(vSeed * 71.0, 4.3));
+            float spFlick = pow(0.5 + 0.5 * sin(uTime * 28.0 + spRnd * 48.0), 1.6);
+            float spDot = smoothstep(0.25, 0.03, length(spLocal)) * step(0.73 - uMythCharge * 0.18, spRnd) * spFlick * ageFade * smoothstep(0.10, 0.46, d0);
+
+            float flashPower = flashGate * (0.85 + 0.85 * uMythCharge) * freshNozzleBoost;
+            // Internal amethyst illumination scatter inside the dark storm billow
+            stormCloud += vec3(0.56, 0.22, 1.05) * (arcHalo * flashPower * 1.45 * smoothstep(0.06, 0.48, d0));
+            // HDR white-violet jagged bolt + forked branch + bright sparks
+            vec3 boltCol = mix(vec3(0.76, 0.42, 1.15), vec3(1.18, 0.98, 1.35), clamp(arcCore, 0.0, 1.0));
+            stormCloud += boltCol * ((arcCore * 2.35 + branchCore * 1.55) * flashPower);
+            stormCloud += vec3(1.12, 0.94, 1.32) * (spDot * (1.05 + 0.95 * uMythCharge) * freshNozzleBoost);
+
+            col = stormCloud;
+            alpha = clamp(alpha + ((arcCore + branchCore * 0.55) * flashPower * 0.42 + spDot * 0.30 * freshNozzleBoost) * vAlpha * depthFade, 0.0, 0.94);
+          } else if (uEmberGlow > 0.5) {
             // Refined warm backlit copper-amber sheen strictly on fresh wispy core (zero orange bomb, zero white confetti dots)
             float coreSheen = exp(-r2 * 3.8) * (1.0 - smoothstep(0.05, 0.55, vAge));
             col += vec3(0.85, 0.40, 0.16) * (coreSheen * 0.18);
@@ -1851,8 +2004,20 @@ export class ExhaustSmoke {
 
   public setAirshowSmoke(mode: AirshowSmokeId): void {
     this.airshowMode = mode;
+    const isMythStorm = (mode as string) === 'myth_storm';
     this.material.uniforms.uAirshowOn.value = mode === 'off' ? 0 : 1;
     this.material.uniforms.uEmberGlow.value = mode === 'ember' ? 1 : 0;
+    this.material.uniforms.uMythSmoke.value = isMythStorm ? 1.0 : 0.0;
+  }
+
+  public setMythMode(active: boolean, charge?: number): void {
+    if (charge !== undefined) {
+      this.mythCharge = THREE.MathUtils.clamp(charge, 0, 1);
+    }
+    this.material.uniforms.uMythCharge.value = active ? this.mythCharge : 0.35;
+    if ((this.airshowMode as string) === 'myth_storm') {
+      this.material.uniforms.uMythSmoke.value = 1.0;
+    }
   }
 
   public getAirshowSmoke(): AirshowSmokeId {
@@ -1929,6 +2094,8 @@ export class ExhaustSmoke {
       this.setLighting(lighting);
     }
 
+    const mythScale = (this.airshowMode as string) === 'myth_storm' ? 1.18 : 1.0;
+
     for (let i = 0; i < SMOKE_MAX; i++) {
       const o = i * 3;
       const a = this.age[i];
@@ -1947,7 +2114,7 @@ export class ExhaustSmoke {
       // expanding gradually downstream into wispy filaments instead of a giant round cotton-ball balloon
       const baseRadius = Math.min(this.size0[i], 0.58);
       const growRate = Math.min(this.grow[i], 1.45);
-      this.sizes[i] = baseRadius + growRate * Math.pow(a, 0.78);
+      this.sizes[i] = (baseRadius + growRate * Math.pow(a, 0.78)) * mythScale;
       const fadeIn = Math.min(1, a / 0.08);
       const fadeOut = (1 - t) * (1 - t);
       this.alphas[i] = this.alpha0[i] * fadeIn * fadeOut;

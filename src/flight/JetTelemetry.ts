@@ -9,6 +9,7 @@
  */
 
 import type { BotChatterEvent, BotTelemetryContact } from './botTraffic/BotTypes';
+import type { JetSkinId } from './JetSkins';
 
 export type JetView = 'chase' | 'cockpit' | 'gopro' | 'flyby';
 
@@ -274,6 +275,20 @@ export interface JetTelemetry {
   botChatter?: (BotChatterEvent & { ageSec: number }) | null;
   botTrafficCount?: number;
   botTrafficEnabled?: boolean;
+
+  // --- Myth × Machine · Legend (`myth_sovereign`) reactive telemetry ---
+  skinId?: JetSkinId;
+  mythCharge?: number;
+  mythChargeTier?: number;
+  mythRitualPhase?: number;
+  mythEventSeq?: number;
+  mythEventKind?: 'hitmarker' | 'ritual' | 'shockwave' | 'banner';
+  mythEventLabel?: string;
+  mythEventSub?: string;
+  mythEventTier?: number;
+  mythEventScreenX?: number;
+  mythEventScreenY?: number;
+  mythEventBanner?: boolean;
 }
 
 /** Zero-initialized control surface and TVC nozzle state. */
