@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { TilesRenderer } from '3d-tiles-renderer';
-import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TilesFadePlugin, UnloadTilesPlugin } from '3d-tiles-renderer/plugins';
+import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TileCompressionPlugin, TilesFadePlugin, UnloadTilesPlugin } from '3d-tiles-renderer/plugins';
+import { PhotorealResilience, PhotorealResiliencePlugin } from './PhotorealResilience';
 import { SUN_WORLD } from './RenderOrigin';
 import { perf } from './Performance';
 import { bodyLatLonToLocal, bodyLocalToLatLon } from '../explorer/TileMath';
@@ -580,6 +581,32 @@ const PHOTO_FRAGMENT_BODY = /* glsl */ `
 }
 `;
 
+type PriorityTile = {
+  geometricError?: number;
+  boundingVolume?: { sphere?: number[]; box?: number[] };
+  traversal?: { used?: boolean; inFrustum?: boolean; visible?: boolean; distanceFromCamera?: number; error?: number };
+  internal?: { hasUnrenderableContent?: boolean; depthFromRenderedParent?: number };
+  engineData?: {
+    scene?: THREE.Object3D | null;
+    boundingVolume?: { getSphere?: (target: THREE.Sphere) => void } | null;
+  };
+  /** Static ECEF bounding sphere cache (stamped once per tile lifetime; zero repeated getSphere calls). */
+  _solarisCx?: number;
+  _solarisCy?: number;
+  _solarisCz?: number;
+  _solarisR?: number;
+  /** Per-frame foveated score & forward-ray angle stamp (stamped once per frame; O(1) numeric queue comparator reads). */
+  _solarisScore?: number;
+  _solarisAng?: number;
+  _solarisScoreFrame?: number;
+};
+
+interface PendingTextureUpload {
+  tile: PriorityTile;
+  texture: THREE.Texture;
+  cancelled: boolean;
+}
+
 export class PhotorealEarth {
   /** The layer currently in use (one Earth), for the ground raycasts of the surface view and the jet. */
   public static current: PhotorealEarth | null = null;
@@ -590,6 +617,7 @@ export class PhotorealEarth {
   public static fade = false;
 
   public readonly tiles: TilesRenderer;
+  public readonly resilience: PhotorealResilience;
   private readonly holder = new THREE.Group();
   private readonly earthCentre = { value: new THREE.Vector3() };
   /** The close-up ground's frame: an anchor near the eye (as the draw sees it) and its east and north. */
@@ -597,6 +625,8 @@ export class PhotorealEarth {
   private readonly detailE = { value: new THREE.Vector3(1, 0, 0) };
   private readonly detailN = { value: new THREE.Vector3(0, 0, 1) };
   private readonly detailTmp = new THREE.Vector3();
+  private readonly detailP0Tmp = new THREE.Vector3();
+  private readonly scaleTmp = new THREE.Vector3();
   private readonly sunTint = { value: new THREE.Vector3(1, 1, 1) };
   private readonly daylight = { value: 0 };
   /** World to Earth's body frame (a unit sphere at the surface), for latitude, height and maps. */
@@ -618,48 +648,74 @@ export class PhotorealEarth {
   private enabled = false;
   private disposed = false;
   private authFailed = false;
+  /** Passive legacy cooldown field (never triggered by transient 429s; kept 0 in live runtime). */
   private cooldownUntil = 0;
   private consecutiveErrors = 0;
   private failedCount = 0;
+  private rootRecoveryAttempts = 0;
+  private nextRootRetryAt = 0;
   private dracoLoader: DRACOLoader;
   private surface: THREE.Object3D | null = null;
+  private static readonly TELEPORT_CANCEL_COOLDOWN_MS = 2000;
+
   private maxAnisotropy = 16;
-  private baseError = 14;
+  private baseError = 13;
+  private smoothedErrorTarget = 13;
+  private lastTeleportCancelAt = -Infinity;
   private readonly downloadMaxJobs: number;
+  private downloadCapOverride: number | null = null;
   private readonly normalUploadBudgetMs: number;
+  private readonly preloadUploadBudgetMs: number;
   private readonly normalParseMaxJobs: number;
   private preloading = false;
   /** Grace window (ms) after exiting preloader before off-screen helper cameras start prefetching. */
   private prefetchGraceUntil = 0;
+  /** Focuses 100% of download slots on the main camera for ~1.2s after a global teleport. */
+  private teleportBurstUntil = 0;
+  private scoreFrameId = 0;
 
   constructor(apiKey: string, container: HTMLElement | null) {
     this.tiles = new TilesRenderer();
+    const tier = perf.tier;
+    this.downloadMaxJobs = tier === 'low' ? 8 : tier === 'medium' ? 10 : 12;
     const auth = new GoogleCloudAuthPlugin({
       apiToken: apiKey,
-      autoRefreshToken: true,
+      // Disabled: autoRefreshToken refreshes root.json on *any* 4xx (including transient 429s).
+      // PhotorealResiliencePlugin handles 429/503 per-tile backoff and coalesced session refresh cleanly.
+      autoRefreshToken: false,
       // The detail target is set here by device tier (calibrated to NASA-AMMOS / Takram streaming targets)
       useRecommendedSettings: false,
     });
-    const authFetchHost = auth as unknown as {
-      fetchData(url: string, options: RequestInit): Promise<unknown>;
-    };
-    const rawFetch = authFetchHost.fetchData.bind(auth);
-    // Keep each PriorityQueue download slot occupied for the full network transfer (headers + body)
-    // rather than freeing slots as soon as HTTP headers arrive.
-    authFetchHost.fetchData = async (url: string, options: RequestInit) => {
-      const res = await rawFetch(url, options);
-      if (!(res instanceof Response) || !res.ok) return res;
-      const baseOrigin = typeof window !== 'undefined' ? window.location.href : 'https://tile.googleapis.com';
-      const pathname = new URL(url, baseOrigin).pathname.toLowerCase();
-      return pathname.endsWith('.json') ? res.json() : res.arrayBuffer();
-    };
+    const authTokenHost = auth as unknown as { auth?: { sessionToken: string | null } };
+    this.resilience = new PhotorealResilience({
+      apiToken: apiKey,
+      maxConcurrent: this.downloadMaxJobs,
+      requestTimeoutMs: 10_000,
+      onSessionToken: (token) => {
+        if (authTokenHost.auth) authTokenHost.auth.sessionToken = token;
+      },
+      onAuthFailure: (status, url) => {
+        this.authFailed = true;
+        console.warn(`[PhotorealEarth] Auth rejected (${status}) by Google 3D Tiles API for ${url}; falling back to planetary imagery.`);
+      },
+    });
+    // Register resilience plugin (priority -10) BEFORE GoogleCloudAuthPlugin (priority 0) so all
+    // TilesRenderer.fetchData calls drain full bodies inside the semaphore + 10s timeout.
+    this.tiles.registerPlugin(new PhotorealResiliencePlugin(this.resilience) as unknown as Parameters<TilesRenderer['registerPlugin']>[0]);
     this.tiles.registerPlugin(auth);
-    const tier = perf.tier;
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
     this.dracoLoader = new DRACOLoader().setDecoderPath(`${import.meta.env.BASE_URL}draco/`);
     // Cap Draco workers cleanly so parallel geometry decoding never starves the 60 Hz render loop
     this.dracoLoader.setWorkerLimit(tier === 'low' ? 2 : Math.min(4, Math.max(2, Math.floor(cores / 2))));
     this.tiles.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader: this.dracoLoader }));
+    // Compress index buffers for VRAM savings while keeping mipmaps enabled so trilinear/anisotropic
+    // filtering eliminates mid-distance skyscraper window aliasing & sparkle.
+    this.tiles.registerPlugin(
+      new TileCompressionPlugin({
+        disableMipmaps: false,
+        compressIndex: true,
+      }),
+    );
     // Automatically free off-screen GPU tile VRAM after 8 s while preserving CPU cache for instant pan-back
     const mb = 1024 * 1024;
     this.tiles.registerPlugin(
@@ -668,84 +724,80 @@ export class PhotorealEarth {
         bytesTarget: (tier === 'high' ? 320 : tier === 'medium' ? 220 : 120) * mb,
       }),
     );
-    // Balanced 3.5 ms per-frame GPU texture upload budget during live flight (guarantees smooth FPS
-    // while draining 3D tile textures fast enough that parseQueue never backs up)
-    this.normalUploadBudgetMs = tier === 'high' ? 3.5 : tier === 'medium' ? 2.5 : 1.6;
+    // GPU texture uploads run in a dedicated center-screen-prioritized pump inside update()
+    // (14-16 ms/frame while preloading, 4 ms/frame live, min 1 texture/frame) — NEVER blocking parseQueue!
+    this.normalUploadBudgetMs = 4;
+    this.preloadUploadBudgetMs = tier === 'high' ? 16 : tier === 'medium' ? 15 : 14;
     this.uploadBudgetMs = this.normalUploadBudgetMs;
-    this.tiles.registerPlugin({ name: 'SOLARIS_UPLOAD_BUDGET', processTileModel: (scene: THREE.Object3D) => this.uploadInTurn(scene) } as unknown as Parameters<TilesRenderer['registerPlugin']>[0]);
     if (PhotorealEarth.fade) this.tiles.registerPlugin(new TilesFadePlugin({ fadeDuration: 220, fadeRootTiles: false, maximumFadeOutTiles: tier === 'low' ? 24 : 56 }));
-    // NASA-AMMOS / Takram calibrated SSE target (Google Earth default is 16-20):
-    // keeps every skyscraper & canyon ridge crisp while slashing concurrent leaf-tile requests ~3.5x
-    // so cities stream continuously without ever stalling or choking HTTP/2 queues.
-    this.baseError = tier === 'high' ? 13.5 : tier === 'medium' ? 16.5 : 20.0;
+    // Steady SSE targets calibrated per device tier (13 high, 17 med, 21 low) directly from Frame 0
+    // so canTraverse() drills straight down to crisp 3D buildings with zero coarse-blanket stall.
+    this.baseError = tier === 'high' ? 13 : tier === 'medium' ? 17 : 21;
+    this.smoothedErrorTarget = this.baseError;
     this.tiles.errorTarget = this.baseError;
-    this.tiles.errorThreshold = 4;
-    this.tiles.lruCache.minSize = tier === 'low' ? 600 : tier === 'medium' ? 1400 : 2400;
-    this.tiles.lruCache.maxSize = tier === 'low' ? 1000 : tier === 'medium' ? 2200 : 3800;
-    this.tiles.lruCache.minBytesSize = (tier === 'high' ? 420 : tier === 'medium' ? 280 : 140) * mb;
-    this.tiles.lruCache.maxBytesSize = (tier === 'high' ? 720 : tier === 'medium' ? 480 : 220) * mb;
-    this.tiles.lruCache.unloadPercent = 0.08;
-    // Balanced HTTP/2 download & full Draco-worker-matched parse concurrency (prevents parseQueue backlog)
-    this.downloadMaxJobs = tier === 'high' ? 14 : tier === 'medium' ? 10 : 8;
-    this.normalParseMaxJobs = tier === 'high' ? 4 : tier === 'medium' ? 3 : 2;
+    // Generous LRUCache headroom prevents isFull() starvation across multi-continent flights
+    this.tiles.lruCache.minSize = tier === 'low' ? 1400 : tier === 'medium' ? 2400 : 3600;
+    this.tiles.lruCache.maxSize = tier === 'low' ? 2400 : tier === 'medium' ? 4200 : 6000;
+    this.tiles.lruCache.minBytesSize = (tier === 'high' ? 450 : tier === 'medium' ? 320 : 180) * mb;
+    this.tiles.lruCache.maxBytesSize = (tier === 'high' ? 850 : tier === 'medium' ? 600 : 320) * mb;
+    this.tiles.lruCache.unloadPercent = 0.15;
+    // Disciplined HTTP/2 download concurrency (12 high / 10 med / 8 low; capped to 6 while aircraft loads)
+    // matched to PhotorealResilience's body-draining semaphore + unblocked parseQueue (12/8/6).
+    this.normalParseMaxJobs = tier === 'high' ? 12 : tier === 'medium' ? 8 : 6;
     this.tiles.downloadQueue.maxJobs = this.downloadMaxJobs;
     this.tiles.parseQueue.maxJobs = this.normalParseMaxJobs;
     this.tiles.autoDisableRendererCulling = false;
+    this.tiles.maxTilesProcessed = 120;
     // NASA-AMMOS Optimized Load Strategy (`loadAncestors = false`, `loadSiblings = false`):
-    // Skips downloading 10+ generations of throwaway 65km/32km/16km continent `.glb` ancestors
-    // and drills straight down the lightweight `.json` octree directly to the exact crisp
-    // city/canyon `.glb` tiles visible at the camera's SSE target (~5-10x faster time-to-detail!).
-    // Solaris's Earth globe + SurfaceTileLayer seamlessly fill any distant gaps while new horizon tiles stream.
+    // In 3d-tiles-renderer@0.4.28, `loadAncestors = true` forces `recursivelyMarkUsed` on ALL
+    // off-frustum siblings at every octree level AND halts `markVisibleTiles` at the shallowest
+    // continent root tile until every off-frustum sibling loads (deadlocking `visibleTiles` behind
+    // hundreds of MB of off-frustum siblings). Disabling both lets the octree drill straight down
+    // in-frustum `.json`s to crisp city/canyon leaves in ~1-2s while already-loaded `err=32` blanket
+    // parents stay rendered seamlessly via `wasSetActive && isChildReady` and `surroundCamera` warms 360°.
     this.tiles.loadAncestors = false;
     this.tiles.loadSiblings = false;
-    // True NASA-AMMOS Foveated Priority Callback (`+1` runs BEFORE `-1`):
-    //  1. Used tiles before unused
-    //  2. In-frustum tiles before off-frustum
-    //  3. External `.json` sub-tilesets (`hasUnrenderableContent`) FIRST so the octree drills
-    //     straight down to the jet's landmark in ~300 ms instead of blocking behind coarse `.glb`s!
-    //  4. Center-screen foveated distance (`foveatedScore`) FIRST — dead-ahead cliffs/buildings
-    //     always stream before peripheral horizon tiles (never raw global `geometricError`!).
-    //  5. Higher screen-space pixel error (`traversal.error`) & shallower depth break ties.
+    // Steep Center-Screen Foveated Priority Callbacks (`+1` runs BEFORE `-1`) using O(1) per-frame
+    // stamped scores (`getCachedFoveatedScore`) so sorting never repeats `getSphere()` allocations.
+    // Foreground `.glb` city buildings immediately beat peripheral/horizon `.json` sub-tilesets.
     this.libraryOrder = this.tiles.downloadQueue.priorityCallback as unknown as (a: unknown, b: unknown) => number;
-    type PriorityTile = {
-      geometricError?: number;
-      boundingVolume?: { sphere?: number[]; box?: number[] };
-      traversal?: { used?: boolean; inFrustum?: boolean; distanceFromCamera?: number; error?: number };
-      internal?: { hasUnrenderableContent?: boolean; depthFromRenderedParent?: number };
-    };
-    const foveatedScore = (t: PriorityTile): number => {
-      const da = Math.max(10, t.traversal?.distanceFromCamera ?? 1e8);
-      if (!this.hasCamEcef) return da;
-      const bv = t.boundingVolume;
-      let cx: number, cy: number, cz: number;
-      if (bv?.sphere && bv.sphere.length >= 3) {
-        cx = bv.sphere[0]; cy = bv.sphere[1]; cz = bv.sphere[2];
-      } else if (bv?.box && bv.box.length >= 3) {
-        cx = bv.box[0]; cy = bv.box[1]; cz = bv.box[2];
-      } else {
-        return da;
-      }
-      const dx = cx - this.camPosEcef.x;
-      const dy = cy - this.camPosEcef.y;
-      const dz = cz - this.camPosEcef.z;
-      const len = Math.hypot(dx, dy, dz);
-      if (len < 1e-3) return da * 0.25;
-      const cosA = Math.max(0, (dx * this.camFwdEcef.x + dy * this.camFwdEcef.y + dz * this.camFwdEcef.z) / len);
-      // Center-screen foveation: dead-ahead tiles get up to 3.2x priority boost over peripheral horizon tiles
-      return da / (0.31 + 0.69 * cosA * cosA);
-    };
-    const nearFirstOrder = (a: PriorityTile, b: PriorityTile): number => {
+    const downloadOrder = (a: PriorityTile, b: PriorityTile): number => {
       const at = a.traversal;
       const bt = b.traversal;
       if (!at || !bt) return 0;
       if (!!at.used !== !!bt.used) return at.used ? 1 : -1;
       if (!!at.inFrustum !== !!bt.inFrustum) return at.inFrustum ? 1 : -1;
-      // Load lightweight `.json` sub-tilesets FIRST so the spatial hierarchy opens immediately
+      const au = !!a.internal?.hasUnrenderableContent;
+      const bu = !!b.internal?.hasUnrenderableContent;
+      const baseSa = this.getCachedFoveatedScore(a);
+      const baseSb = this.getCachedFoveatedScore(b);
+      // Gentle 0.88x tie-breaker ONLY for `.json` tiles inside the forward center cone (ang < 0.45 rad):
+      // the 5-6 center-ray ancestor `.json` hops drill down immediately, after which foreground city
+      // `.glb` meshes win download slots ahead of distant/peripheral horizon `.json` files!
+      const sa = baseSa * (au && (a._solarisAng ?? Infinity) < 0.45 ? 0.88 : 1.0);
+      const sb = baseSb * (bu && (b._solarisAng ?? Infinity) < 0.45 ? 0.88 : 1.0);
+      if (Math.abs(sa - sb) > 1e-2) return sa < sb ? 1 : -1;
+      if (au !== bu) return au ? 1 : -1;
+      const ea = at.error ?? 0;
+      const eb = bt.error ?? 0;
+      if (Math.abs(ea - eb) > 1e-3) return ea > eb ? 1 : -1;
+      const da = a.internal?.depthFromRenderedParent ?? 0;
+      const db = b.internal?.depthFromRenderedParent ?? 0;
+      if (da !== db) return da < db ? 1 : -1;
+      return 0;
+    };
+    const parseOrder = (a: PriorityTile, b: PriorityTile): number => {
+      const at = a.traversal;
+      const bt = b.traversal;
+      if (!at || !bt) return 0;
+      if (!!at.used !== !!bt.used) return at.used ? 1 : -1;
+      if (!!at.inFrustum !== !!bt.inFrustum) return at.inFrustum ? 1 : -1;
+      // Parse tiny 2 KB `.json` sub-tilesets immediately before Draco `.glb` decodes
       const au = !!a.internal?.hasUnrenderableContent;
       const bu = !!b.internal?.hasUnrenderableContent;
       if (au !== bu) return au ? 1 : -1;
-      const sa = foveatedScore(a);
-      const sb = foveatedScore(b);
+      const sa = this.getCachedFoveatedScore(a);
+      const sb = this.getCachedFoveatedScore(b);
       if (Math.abs(sa - sb) > 1e-2) return sa < sb ? 1 : -1;
       const ea = at.error ?? 0;
       const eb = bt.error ?? 0;
@@ -755,8 +807,8 @@ export class PhotorealEarth {
       if (da !== db) return da < db ? 1 : -1;
       return 0;
     };
-    this.tiles.downloadQueue.priorityCallback = nearFirstOrder as unknown as typeof this.tiles.downloadQueue.priorityCallback;
-    this.tiles.parseQueue.priorityCallback = nearFirstOrder as unknown as typeof this.tiles.parseQueue.priorityCallback;
+    this.tiles.downloadQueue.priorityCallback = downloadOrder as unknown as typeof this.tiles.downloadQueue.priorityCallback;
+    this.tiles.parseQueue.priorityCallback = parseOrder as unknown as typeof this.tiles.parseQueue.priorityCallback;
     // ECEF metres -> the surface mesh's unit frame
     const s = 1 / WGS84_A;
     this.baseMatrix.set(
@@ -771,27 +823,39 @@ export class PhotorealEarth {
     this.holder.add(this.tiles.group);
     this.holder.visible = false;
 
-    this.tiles.addEventListener('load-model', ({ scene }) => {
+    this.tiles.addEventListener('load-model', ({ scene, tile }: { scene: THREE.Object3D; tile: PriorityTile }) => {
       this.consecutiveErrors = 0;
-      this.cooldownUntil = 0;
-      this.prepareModel(scene);
+      this.prepareModel(scene, tile);
     });
     this.tiles.addEventListener('load-tileset', () => {
       this.consecutiveErrors = 0;
-      this.cooldownUntil = 0;
+      this.rootRecoveryAttempts = 0;
+      this.nextRootRetryAt = 0;
+    });
+    this.tiles.addEventListener('dispose-model', ({ tile }: { tile: PriorityTile }) => {
+      this.cancelPendingUploadsForTile(tile);
+    });
+    this.tiles.addEventListener('tile-visibility-change', ({ tile, scene, visible }: { tile: PriorityTile; scene?: THREE.Object3D | null; visible: boolean }) => {
+      if (visible && scene) {
+        this.enqueueTileTextures(tile, scene, true);
+      }
     });
     this.tiles.addEventListener('load-error', (ev: unknown) => {
       this.failedCount++;
       this.consecutiveErrors++;
-      const msg = String((ev as { error?: unknown })?.error ?? '');
-      if (/\b(401|403)\b/.test(msg)) {
+      const eventObj = ev as { tile?: unknown; error?: unknown };
+      const msg = String(eventObj?.error ?? '');
+      // Permanent 401/403 on root.json (or after resilience already verified auth failure) disables photoreal.
+      if (eventObj?.tile === null && /\b(401|403)\b/.test(msg)) {
         this.authFailed = true;
         console.warn('[PhotorealEarth] Auth rejected by Google 3D Tiles API; falling back to planetary imagery:', msg);
         return;
       }
-      if (/\b429\b/.test(msg) || (this.consecutiveErrors >= 12 && this.tiles.visibleTiles.size === 0)) {
-        const waitMs = Math.min(60_000, 10_000 * 2 ** Math.min(3, Math.floor(this.consecutiveErrors / 12)));
-        this.cooldownUntil = performance.now() + waitMs;
+      // Transient 429/503 are retried per-tile inside PhotorealResilience — NEVER freeze globally or set isDegraded!
+      // Only if root.json itself failed transiently (e.g. brief offline hiccup), schedule a gentle root retry.
+      if (eventObj?.tile === null && !this.authFailed && this.rootRecoveryAttempts < 3) {
+        this.rootRecoveryAttempts++;
+        this.nextRootRetryAt = performance.now() + 3000 * this.rootRecoveryAttempts;
       }
     });
 
@@ -874,31 +938,124 @@ export class PhotorealEarth {
   }
 
   /**
+   * Start the single Google 3D Tiles `root.json` session bootstrap on demand before Earth enters
+   * view. Idempotent: strictly a no-op if already loaded, in-flight, disposed, or auth-failed.
+   */
+  public prewarmSession(): void {
+    if (this.disposed || this.authFailed) return;
+    const rootState = (this.tiles as unknown as { rootLoadingState?: number }).rootLoadingState;
+    // 0 === UNLOADED in 3d-tiles-renderer; never duplicate root.json once LOADING (2) or LOADED (4)
+    if (this.tiles.root || (rootState !== undefined && rootState !== 0)) return;
+    this.tiles.update();
+  }
+
+  /**
+   * Returns the exact material patcher applied to every streamed 3D tile (assigns
+   * `customProgramCacheKey = () => 'solaris-photoreal-earth-v4'` and binds shared uniforms) so
+   * startup shader pre-warmers compile the exact shared WebGLProgram before tiles arrive.
+   */
+  public getLightMaterialHook(): (mat: THREE.Material) => void {
+    return (mat: THREE.Material): void => {
+      this.lightMaterial(mat);
+    };
+  }
+
+  /** Effective download concurrency honoring both tier limit, optional override, and `resilience.setMaxConcurrent(...)`. */
+  private getEffectiveDownloadMaxJobs(): number {
+    const semaphoreCap = this.resilience.getMaxConcurrent();
+    const baseCap =
+      this.downloadCapOverride !== null
+        ? Math.min(this.downloadMaxJobs, this.downloadCapOverride)
+        : this.downloadMaxJobs;
+    return Math.max(1, Math.min(baseCap, semaphoreCap));
+  }
+
+  /** Sync `downloadQueue.maxJobs` and wake queued downloads immediately whenever capacity expands. */
+  private syncDownloadQueueMaxJobs(nextMaxJobs: number): void {
+    const prevMaxJobs = this.tiles.downloadQueue.maxJobs;
+    this.tiles.downloadQueue.maxJobs = nextMaxJobs;
+    if (nextMaxJobs > prevMaxJobs) {
+      const q = this.tiles.downloadQueue as unknown as { items?: unknown[]; scheduleJobRun?: () => void };
+      if (q.items && q.items.length > 0) {
+        q.scheduleJobRun?.();
+      }
+    }
+  }
+
+  /**
+   * Optional explicit concurrency cap override (pass `6` while aircraft `.glb` is still loading,
+   * `12` once aircraft is ready, or `null` to restore tier default `12` high / `10` med / `8` low).
+   */
+  public setDownloadConcurrencyCap(maxConcurrent: number | null): void {
+    this.downloadCapOverride =
+      maxConcurrent === null ? null : Math.max(1, Math.floor(Number.isFinite(maxConcurrent) ? maxConcurrent : this.downloadMaxJobs));
+    const targetSemaphore =
+      this.downloadCapOverride !== null ? Math.min(this.downloadMaxJobs, this.downloadCapOverride) : this.downloadMaxJobs;
+    this.resilience.setMaxConcurrent(targetSemaphore);
+    if (this.enabled && !this.authFailed) {
+      this.syncDownloadQueueMaxJobs(this.getEffectiveDownloadMaxJobs());
+    }
+  }
+
+  /**
+   * Temporarily focuses 100% of download slots on the main camera by detaching off-screen
+   * lookahead & surround helper cameras AND canceling stale off-continent in-flight downloads
+   * (guarded by a 2,000 ms cooldown unless `options?.forceCancel === true` so orbital descents
+   * never self-abort downloads frame-after-frame).
+   */
+  public triggerTeleportPriorityBurst(durationMs = 1200, options?: { forceCancel?: boolean }): void {
+    const nowMs = performance.now();
+    const ms = Math.max(0, Number.isFinite(durationMs) ? durationMs : 1200);
+    this.teleportBurstUntil = Math.max(this.teleportBurstUntil, nowMs + ms);
+    if (this.aheadOn && this.aheadCamera) {
+      this.tiles.deleteCamera(this.aheadCamera);
+      this.aheadOn = false;
+    }
+    if (this.surroundOn && this.surroundCamera) {
+      this.tiles.deleteCamera(this.surroundCamera);
+      this.surroundOn = false;
+    }
+    const forceCancel = options?.forceCancel === true;
+    const cooldownElapsed = nowMs - this.lastTeleportCancelAt >= PhotorealEarth.TELEPORT_CANCEL_COOLDOWN_MS;
+    if (forceCancel || cooldownElapsed) {
+      this.lastTeleportCancelAt = nowMs;
+      // Abort all stale off-continent QUEUED/LOADING/PARSING tiles immediately so the destination
+      // continent claims 100% of clean HTTP/2 slots with zero wedged downloads from the prior city.
+      this.cancelInFlightDownloads();
+    }
+    this.backlog = 1;
+    this.smoothedErrorTarget = this.baseError;
+    this.tiles.errorTarget = this.baseError;
+  }
+
+  /** Count of textures queued in the decoupled center-screen-prioritized GPU upload pump. */
+  public get pendingTextureUploads(): number {
+    return this.pendingTexUploads.length;
+  }
+
+  /**
    * Per frame, before the draw (world coordinates unshifted): stream and select tiles for the
    * camera when `enabled`, else hide and stop loading.
    */
   public update(camera: THREE.PerspectiveCamera, renderer: THREE.WebGLRenderer, enabled: boolean, altKm?: number, speedKmS = 0): void {
     if (this.disposed) return;
     const nowMs = performance.now();
-    const cooled = this.cooldownUntil > nowMs;
-    if (this.cooldownUntil > 0 && !cooled && !this.authFailed) {
-      this.cooldownUntil = 0;
-      this.consecutiveErrors = 0;
-      this.tiles.resetFailedTiles();
+    // Gentle non-freezing root recovery ONLY if initial root.json failed transiently (not auth failure)
+    if (this.nextRootRetryAt > 0 && nowMs >= this.nextRootRetryAt && !this.authFailed) {
+      this.nextRootRetryAt = 0;
+      const rootState = (this.tiles as unknown as { rootLoadingState?: number }).rootLoadingState;
+      if (rootState === 5 /* FAILED */) {
+        this.tiles.resetFailedTiles();
+      }
     }
-    const active = enabled && !this.authFailed && !cooled;
-    // Back off requests without throwing away good terrain already on screen. A transient
-    // 429 must not turn an entire loaded city into the fallback globe for a minute.
-    this.enabled = enabled && !this.authFailed;
+    const active = enabled && !this.authFailed;
+    this.enabled = active;
     this.holder.visible = this.enabled && this.tiles.visibleTiles.size > 0;
-    const curStats = (this.tiles as unknown as { stats?: { parsing?: number } }).stats;
-    const parsingNow = curStats?.parsing ?? 0;
-    // Smart streaming backpressure: throttle new downloads whenever parseQueue has >= 18 tiles
-    // waiting so downloaded fine tiles finish Draco decode & GPU upload immediately instead of
-    // piling up to 80+ stale queued parses.
-    const baseDl = this.preloading ? Math.max(this.downloadMaxJobs, perf.tier === 'low' ? 10 : 18) : this.downloadMaxJobs;
-    const targetDownloads = parsingNow > 18 ? Math.min(4, baseDl) : parsingNow > 10 ? Math.min(8, baseDl) : baseDl;
-    this.tiles.downloadQueue.maxJobs = active ? targetDownloads : 0;
+    // Disciplined HTTP/2 download concurrency (12 high / 10 med / 8 low; honors live `resilience.setMaxConcurrent(6)`
+    // while aircraft `.glb` loads without ever clobbering it) + unblocked parseQueue (12/8/6).
+    const targetDownloads = this.getEffectiveDownloadMaxJobs();
+    this.syncDownloadQueueMaxJobs(active ? targetDownloads : 0);
+    this.tiles.parseQueue.maxJobs = this.normalParseMaxJobs;
     if (!this.enabled) {
       this.cancelInFlightDownloads();
       this.hasCamEcef = false;
@@ -922,45 +1079,55 @@ export class PhotorealEarth {
       this.backlogT = nowMs;
       this.backlog += (want - this.backlog) * (1 - Math.exp(-dtS / (want > this.backlog ? 1.5 : 0.6)));
       const lru = this.tiles.lruCache as unknown as { isFull(): boolean; cachedBytes: number; minBytesSize: number; maxBytesSize: number };
-      if (lru.isFull()) this.memPressure = Math.min(1.8, this.memPressure + dtS * 0.45);
+      if (lru.isFull()) this.memPressure = Math.min(1.6, this.memPressure + dtS * 0.35);
       else if (lru.cachedBytes < (lru.minBytesSize + lru.maxBytesSize) / 2) this.memPressure = Math.max(1, this.memPressure - dtS * 0.35);
-      this.surface?.updateWorldMatrix(true, true);
+      // Update only ancestors + surfaceMesh (never walk hundreds of child meshes every frame!)
+      this.surface?.updateWorldMatrix(true, false);
       if (this.surface) {
         this.earthInv.value.setFromMatrix4(this.invTmp.copy(this.surface.matrixWorld).invert());
-        const sx = new THREE.Vector3().setFromMatrixColumn(this.surface.matrixWorld, 0).length();
+        const sx = this.scaleTmp.setFromMatrixColumn(this.surface.matrixWorld, 0).length();
         this.kmPerUnit.value = (WGS84_A / 1000) / Math.max(sx, 1e-12);
       }
       this.camAltKm.value = Math.max(0, altKm ?? 1);
       if (this.surface) this.earthCentre.value.setFromMatrixPosition(this.surface.matrixWorld).sub(camera.position);
       if (this.surface) this.updateDetailFrame(camera);
 
-      // Update camera pose in tileset ECEF space for center-cone foveated tile prioritization
+      // Update main camera pose in WGS84 ECEF metres for accurate center-screen foveated prioritization
       camera.updateMatrixWorld();
       this.tiles.group.updateWorldMatrix(true, false);
       this.camInvEcef.copy(this.tiles.group.matrixWorld).invert();
-      this.camPosEcef.copy(camera.position).applyMatrix4(this.camInvEcef);
-      this.camFwdEcef.set(0, 0, -1).applyQuaternion(camera.quaternion).transformDirection(this.camInvEcef).normalize();
-      this.hasCamEcef = true;
-
-      // Two-stage blanket-first -> 4K cascade: fill the entire city/country blanket cleanly (< 1.5s)
-      // before tightening to 1.0x crisp 4K foreground buildings so ZERO isolated islands appear.
-      let localNow = 0;
-      for (const tile of this.tiles.visibleTiles) {
-        if (Number.isFinite(tile.geometricError) && tile.geometricError <= 256) {
-          localNow++;
-          if (localNow >= 20) break;
-        }
+      camera.getWorldPosition(this.camWorldPosTmp);
+      this.camPosEcef.copy(this.camWorldPosTmp).applyMatrix4(this.camInvEcef);
+      const camR = this.camPosEcef.length();
+      if (camR > 1e-3) {
+        this.camUpEcef.copy(this.camPosEcef).divideScalar(camR);
+      } else {
+        this.camUpEcef.set(0, 0, 1);
       }
-      this.blanketFilling = alt < 40 && localNow < 20;
-      const blanketMult = this.blanketFilling ? 1.65 : 1.0;
-      this.tiles.errorTarget = this.baseError * blanketMult * (1 + rush) * this.backlog * this.memPressure;
+      camera.getWorldDirection(this.camWorldDirTmp);
+      this.camFwdEcef.copy(this.camWorldDirTmp).transformDirection(this.camInvEcef).normalize();
+      this.hasCamEcef = true;
+      this.scoreFrameId++;
+
+      // Steady, smoothly damped errorTarget from Frame 0 (zero 48-error traversal stall or blanketMult cliff!)
+      const desiredError = THREE.MathUtils.clamp(
+        this.baseError * (1 + rush) * this.backlog * this.memPressure,
+        this.baseError,
+        this.baseError * 2.2,
+      );
+      const tauS = desiredError < this.smoothedErrorTarget ? 0.55 : 0.35;
+      this.smoothedErrorTarget += (desiredError - this.smoothedErrorTarget) * (1 - Math.exp(-dtS / tauS));
+      this.tiles.errorTarget = this.smoothedErrorTarget;
 
       this.tiles.update();
-      // Suppress only giant continent-scale sphere-chord skirts (> 8192 m error) while keeping
-      // entire regional mountain ranges (Himalayas, Everest, Alps) and distant city horizons seamless!
+      // Drain center-screen-prioritized GPU texture uploads within frame budget (decoupled from parseQueue)
+      this.pumpTextureUploads(renderer);
+      // Keep coarse (> 8192 m) orbital tiles smoothly visible whenever `localCoverageCount === 0` or `altKm >= 80`,
+      // and hide giant continent skirts ONLY once real local <= 256 m tiles are on screen (`tilesVisibilityDrops = 0`!).
+      const allowCoarse = this.localCoverageCount === 0 || (altKm ?? 100) >= 80;
       for (const tile of this.tiles.visibleTiles) {
         const scene = (tile as unknown as { engineData?: { scene?: THREE.Object3D } }).engineData?.scene;
-        if (scene) scene.visible = (altKm ?? 100) >= 20 || tile.geometricError <= 8192;
+        if (scene) scene.visible = tile.geometricError <= 8192 || allowCoarse;
       }
       this.holder.visible = this.tiles.visibleTiles.size > 0;
       // The library updates queue priorities during traversal; do not overwrite them here.
@@ -978,12 +1145,136 @@ export class PhotorealEarth {
   /** Less detail asked for while the tile cache is full (see the update). */
   private memPressure = 1;
   private readonly camPosEcef = new THREE.Vector3();
+  private readonly camUpEcef = new THREE.Vector3(0, 0, 1);
   private readonly camFwdEcef = new THREE.Vector3(0, 0, -1);
   private readonly camInvEcef = new THREE.Matrix4();
+  private readonly camWorldPosTmp = new THREE.Vector3();
+  private readonly camWorldDirTmp = new THREE.Vector3();
+  private readonly prioritySphereTmp = new THREE.Sphere();
   private hasCamEcef = false;
-  private blanketFilling = true;
   private readonly lookArcQuat = new THREE.Quaternion();
   private readonly lookPredDir = new THREE.Vector3();
+
+  /**
+   * Per-frame O(1) cached lookup of `computeFoveatedScore(t)` so `O(N log N)` queue sorts never
+   * recompute tile bounding spheres or vector math repeatedly within the same frame.
+   */
+  private getCachedFoveatedScore(t: PriorityTile): number {
+    if (this.hasCamEcef && t._solarisScoreFrame === this.scoreFrameId && t._solarisScore !== undefined) {
+      return t._solarisScore;
+    }
+    return this.computeFoveatedScore(t);
+  }
+
+  /**
+   * Computes center-screen foveated distance score in WGS84 ECEF metres using the tile's
+   * transformed `TileBoundingVolume` (cached statically once per tile lifetime; zero repeated
+   * `getSphere()` / matrix transforms). Lower score = higher priority.
+   */
+  public computeFoveatedScore(t: PriorityTile): number {
+    const fallbackDist = Math.max(10, t.traversal?.distanceFromCamera ?? 1e8);
+    if (!this.hasCamEcef) return fallbackDist;
+
+    const frame = this.scoreFrameId;
+    if (t._solarisScoreFrame === frame && t._solarisScore !== undefined) {
+      return t._solarisScore;
+    }
+
+    let cx = t._solarisCx;
+    let cy = t._solarisCy;
+    let cz = t._solarisCz;
+    let radiusM = t._solarisR;
+
+    if (radiusM === undefined || cx === undefined || cy === undefined || cz === undefined) {
+      const engBv = t.engineData?.boundingVolume;
+      if (engBv && typeof engBv.getSphere === 'function') {
+        engBv.getSphere(this.prioritySphereTmp);
+        cx = this.prioritySphereTmp.center.x;
+        cy = this.prioritySphereTmp.center.y;
+        cz = this.prioritySphereTmp.center.z;
+        radiusM = Math.max(0, this.prioritySphereTmp.radius);
+      } else {
+        const bv = t.boundingVolume;
+        if (bv?.sphere && bv.sphere.length >= 3) {
+          cx = bv.sphere[0];
+          cy = bv.sphere[1];
+          cz = bv.sphere[2];
+          radiusM = bv.sphere.length >= 4 ? Math.max(0, bv.sphere[3]) : 0;
+        } else if (bv?.box && bv.box.length >= 3) {
+          cx = bv.box[0];
+          cy = bv.box[1];
+          cz = bv.box[2];
+          if (bv.box.length >= 12) {
+            const lx = Math.hypot(bv.box[3], bv.box[4], bv.box[5]);
+            const ly = Math.hypot(bv.box[6], bv.box[7], bv.box[8]);
+            const lz = Math.hypot(bv.box[9], bv.box[10], bv.box[11]);
+            radiusM = Math.hypot(lx, ly, lz);
+          } else {
+            radiusM = 0;
+          }
+        } else {
+          return fallbackDist;
+        }
+      }
+      t._solarisCx = cx;
+      t._solarisCy = cy;
+      t._solarisCz = cz;
+      t._solarisR = radiusM;
+    }
+
+    const dx = cx - this.camPosEcef.x;
+    const dy = cy - this.camPosEcef.y;
+    const dz = cz - this.camPosEcef.z;
+    const centerDistM = Math.hypot(dx, dy, dz);
+    const surfaceDistM = Math.max(10, centerDistM - radiusM);
+
+    // Camera inside or touching tile bounding sphere: enclosing ancestor/ground gets top priority
+    if (centerDistM <= radiusM + 1e-3) {
+      t._solarisScore = surfaceDistM;
+      t._solarisAng = 0;
+      t._solarisScoreFrame = frame;
+      return surfaceDistM;
+    }
+
+    const cosAlpha = Math.max(-1, Math.min(1, (dx * this.camFwdEcef.x + dy * this.camFwdEcef.y + dz * this.camFwdEcef.z) / centerDistM));
+    const sinBeta = Math.min(1, radiusM / centerDistM);
+    const cosBeta = Math.sqrt(Math.max(0, 1 - sinBeta * sinBeta));
+    let angFwd: number;
+    if (cosAlpha >= cosBeta) {
+      angFwd = 0;
+    } else {
+      const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
+      const cosDiff = Math.max(-1, Math.min(1, cosAlpha * cosBeta + sinAlpha * sinBeta));
+      angFwd = Math.acos(cosDiff);
+    }
+
+    // Keep tiles directly beneath the aircraft high-priority at low altitude while center-ray
+    // landmarks stay #1, and steepen angular penalty aggressively outside 0.35 rad so peripheral
+    // horizon tiles can NEVER starve dead-ahead buildings.
+    let effectiveAng = angFwd;
+    if (surfaceDistM < 2500) {
+      const cosDown = Math.max(-1, Math.min(1, -(dx * this.camUpEcef.x + dy * this.camUpEcef.y + dz * this.camUpEcef.z) / centerDistM));
+      if (cosDown > 0.35) {
+        let angDown: number;
+        if (cosDown >= cosBeta) {
+          angDown = 0;
+        } else {
+          const sinDown = Math.sqrt(Math.max(0, 1 - cosDown * cosDown));
+          const cosDownDiff = Math.max(-1, Math.min(1, cosDown * cosBeta + sinDown * sinBeta));
+          angDown = Math.acos(cosDownDiff);
+        }
+        effectiveAng = Math.min(angFwd, angDown * 1.35 + 0.15);
+      }
+    }
+
+    const excess = Math.max(0, effectiveAng - 0.35);
+    const angPenalty = 1 + 8 * effectiveAng * effectiveAng + 12 * excess * excess;
+    const score = surfaceDistM * angPenalty;
+    t._solarisScore = score;
+    t._solarisAng = angFwd;
+    t._solarisScoreFrame = frame;
+    return score;
+  }
 
   /** The library's own download order (kept for comparison in development). */
   public libraryOrder: ((a: unknown, b: unknown) => number) | null = null;
@@ -1001,7 +1292,7 @@ export class PhotorealEarth {
     const lat0 = Math.round(ll.lat / 0.02) * 0.02;
     const lon0 = Math.round(ll.lon / 0.02) * 0.02;
     const [x, y, z] = bodyLatLonToLocal('Earth', lat0, lon0);
-    const p0 = new THREE.Vector3(x, y, z).applyMatrix4(surf.matrixWorld);
+    const p0 = this.detailP0Tmp.set(x, y, z).applyMatrix4(surf.matrixWorld);
     const la = (lat0 * Math.PI) / 180;
     const lo = (lon0 * Math.PI) / 180;
     const E = this.detailE.value.set(-Math.sin(lo), 0, -Math.cos(lo)).transformDirection(surf.matrixWorld);
@@ -1041,8 +1332,8 @@ export class PhotorealEarth {
   }
 
   /**
-   * Turbo GPU-upload & parse budget while hidden behind FlyPreloader so the entire launch landmark
-   * (city or mountain massif) uploads onto the GPU in 1-2 frames before ENGAGE unlocks.
+   * Turbo GPU-upload budget (14-16 ms/frame) while hidden behind FlyPreloader so the entire launch
+   * landmark uploads onto the GPU rapidly before ENGAGE unlocks; drops to 4 ms/frame live.
    */
   public setPreloading(active: boolean): void {
     if (this.preloading === active) return;
@@ -1051,9 +1342,11 @@ export class PhotorealEarth {
       this.prefetchGraceUntil = performance.now() + 2500;
     }
     this.preloading = active;
-    const tier = perf.tier;
-    this.uploadBudgetMs = active ? (tier === 'low' ? 8.0 : 14.0) : this.normalUploadBudgetMs;
-    this.tiles.parseQueue.maxJobs = active ? (tier === 'low' ? 4 : 8) : this.normalParseMaxJobs;
+    this.uploadBudgetMs = active ? this.preloadUploadBudgetMs : this.normalUploadBudgetMs;
+    if (this.enabled && !this.authFailed) {
+      this.syncDownloadQueueMaxJobs(this.getEffectiveDownloadMaxJobs());
+    }
+    this.tiles.parseQueue.maxJobs = this.normalParseMaxJobs;
   }
 
   public setLookahead(
@@ -1063,7 +1356,8 @@ export class PhotorealEarth {
     leadS = 4,
     turnRateRadS = 0,
   ): void {
-    const inGrace = performance.now() < this.prefetchGraceUntil;
+    const nowMs = performance.now();
+    const inGrace = nowMs < this.prefetchGraceUntil || nowMs < this.teleportBurstUntil;
     if (!point || !velocity || !earthCentre || !this.enabled || this.prefetchPaused || inGrace || this.tiles.visibleTiles.size === 0 || velocity.lengthSq() < 1e-20) {
       if (this.aheadOn && this.aheadCamera) this.tiles.deleteCamera(this.aheadCamera);
       this.aheadOn = false;
@@ -1089,7 +1383,7 @@ export class PhotorealEarth {
     cam.updateProjectionMatrix();
     if (!this.aheadOn) {
       this.tiles.setCamera(cam);
-      this.tiles.setResolution(cam, 440, 275);
+      this.tiles.setResolution(cam, 320, 200);
       this.aheadOn = true;
     }
   }
@@ -1102,20 +1396,20 @@ export class PhotorealEarth {
    * some camera sees; turn hard, look back or roll inverted and the ground there had never been
    * fetched at any level, so for a second or more there was nothing (and the fallback globe showed
    * through as flat blue-green slabs). This view hangs at the jet looking straight down with a
-   * 170 degree field (everything below the horizon) at a low resolution, so it asks only for coarse
-   * tiles; whatever the real camera turns to already has ground, which then sharpens. Pass null
-   * to stop.
+   * wide field at a low resolution (200x140), so it asks only for coarse tiles; whatever the real
+   * camera turns to already has ground, which then sharpens. Pass null to stop.
    */
   public setSurround(point: THREE.Vector3 | null, earthCentre?: THREE.Vector3): void {
-    const inGrace = performance.now() < this.prefetchGraceUntil;
-    if (!point || !earthCentre || !this.enabled || this.prefetchPaused || inGrace || this.blanketFilling || this.tiles.visibleTiles.size < 16) {
+    const nowMs = performance.now();
+    const inGrace = nowMs < this.prefetchGraceUntil || nowMs < this.teleportBurstUntil;
+    if (!point || !earthCentre || !this.enabled || this.prefetchPaused || inGrace || this.tiles.visibleTiles.size < 12) {
       if (this.surroundOn && this.surroundCamera) this.tiles.deleteCamera(this.surroundCamera);
       this.surroundOn = false;
       return;
     }
     // Lightweight wide-angle mid-LOD blanket camera centered slightly above the jet looking down:
     // keeps surrounding 360-degree city blocks warm in LRU cache so sudden banks & 180-deg turns
-    // NEVER expose empty voids, while staying low-res (240x160) so foreground 4K never starves.
+    // NEVER expose empty voids, while staying low-res (200x140) so foreground 4K never starves.
     const cam = (this.surroundCamera ??= new THREE.PerspectiveCamera(125, 1.5, 1e-6, 30));
     const up = this.probeUp.subVectors(point, earthCentre).normalize();
     const unitsPerKm = point.distanceTo(earthCentre) / (WGS84_A / 1000);
@@ -1126,7 +1420,7 @@ export class PhotorealEarth {
     cam.updateProjectionMatrix();
     if (!this.surroundOn) {
       this.tiles.setCamera(cam);
-      this.tiles.setResolution(cam, 240, 160);
+      this.tiles.setResolution(cam, 200, 140);
       this.surroundOn = true;
     }
   }
@@ -1256,7 +1550,7 @@ export class PhotorealEarth {
     }
   }
 
-  private prepareModel(scene: THREE.Object3D): void {
+  private prepareModel(scene: THREE.Object3D, tile?: PriorityTile): void {
     scene.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh) return;
@@ -1266,19 +1560,48 @@ export class PhotorealEarth {
       // of the whole path to the horizon over nearby ground); see PlanetaryExplorer
       mesh.renderOrder = 1.2;
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      let hasUnreadyMap = false;
       for (const mat of mats) {
-        // Sharper at grazing angles (the ground towards the horizon). Set before the texture's
-        // first upload, so nothing is uploaded twice
+        // Apply trilinear + anisotropic filtering when mipmaps are enabled (TileCompressionPlugin
+        // keeps `disableMipmaps: false` to avoid mid-distance skyscraper window aliasing & sparkle).
         const map = (mat as THREE.MeshBasicMaterial).map;
         if (map) {
-          map.anisotropy = this.maxAnisotropy;
-          map.generateMipmaps = true;
-          map.minFilter = THREE.LinearMipmapLinearFilter;
+          const rawImg = map.image as { complete?: boolean; addEventListener?: (t: string, cb: () => void, o?: AddEventListenerOptions) => void } | null | undefined;
+          if (!PhotorealEarth.isTextureImageReady(map)) {
+            hasUnreadyMap = true;
+            // If an HTMLImageElement is still loading asynchronously, restore visibility & enqueue once ready
+            if (tile && rawImg && rawImg.complete === false && typeof rawImg.addEventListener === 'function') {
+              rawImg.addEventListener(
+                'load',
+                () => {
+                  if (!this.disposed) this.enqueueTileTextures(tile, scene, true);
+                },
+                { once: true },
+              );
+            }
+          }
           map.magFilter = THREE.LinearFilter;
+          if (map.generateMipmaps) {
+            map.anisotropy = this.maxAnisotropy;
+            map.minFilter = THREE.LinearMipmapLinearFilter;
+          } else {
+            map.minFilter = THREE.LinearFilter;
+          }
         }
         this.lightMaterial(mat);
       }
+      // Keep meshes safely clean without untextured black flashes if a map image failed/isn't ready
+      if (hasUnreadyMap) {
+        mesh.visible = false;
+        mesh.userData.solarisAwaitingTex = true;
+      } else if (mesh.userData.solarisAwaitingTex) {
+        mesh.visible = true;
+        mesh.userData.solarisAwaitingTex = false;
+      }
     });
+    if (tile) {
+      this.enqueueTileTextures(tile, scene, true);
+    }
   }
 
   /** The real Sun over the baked photographs: day side crisp true-colour, night side softly lit (or evenly lit when uDaylight > 0). */
@@ -1341,43 +1664,179 @@ export class PhotorealEarth {
   }
 
   private renderer: THREE.WebGLRenderer | null = null;
-  private uploadBudgetMs = 2.5;
+  private uploadBudgetMs = 4;
+  private readonly pendingTexUploads: PendingTextureUpload[] = [];
+  private readonly pendingTexSet = new Set<THREE.Texture>();
+  private readonly pendingByTile = new Map<object, PendingTextureUpload[]>();
+  /** Legacy rAF upload queue retained solely for direct unit tests; never registered on TilesRenderer. */
   private uploadQueue: Array<() => void> = [];
   private uploadPump = 0;
 
+  private static isTextureUploaded(renderer: THREE.WebGLRenderer, tex: THREE.Texture): boolean {
+    const props = (renderer as unknown as { properties?: { get?: (o: object) => { __version?: number } | undefined } }).properties;
+    if (!props || typeof props.get !== 'function') return false;
+    return props.get(tex)?.__version !== undefined;
+  }
+
   private static isTextureImageReady(tex: THREE.Texture | null | undefined): tex is THREE.Texture {
     if (!tex || (tex as THREE.Texture & { isRenderTargetTexture?: boolean }).isRenderTargetTexture) return false;
+    if ((tex as THREE.CompressedTexture).isCompressedTexture) {
+      return Array.isArray(tex.mipmaps) && tex.mipmaps.length > 0;
+    }
     const img = tex.image as
       | { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number; complete?: boolean; data?: unknown }
       | null
       | undefined;
-    if (!img) return false;
+    if (!img || typeof img !== 'object') return false;
     if ('complete' in img && img.complete === false) return false;
     if ('naturalWidth' in img && typeof img.naturalWidth === 'number') {
       return img.naturalWidth > 0 && (img.naturalHeight ?? 0) > 0;
     }
     if ('data' in img) {
-      return Boolean(img.data) && (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
+      return ArrayBuffer.isView(img.data) && img.data.byteLength > 0 && (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
     }
     if (typeof img.width === 'number' && typeof img.height === 'number') {
       return img.width > 0 && img.height > 0;
     }
-    return true;
+    return false;
   }
 
-  /** Upload a tile's textures within the per-frame budget; resolves once they are on the GPU. */
-  private uploadInTurn(scene: THREE.Object3D): Promise<void> {
+  private enqueueTileTextures(tile: PriorityTile, scene: THREE.Object3D, skipAlreadyUploaded = false): void {
+    if (this.disposed) return;
+    const maps = new Set<THREE.Texture>();
+    scene.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const rawMat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+      const mats = !rawMat ? [] : Array.isArray(rawMat) ? rawMat : [rawMat];
+      let allReady = true;
+      for (const mat of mats) {
+        const map = (mat as THREE.MeshBasicMaterial).map;
+        if (!map) continue;
+        if (!PhotorealEarth.isTextureImageReady(map)) {
+          allReady = false;
+          continue;
+        }
+        if (skipAlreadyUploaded && this.renderer && PhotorealEarth.isTextureUploaded(this.renderer, map)) continue;
+        maps.add(map);
+      }
+      if (allReady && mesh.userData.solarisAwaitingTex) {
+        mesh.visible = true;
+        mesh.userData.solarisAwaitingTex = false;
+      }
+    });
+    if (maps.size === 0) return;
+
+    let tileEntries = this.pendingByTile.get(tile);
+    if (!tileEntries) {
+      tileEntries = [];
+      this.pendingByTile.set(tile, tileEntries);
+    }
+    for (const texture of maps) {
+      if (this.pendingTexSet.has(texture)) continue;
+      const entry: PendingTextureUpload = { tile, texture, cancelled: false };
+      this.pendingTexSet.add(texture);
+      this.pendingTexUploads.push(entry);
+      tileEntries.push(entry);
+    }
+  }
+
+  private cancelPendingUploadsForTile(tile: object): void {
+    const entries = this.pendingByTile.get(tile);
+    if (!entries) return;
+    for (const entry of entries) {
+      entry.cancelled = true;
+      this.pendingTexSet.delete(entry.texture);
+    }
+    this.pendingByTile.delete(tile);
+  }
+
+  /**
+   * Center-screen-prioritized GPU texture upload pump driven inside `update()`.
+   * Uploads pending decoded tile textures within the frame budget (14-16 ms preloading, 4 ms live,
+   * guaranteed minimum 1 texture/frame) without ever blocking `parseQueue`.
+   */
+  public pumpTextureUploads(renderer: THREE.WebGLRenderer): number {
+    if (this.disposed || this.pendingTexUploads.length === 0) return 0;
+    if (renderer.getContext?.()?.isContextLost?.()) return 0;
+
+    // Compact cancelled entries before sorting
+    let writeIdx = 0;
+    for (let i = 0; i < this.pendingTexUploads.length; i++) {
+      const entry = this.pendingTexUploads[i];
+      if (!entry.cancelled) {
+        this.pendingTexUploads[writeIdx++] = entry;
+      }
+    }
+    this.pendingTexUploads.length = writeIdx;
+    if (writeIdx === 0) return 0;
+
+    // Highest priority at the end of array for O(1) pop():
+    // visible -> in-frustum -> lowest ECEF center-screen foveatedScore
+    const visibleTiles = this.tiles.visibleTiles as unknown as Set<PriorityTile>;
+    this.pendingTexUploads.sort((a, b) => {
+      const av = visibleTiles.has(a.tile) || !!a.tile.traversal?.visible;
+      const bv = visibleTiles.has(b.tile) || !!b.tile.traversal?.visible;
+      if (av !== bv) return av ? 1 : -1;
+      const af = !!a.tile.traversal?.inFrustum;
+      const bf = !!b.tile.traversal?.inFrustum;
+      if (af !== bf) return af ? 1 : -1;
+      const sa = this.getCachedFoveatedScore(a.tile);
+      const sb = this.getCachedFoveatedScore(b.tile);
+      if (Math.abs(sa - sb) > 1e-2) return sa < sb ? 1 : -1;
+      return 0;
+    });
+
+    const startMs = performance.now();
+    const budgetMs = this.uploadBudgetMs;
+    let uploaded = 0;
+
+    while (this.pendingTexUploads.length > 0) {
+      // Guaranteed minimum 1 texture upload per frame even on slow GPUs
+      if (uploaded > 0 && performance.now() - startMs >= budgetMs) break;
+      const entry = this.pendingTexUploads.pop()!;
+      this.pendingTexSet.delete(entry.texture);
+      if (entry.cancelled) continue;
+
+      const list = this.pendingByTile.get(entry.tile);
+      if (list) {
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) this.pendingByTile.delete(entry.tile);
+      }
+
+      if (PhotorealEarth.isTextureUploaded(renderer, entry.texture)) continue;
+      if (!PhotorealEarth.isTextureImageReady(entry.texture)) continue;
+
+      try {
+        renderer.initTexture(entry.texture);
+        uploaded++;
+      } catch {
+        // Never allow one bad texture upload to strand subsequent tiles.
+      }
+    }
+    return uploaded;
+  }
+
+  /**
+   * @internal Legacy per-scene texture upload helper retained for backwards-compatible unit tests.
+   * Live 3D Tiles streaming NEVER registers this on `processTileModel`/`parseQueue` — all runtime
+   * uploads drain through the decoupled center-screen-prioritized `pumpTextureUploads` in `update()`.
+   */
+  public uploadInTurn(scene: THREE.Object3D): Promise<void> {
     const maps = new Set<THREE.Texture>();
     scene.traverse((o) => {
       const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
       for (const mat of !m ? [] : Array.isArray(m) ? m : [m]) {
         const map = (mat as THREE.MeshBasicMaterial).map;
         if (PhotorealEarth.isTextureImageReady(map)) {
-          // Before the upload: enforce crisp 16x anisotropic trilinear filtering
-          map.anisotropy = this.maxAnisotropy;
-          map.generateMipmaps = true;
-          map.minFilter = THREE.LinearMipmapLinearFilter;
           map.magFilter = THREE.LinearFilter;
+          if (map.generateMipmaps) {
+            map.anisotropy = this.maxAnisotropy;
+            map.minFilter = THREE.LinearMipmapLinearFilter;
+          } else {
+            map.minFilter = THREE.LinearFilter;
+          }
           maps.add(map);
         }
       }
@@ -1385,8 +1844,6 @@ export class PhotorealEarth {
     if (maps.size === 0 || !this.renderer || this.disposed || this.renderer.getContext()?.isContextLost?.() || typeof requestAnimationFrame === 'undefined') return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       let remaining = maps.size;
-      // One texture per job: a model may carry dozens. Treating the whole model as a single
-      // job defeated the upload budget and froze weak GPUs even with a tiny frame allowance.
       for (const texture of maps) this.uploadQueue.push(() => {
         try {
           if (!this.disposed && !this.renderer?.getContext()?.isContextLost?.() && PhotorealEarth.isTextureImageReady(texture)) {
@@ -1394,8 +1851,6 @@ export class PhotorealEarth {
           }
           if (--remaining === 0) resolve();
         } catch (error) {
-          // Let the tile loader report/retry this failure; an exception escaping the RAF pump
-          // used to stop all following uploads and leave their parse promises pending forever.
           reject(error);
         }
       });
@@ -1405,23 +1860,33 @@ export class PhotorealEarth {
 
   private pumpUploads = (): void => {
     const start = performance.now();
-    // At least one a frame, so a slow device still gets there
     do this.uploadQueue.shift()?.();
     while (this.uploadQueue.length > 0 && performance.now() - start < this.uploadBudgetMs);
     this.uploadPump = this.uploadQueue.length > 0 && !this.disposed ? requestAnimationFrame(this.pumpUploads) : 0;
   };
 
-  /** Abort queued/downloading Earth tile requests when leaving Earth so sockets stay free for other worlds. */
+  /** Abort queued/downloading/parsing Earth tile requests on Earth exit or global teleport so sockets free immediately. */
   private cancelInFlightDownloads(): void {
     const tilesRenderer = this.tiles as unknown as {
       loadingTiles?: Set<unknown>;
-      lruCache: { remove: (t: unknown) => void };
+      lruCache: { remove: (t: unknown) => boolean };
+      downloadQueue?: { remove: (t: unknown) => void };
+      parseQueue?: { remove: (t: unknown) => void };
+      processNodeQueue?: { removeByFilter?: (fn: (t: unknown) => boolean) => void };
     };
+    tilesRenderer.processNodeQueue?.removeByFilter?.(() => true);
     if (!tilesRenderer.loadingTiles || tilesRenderer.loadingTiles.size === 0) return;
     for (const t of [...tilesRenderer.loadingTiles]) {
-      const state = (t as { internal?: { loadingState?: number } }).internal?.loadingState;
+      const tileObj = t as { internal?: { loadingState?: number } };
+      const state = tileObj.internal?.loadingState;
       if (state !== 4 /* LOADED */) {
-        tilesRenderer.lruCache.remove(t);
+        const removed = tilesRenderer.lruCache.remove(t);
+        if (!removed) {
+          tilesRenderer.downloadQueue?.remove(t);
+          tilesRenderer.parseQueue?.remove(t);
+          tilesRenderer.loadingTiles.delete(t);
+          if (tileObj.internal) tileObj.internal.loadingState = 0; /* UNLOADED */
+        }
       }
     }
   }
@@ -1431,9 +1896,14 @@ export class PhotorealEarth {
     this.setLookahead(null);
     this.setSurround(null);
     this.setGroundProbe(null);
+    for (const entry of this.pendingTexUploads) entry.cancelled = true;
+    this.pendingTexUploads.length = 0;
+    this.pendingTexSet.clear();
+    this.pendingByTile.clear();
     if (this.uploadPump) cancelAnimationFrame(this.uploadPump);
     this.uploadPump = 0;
     for (const job of this.uploadQueue.splice(0)) job();
+    this.resilience.dispose();
     this.holder.removeFromParent();
     this.tiles.dispose();
     this.dracoLoader.dispose();

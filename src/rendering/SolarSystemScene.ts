@@ -14,6 +14,7 @@ import * as THREE from 'three';
 import { installCompileGate, type CompileGate, type GateMode } from './CompileGate';
 import { perf } from './Performance';
 import { PhotorealEarth } from './PhotorealEarth';
+import { prewarmPhotorealShader } from './PhotorealShaderWarmup';
 import { SkyAtmosphere, atmosphereFor } from '../explorer/SkyAtmosphere';
 import { EarthClouds } from '../flight/EarthClouds';
 import { ProceduralCity } from '../explorer/ProceduralCity';
@@ -591,6 +592,38 @@ export class SolarSystemScene {
   private readonly skyProbeNonEarthGroups: THREE.Object3D[] = [];
   private skyProbePlanetBundleCount = -1;
   private skyProbeFrameCounter = 0;
+  private flightShadowFrame = 0;
+  private readonly lastRenderedC0Matrix = new THREE.Matrix4();
+  private lastRenderedC0Valid = false;
+  private readonly lastShadowCenter = new THREE.Vector3();
+  private lastShadowRollDeg = 0;
+  private lastShadowPitchDeg = 0;
+  private lastShadowHeadingDeg = 0;
+  private botPoolMeshSig = -1;
+  private flightDistantBodiesHidden = false;
+  private flightHiddenKey = '';
+  private readonly flightHiddenBodies: THREE.Object3D[] = [];
+  private static readonly FLIGHT_VISIBLE_PLANETS = new Set([
+    'Sun',
+    'Mercury',
+    'Venus',
+    'Earth',
+    'Mars',
+    'Jupiter',
+    'Saturn',
+    'Uranus',
+    'Neptune',
+  ]);
+  private jetEnvFrame = 0;
+  private jetHadCockpitEnv = false;
+  private readonly jetGroundLight: { sunTint: [number, number, number]; ambient: number } = {
+    sunTint: [1, 1, 1],
+    ambient: 0.07,
+  };
+  private readonly jetGroundHaze: { color: THREE.Color; density: number } = {
+    color: new THREE.Color(0.52, 0.66, 0.84),
+    density: 0,
+  };
   private jetTransitionActive = false;
   private pendingPerfResize = false;
 
@@ -692,6 +725,36 @@ export class SolarSystemScene {
   /** Camera distance of the opening view (14 AU: Mercury out to Saturn). */
   public static readonly OPENING_DISTANCE = 14 * UNITS_PER_AU;
   private readonly flyMode: boolean;
+  /**
+   * When true (behind FlyPreloader during `/fly/` boot), keeps 60 Hz pose, tile streaming, GPU
+   * texture upload pumping, and paced background shader warmup active while avoiding full 60 FPS
+   * hidden post-processing draws.
+   */
+  public preloaderStreamingOnly = false;
+  private wasPreloaderStreamingOnly = false;
+  private preloaderWarmupTicks = 0;
+  private preloaderLastWarmTick = -10;
+  private preloaderWorldWarmed = false;
+  private preloaderSkyProbeWarmed = false;
+  private preloaderSkyProbeClean = false;
+  private preloaderJetTexturesUploaded = false;
+  private preloaderTexUploadTicks = 0;
+  private preloaderJetQueueBuilt = false;
+  private preloaderJetCompileQueue: THREE.Object3D[] = [];
+  private preloaderJetCompileDoneTick = -1;
+  private preloaderJetShaderWarmed = false;
+  private preloaderLensWarmupCount = 0;
+  private photorealShaderWarmed = false;
+  private flySpawnStartedAt = 0;
+  private flyCrispSince = 0;
+  private flyFallbackSettledSince = 0;
+  private readonly earthCamLocalTmp = new THREE.Vector3();
+  private readonly lastEarthCamLocal = new THREE.Vector3();
+  private lastEarthCamValid = false;
+  private lastEarthAltKm = Infinity;
+  private wasJetInTransit = false;
+  private earthSinkBlend = 0;
+  private photoHasRenderedTiles = false;
   private deepSpaceHydrated = false;
   private deepSpaceUnlockTimer: number | null = null;
   /** True only when SurfaceObserver's deep-time landscape explicitly hides planetary ground. */
@@ -711,6 +774,7 @@ export class SolarSystemScene {
     this.onTelemetryUpdate = onTelemetryUpdate;
     const isFlyPath = typeof window !== 'undefined' && /\/fly\/?(?:index\.html)?$/i.test(window.location.pathname);
     this.flyMode = (options?.mode ?? (isFlyPath ? 'fly' : 'site')) === 'fly';
+    this.preloaderStreamingOnly = this.flyMode;
 
     // Default target: Mercury (reference opens with cinematic horizon view of Mercury)
     this.selectedBody = CatalogueManager.getBody('Mercury') || CatalogueManager.getAllBodies()[0];
@@ -740,7 +804,11 @@ export class SolarSystemScene {
     this.renderer.setPixelRatio(initialDpr);
     // A lost GPU context leaves the canvas black while the HUD runs on: say so in the console
     // (three.js restores the context and re-uploads everything when the browser allows it)
-    this.renderer.domElement.addEventListener('webglcontextlost', () => console.warn('[Solaris] WebGL context lost: the GPU reset or ran out of memory'));
+    this.renderer.domElement.addEventListener('webglcontextlost', () => {
+      this.photorealShaderWarmed = false;
+      this.resetPreloaderWarmup();
+      console.warn('[Solaris] WebGL context lost: the GPU reset or ran out of memory');
+    });
     this.renderer.domElement.addEventListener('webglcontextrestored', () => console.warn('[Solaris] WebGL context restored'));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.AgXToneMapping;
@@ -1027,6 +1095,7 @@ export class SolarSystemScene {
   /** Hide everything that is not part of a surface sky (other globes are drawn by SkyBodies). */
   private setSurfaceSceneMode(on: boolean, body: string, skyRadius: number): void {
     if (on) {
+      this.restoreFlightHiddenBodies();
       this.surfaceSaved = [];
       const hide = (o: THREE.Object3D | undefined) => {
         if (!o) return;
@@ -1110,6 +1179,7 @@ export class SolarSystemScene {
     this.lens.setEffectScale(0.3);
     // A daylit sky is near white in HDR terms; only the Sun itself should bloom
     this.lens.setBloomThreshold(2.5);
+    const prevEarthLateralKm = body === 'Earth' ? this.earthLateralDistanceKm(la, lo) : Infinity;
     const ok = this.surface.enter(
       body,
       la,
@@ -1119,6 +1189,12 @@ export class SolarSystemScene {
       headingDeg ?? lm?.viewHeadingDeg,
       pitchDeg ?? lm?.viewPitchDeg
     );
+    if (ok && body === 'Earth' && !this.proceduralEverestMode) {
+      this.prewarmPhotoreal();
+      if (prevEarthLateralKm > 80) {
+        this.triggerPhotorealTeleportBurst(1200, true);
+      }
+    }
     return ok;
   }
 
@@ -1281,6 +1357,12 @@ export class SolarSystemScene {
     this.cameraRig.focusCinematic(b.bodyGroup, b.visualRadius, c.body, 150, undefined, b.definition.physical.meanRadiusKm);
     this.pendingSkyView = { body: c.body, lat: c.lat, lon: c.lon, place: c.place };
     this.pendingPostcard = c;
+    if (c.body === 'Earth') {
+      this.prewarmPhotoreal();
+      if (this.earthLateralDistanceKm(c.lat, c.lon) > 80) {
+        this.triggerPhotorealTeleportBurst(1200, true);
+      }
+    }
     emitVela('postcard', c.id);
     return true;
   }
@@ -1382,12 +1464,21 @@ export class SolarSystemScene {
 
   /** Fly to a curated landmark (selects its body). */
   public flyToLandmark(id: string): Landmark | null {
-    this.setProceduralEverestMode(id === EVEREST_PROCEDURAL_ID);
+    const isProcEverest = id === EVEREST_PROCEDURAL_ID;
+    this.setProceduralEverestMode(isProcEverest);
     if (this.surface.isActive()) this.exitSurface(false);
     const lm = this.explorer.flyToLandmark(id);
     if (lm) {
       const def = this.planetBundles.get(lm.body)?.definition;
       if (def) this.selectedBody = def;
+      if (lm.body === 'Earth' && !isProcEverest) {
+        this.prewarmPhotoreal();
+        const lateralKm = this.earthLateralDistanceKm(lm.vantageLat ?? lm.lat, lm.vantageLon ?? lm.lon);
+        // Preserve already-loaded city octree/tiles during same-city vertical orbital descents (<= 80 km)
+        if (lateralKm > 80) {
+          this.triggerPhotorealTeleportBurst(1200, true);
+        }
+      }
     }
     return lm;
   }
@@ -1943,6 +2034,7 @@ export class SolarSystemScene {
       // Update spacecraft transforms to current frame's jdTDB before jet.step() so station-keeping has zero frame lag
       this.updateSpacecraftAndComets(deltaSec, false, jetLow);
       this.jet.update(deltaSec, now * 0.001, this.cameraRig.camera, w, h, this.jetToScreen);
+      this.syncFlightBodyVisibility();
       this.updateJetEra(deltaSec);
       const jt = this.jet.telemetry;
       const goproW = this.jet.landing ? 0 : (jt.goproWeight ?? (jt.lens === 'gopro' ? 1 : 0));
@@ -2037,6 +2129,7 @@ export class SolarSystemScene {
       const wantExposure = this.hangarStudio.getState().lighting === 'studio' ? 1.12 : 1.08;
       this.renderer.toneMappingExposure += (wantExposure - this.renderer.toneMappingExposure) * Math.min(1, deltaSec * 4.0);
     } else {
+      if (this.flightDistantBodiesHidden) this.restoreFlightHiddenBodies();
       this.cameraRig.update();
     }
     if (this.showcase.active) {
@@ -2377,6 +2470,12 @@ export class SolarSystemScene {
     this.lens.setHeatHazePass(this.heatHaze);
     this.skyProbe.invalidate();
     this.skyProbeFrameCounter = 0;
+    this.flightShadowFrame = 0;
+    this.lastRenderedC0Valid = false;
+    this.botPoolMeshSig = -1;
+    this.jetEnvFrame = 0;
+    this.jetHadCockpitEnv = false;
+    this.resetPreloaderWarmup();
     this.jetTransitionActive = false;
     this.pendingPerfResize = false;
     this.jetAnisoApplied = false;
@@ -2400,7 +2499,16 @@ export class SolarSystemScene {
       this.enterDeepTime(id);
     };
     this.jet.onLandmarkSelected = (lm) => {
-      this.setProceduralEverestMode(lm.id === EVEREST_PROCEDURAL_ID);
+      const isProcEverest = lm.id === EVEREST_PROCEDURAL_ID;
+      this.setProceduralEverestMode(isProcEverest);
+      if (lm.body === 'Earth' && !isProcEverest) {
+        this.syncPhotorealConcurrency();
+        this.prewarmPhotoreal();
+        const lateralKm = this.earthLateralDistanceKm(lm.vantageLat ?? lm.lat, lm.vantageLon ?? lm.lon);
+        if (lateralKm > 80) {
+          this.triggerPhotorealTeleportBurst(1200, true);
+        }
+      }
     };
     this.jet.onEverestVantage = (idx, hold = false) => {
       const v = EVEREST_VANTAGES[Math.max(0, Math.min(EVEREST_VANTAGES.length - 1, idx))];
@@ -2437,6 +2545,15 @@ export class SolarSystemScene {
     const rawHost = scSelected?.lastEval?.parentName ?? this.selectedBody.parentName ?? 'Earth';
     const spawnHost = this.planetBundles.has(rawHost) ? rawHost : 'Earth';
     const jetStartBody = takeOffFrom?.body ?? (scSelected ? spawnHost : this.selectedBody.name);
+    const resolvedJetStartBody =
+      jetStartBody && !/sun|sagittarius/i.test(jetStartBody) && this.planetBundles.has(jetStartBody)
+        ? jetStartBody
+        : 'Earth';
+    if (resolvedJetStartBody === 'Earth' && !this.proceduralEverestMode) {
+      this.syncPhotorealConcurrency();
+      this.prewarmPhotoreal();
+      this.triggerPhotorealTeleportBurst(1200, true);
+    }
 
     this.jetLastCam.copy(cam.position);
     this.jet.enter(cam, this.planetBundles, jetStartBody, this.container, () => this.exitJet(), (n) => this.bodyPositionKm(n), {
@@ -2455,6 +2572,7 @@ export class SolarSystemScene {
       this.jet.placeFormationBeside(scSelected);
       this.syncJetAfterDynHydration(scSelected.definition.name);
     }
+    this.syncFlightBodyVisibility();
     this.jetLastCam.copy(cam.position);
   }
 
@@ -2463,6 +2581,25 @@ export class SolarSystemScene {
     if (!this.jet.active) return;
     const world = this.jet.nearestWorld();
     this.jet.exit();
+    this.restoreFlightHiddenBodies();
+    const jetShadowRig = this.jet.getShadowRig();
+    if (jetShadowRig) {
+      const cascades = jetShadowRig.getCascades();
+      for (const c of cascades) {
+        c.light.shadow.autoUpdate = true;
+      }
+      if (cascades[0]) {
+        jetShadowRig.getUniforms().uShadowSplits.value.x = cascades[0].spec.far;
+      }
+    }
+    this.lastRenderedC0Valid = false;
+    this.botPoolMeshSig = -1;
+    this.jetHadCockpitEnv = false;
+    this.photoreal?.setDownloadConcurrencyCap(null);
+    if (!this.surface.isActive()) {
+      this.explorer.groundLight = null;
+      this.explorer.groundHaze = null;
+    }
     for (const c of this.comets) {
       if (!c.spec.modelPath) c.group.visible = false;
     }
@@ -2907,11 +3044,13 @@ export class SolarSystemScene {
   }
 
   /**
-   * The fly page: straight into the jet over a real 3D city where it is daytime now (the Sun
-   * highest), held still until the page reveals it.
+   * The fly page: straight into the jet over a Tier-1 ultra-dense 3D city where it is currently
+   * crisp daylight / golden hour, held still until the page reveals it.
    */
   public startFlyPage(): { name: string; lat: number; lon: number } | null {
-    // Curated Showcase Tier of Earth's most visually jaw-dropping 3D cities & monumental 1:1 wonders
+    // Tier-1 ultra-dense 3D photogrammetry showcase cities/canyons for default random /fly/ spawns.
+    // Mountains (Everest, Fuji, Matterhorn, etc.) and all other landmarks remain 100% selectable
+    // in the destination menu and via explicit `?landmark=` URL parameter.
     const picks = [
       'earth-manhattan',
       'earth-golden-gate',
@@ -2919,16 +3058,10 @@ export class SolarSystemScene {
       'earth-tokyo-tower',
       'earth-sydney-opera',
       'earth-hong-kong',
-      'earth-venice',
-      'earth-chamonix-mont-blanc',
-      'earth-everest',
-      'earth-grand-canyon',
-      'earth-matterhorn',
-      'earth-christ-redeemer',
-      'earth-fuji',
-      'earth-colosseum',
       'earth-london-tower-bridge',
-      'earth-yosemite',
+      'earth-colosseum',
+      'earth-venice',
+      'earth-grand-canyon',
     ];
     const now = new Date(this.clock.getUtcMs());
     const doy = (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - Date.UTC(now.getUTCFullYear(), 0, 0)) / 86400000;
@@ -2940,15 +3073,15 @@ export class SolarSystemScene {
       if (!lm) continue;
       const la = THREE.MathUtils.degToRad(lm.lat);
       const dl = THREE.MathUtils.degToRad(lm.lon - subLon);
-      // Sun's elevation there; crisp golden/morning/afternoon light (~20°..55°) reveals 3D depth best
+      // Sun's elevation there; crisp golden/morning/afternoon light (~8°..55°) reveals 3D depth best
       const elev = THREE.MathUtils.radToDeg(Math.asin(Math.sin(la) * Math.sin(decl) + Math.cos(la) * Math.cos(decl) * Math.cos(dl)));
-      const score = elev > 10 ? 70 - Math.abs(elev - 34) : elev;
+      const score = elev >= 8 ? 70 - Math.abs(elev - 32) : elev;
       scored.push({ lm, score, elev });
     }
     scored.sort((a, b) => b.score - a.score);
-    // Pick randomly among the top sunlit jaw-dropping landmarks (never repeating back-to-back)
-    const sunlitPool = scored.filter((s) => s.elev > 12).slice(0, 6);
-    const pool = sunlitPool.length > 0 ? sunlitPool : scored.slice(0, 4);
+    // Pick randomly among the top sunlit / golden-hour Tier-1 cities (never repeating back-to-back)
+    const sunlitPool = scored.filter((s) => s.elev >= 8).slice(0, 5);
+    const pool = sunlitPool.length > 0 ? sunlitPool : scored.slice(0, 3);
     let lastId = '';
     try {
       lastId = sessionStorage.getItem('solaris.lastFlySpawn') ?? '';
@@ -2984,6 +3117,13 @@ export class SolarSystemScene {
       } catch {
         /* ignore storage errors */
       }
+    }
+    this.flySpawnStartedAt = performance.now();
+    this.flyCrispSince = 0;
+    this.flyFallbackSettledSince = 0;
+    if ((!best || best.body === 'Earth') && !this.proceduralEverestMode) {
+      this.syncPhotorealConcurrency();
+      this.prewarmPhotoreal();
     }
     this.enterJet(best);
     this.jet.hold = true;
@@ -3024,7 +3164,8 @@ export class SolarSystemScene {
       };
     }
     this.jet.update(0.001, performance.now() * 0.001, this.cameraRig.camera, this.container.clientWidth, this.container.clientHeight, this.jetToScreen);
-    this.explorer.update('Earth', this.cameraRig.camera, this.renderer.domElement.height);
+    this.syncFlightBodyVisibility();
+    this.explorer.update(best?.body ?? 'Earth', this.cameraRig.camera, this.renderer.domElement.height);
     this.updatePhotoreal();
     return best ? { name: best.name, lat: best.lat, lon: best.lon } : null;
   }
@@ -3038,7 +3179,15 @@ export class SolarSystemScene {
     detailedTiles: number;
     source: 'photoreal' | 'surface' | 'none';
     spawnTilesReady: boolean;
+    warmupDone: boolean;
   } {
+    const warmupDone =
+      !this.flyMode ||
+      !this.preloaderStreamingOnly ||
+      (this.preloaderWorldWarmed &&
+        this.preloaderSkyProbeWarmed &&
+        this.preloaderJetShaderWarmed &&
+        this.preloaderLensWarmupCount >= 2);
     // Standalone Zero-API 1:1 Procedural Everest readiness: zero Google API dependency!
     if (this.proceduralEverestMode) {
       const ready = Boolean(this.everestProcedural?.ready);
@@ -3050,22 +3199,106 @@ export class SolarSystemScene {
         detailedTiles: ready ? 24 : 0,
         source: 'surface',
         spawnTilesReady: ready,
+        warmupDone,
       };
     }
-    const hasPhotoreal = !!this.photoreal && !this.photoreal.isDegraded;
+    const onEarth =
+      !this.jet.active ||
+      !this.jet.telemetry.nearest ||
+      this.jet.telemetry.nearest === 'Earth';
+    const hasPhotoreal = onEarth && !!this.photoreal && !this.photoreal.isDegraded;
     if (hasPhotoreal) {
-      const st = (this.photoreal!.tiles as unknown as { stats?: object } | undefined)?.stats as
+      const p = this.photoreal!;
+      const st = (p.tiles as unknown as { stats?: object } | undefined)?.stats as
         | { queued?: number; downloading?: number; parsing?: number; visible?: number }
         | undefined;
-      const tilesPending = st ? (st.queued ?? 0) + (st.downloading ?? 0) + (st.parsing ?? 0) : 0;
-      const tilesVisible = Math.max(st?.visible ?? 0, this.photoreal!.tiles.visibleTiles.size);
-      const detailedTiles = this.photoreal!.detailedTilesVisible;
-      const localCoverage = this.photoreal!.localCoverageCount;
-      // Unlock ENGAGE crisply once the solid city/canyon blanket is visible on screen (~3-7s)
-      const spawnTilesReady =
-        (tilesVisible >= 14 && localCoverage >= 10 && (detailedTiles >= 6 || tilesPending <= 10)) ||
-        (tilesVisible >= 24 && localCoverage >= 14) ||
-        (tilesVisible >= 10 && tilesPending === 0);
+      const networkPending = st ? (st.queued ?? 0) + (st.downloading ?? 0) + (st.parsing ?? 0) : 0;
+      const pendingUploads = p.pendingTextureUploads;
+      const tilesPending = networkPending + pendingUploads;
+
+      let visibleCount = 0;
+      let solidCityTiles = 0;
+      let mountainCoverage = 0;
+      let minVisibleGeomErr = Infinity;
+      for (const tile of p.tiles.visibleTiles as Set<{ geometricError?: number; engineData?: { scene?: THREE.Object3D } }>) {
+        const tileScene = tile.engineData?.scene;
+        if (tileScene && !tileScene.visible) continue;
+        visibleCount++;
+        if (Number.isFinite(tile.geometricError)) {
+          const err = tile.geometricError!;
+          if (err < minVisibleGeomErr) minVisibleGeomErr = err;
+          if (err <= 64) solidCityTiles++;
+          if (err <= 1024) mountainCoverage++;
+        }
+      }
+      const tilesVisible = Math.max(st?.visible ?? 0, visibleCount);
+      const rawDetailedTiles = p.detailedTilesVisible;
+      const localCoverage = p.localCoverageCount;
+      const now = performance.now();
+      const elapsedMs = this.flySpawnStartedAt > 0 ? now - this.flySpawnStartedAt : 0;
+      const isCompact =
+        typeof window !== 'undefined' && (window.innerWidth < 820 || window.innerHeight < 480);
+
+      const targetVisible = isCompact ? 10 : 12;
+      const targetLocal = isCompact ? 6 : 8;
+      const targetDetailed = isCompact ? 4 : 6;
+      const targetMinErr = isCompact ? 56 : 48;
+      const uploadsDrained = pendingUploads <= 6;
+
+      // Primary crisp skyline gate aligned with PhotorealEarth's progressive blanket ramp:
+      // unlocks ENGAGE in ~3-4s once a solid 3D foreground skyline blankets the viewport
+      // while finer 16 m building passes continue sharpening seamlessly over the next second.
+      const skylineCrisp =
+        tilesVisible >= targetVisible &&
+        localCoverage >= targetLocal &&
+        (rawDetailedTiles >= targetDetailed || solidCityTiles >= targetDetailed + 2) &&
+        minVisibleGeomErr <= targetMinErr &&
+        uploadsDrained;
+
+      if (skylineCrisp) {
+        this.flyCrispSince ||= now;
+      } else {
+        this.flyCrispSince = 0;
+      }
+
+      const crispReady =
+        skylineCrisp &&
+        ((rawDetailedTiles >= targetDetailed + 4 && pendingUploads <= 3) ||
+          (networkPending <= 8 && pendingUploads <= 3) ||
+          now - this.flyCrispSince >= 120);
+
+      // Non-dense Earth fallback (mountains like Everest/Fuji/Matterhorn, deserts, rural terrain
+      // where Google serves terrain meshes without dense <= 36 m city photogrammetry):
+      // unlocks cleanly once the tileset converges or after a 2.4 s + 250 ms regional settle.
+      const regionalCovered =
+        tilesVisible >= (isCompact ? 8 : 10) &&
+        mountainCoverage >= (isCompact ? 5 : 6) &&
+        minVisibleGeomErr <= 512 &&
+        uploadsDrained;
+
+      if (regionalCovered && (networkPending <= 10 || elapsedMs >= 2200)) {
+        this.flyFallbackSettledSince ||= now;
+      } else {
+        this.flyFallbackSettledSince = 0;
+      }
+
+      const tilesetConverged =
+        tilesVisible >= 8 &&
+        networkPending === 0 &&
+        pendingUploads === 0 &&
+        (mountainCoverage >= 4 || elapsedMs >= 1400);
+
+      const nonDenseReady =
+        tilesetConverged ||
+        (regionalCovered && elapsedMs >= 2400 && now - this.flyFallbackSettledSince >= 250);
+
+      const spawnTilesReady = crispReady || nonDenseReady;
+      // Reflect GPU-uploaded readiness in reported detailedTiles so App.tsx never reveals
+      // before decoded tile textures finish draining to the GPU.
+      const detailedTiles = uploadsDrained
+        ? rawDetailedTiles
+        : Math.max(0, rawDetailedTiles - Math.ceil(pendingUploads / 2));
+
       return {
         jet: this.jet.active,
         aircraft: this.jet.aircraftReady,
@@ -3074,6 +3307,7 @@ export class SolarSystemScene {
         detailedTiles,
         source: 'photoreal',
         spawnTilesReady,
+        warmupDone,
       };
     }
     const layer = this.explorer.getStatus().layer;
@@ -3094,6 +3328,7 @@ export class SolarSystemScene {
         detailedTiles,
         source: 'surface',
         spawnTilesReady,
+        warmupDone,
       };
     }
     return {
@@ -3104,6 +3339,7 @@ export class SolarSystemScene {
       detailedTiles: 0,
       source: 'none',
       spawnTilesReady: false,
+      warmupDone,
     };
   }
 
@@ -3111,11 +3347,737 @@ export class SolarSystemScene {
     return this.jet.active;
   }
 
+  private resetPreloaderWarmup(): void {
+    this.preloaderWarmupTicks = 0;
+    this.preloaderLastWarmTick = -10;
+    this.preloaderWorldWarmed = false;
+    this.preloaderSkyProbeWarmed = false;
+    this.preloaderSkyProbeClean = false;
+    this.preloaderJetTexturesUploaded = false;
+    this.preloaderTexUploadTicks = 0;
+    this.preloaderJetQueueBuilt = false;
+    this.preloaderJetCompileQueue.length = 0;
+    this.preloaderJetCompileDoneTick = -1;
+    this.preloaderJetShaderWarmed = false;
+    this.preloaderLensWarmupCount = 0;
+  }
+
+  /**
+   * True only when `tex` has backed pixel data ready for GPU upload (never null/loading images
+   * or WebGLRenderTarget textures, preventing Three.js "no image data found" warnings).
+   */
+  private static hasReadyTextureImage(tex: THREE.Texture | null | undefined): tex is THREE.Texture {
+    if (!tex) return false;
+    if ((tex as THREE.Texture & { isRenderTargetTexture?: boolean }).isRenderTargetTexture === true) return false;
+    if ((tex as THREE.CompressedTexture).isCompressedTexture) {
+      return Array.isArray(tex.mipmaps) && tex.mipmaps.length > 0;
+    }
+    const img = tex.image as
+      | {
+          width?: number;
+          height?: number;
+          naturalWidth?: number;
+          naturalHeight?: number;
+          complete?: boolean;
+          data?: ArrayLike<number> | null;
+        }
+      | Array<
+          | {
+              width?: number;
+              height?: number;
+              naturalWidth?: number;
+              naturalHeight?: number;
+              complete?: boolean;
+              data?: ArrayLike<number> | null;
+            }
+          | null
+          | undefined
+        >
+      | null
+      | undefined;
+    if (!img) return false;
+    if (Array.isArray(img)) {
+      if (img.length === 0) return false;
+      return img.every((face) => {
+        if (!face) return false;
+        if ('complete' in face && face.complete === false) return false;
+        if ('data' in face) {
+          if (!face.data || (typeof face.data.length === 'number' && face.data.length === 0)) return false;
+          return (face.width ?? 0) > 0 && (face.height ?? 0) > 0;
+        }
+        const w = face.naturalWidth ?? face.width;
+        const h = face.naturalHeight ?? face.height;
+        return (w === undefined || w > 0) && (h === undefined || h > 0);
+      });
+    }
+    if ('complete' in img && img.complete === false) return false;
+    if ('data' in img) {
+      if (!img.data || (typeof img.data.length === 'number' && img.data.length === 0)) return false;
+      return (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
+    }
+    if (typeof img.naturalWidth === 'number') {
+      return img.naturalWidth > 0 && (img.naturalHeight ?? 0) > 0;
+    }
+    if (typeof img.width === 'number' || typeof img.height === 'number') {
+      return (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
+    }
+    return true;
+  }
+
+  /**
+   * Idempotently bootstrap Google 3D Tiles (`root.json`) and pre-compile `solaris-photoreal-earth-v4`
+   * against LensPipeline's active HDR render target. Strictly invoked ONLY when entering Earth flight
+   * or approaching Earth below 3500 km — NEVER on `/` Observatory startup or non-Earth worlds.
+   */
+  private prewarmPhotoreal(): void {
+    const p = this.photoreal;
+    if (!p || this.disposed || this.proceduralEverestMode) return;
+    p.prewarmSession();
+    if (!this.photorealShaderWarmed) {
+      const prevTarget = this.renderer.getRenderTarget();
+      let kickedOff = false;
+      try {
+        this.renderer.setRenderTarget(this.lens.sceneTarget());
+        const warmupPromise = prewarmPhotorealShader(
+          this.renderer,
+          this.cameraRig.camera,
+          this.scene,
+          p.getLightMaterialHook(),
+          this.gate,
+        );
+        kickedOff = true;
+        this.photorealShaderWarmed = true;
+        void warmupPromise
+          .then((ok) => {
+            if (!ok && !this.disposed) this.photorealShaderWarmed = false;
+          })
+          .catch(() => {
+            if (!this.disposed) this.photorealShaderWarmed = false;
+          });
+      } catch {
+        if (!this.disposed) this.photorealShaderWarmed = false;
+      } finally {
+        this.renderer.setRenderTarget(prevTarget);
+      }
+      if (!kickedOff && !this.disposed) this.photorealShaderWarmed = false;
+    }
+  }
+
+  private withFloatingOrigin(fn: () => void): void {
+    const cam = this.cameraRig.camera;
+    const o = this.renderOrigin.copy(cam.position);
+    this.scene.position.copy(o).negate();
+    SUN_WORLD.value.copy(this.scene.position);
+    cam.position.set(0, 0, 0);
+    cam.updateMatrixWorld();
+    try {
+      fn();
+    } finally {
+      this.scene.position.set(0, 0, 0);
+      SUN_WORLD.value.set(0, 0, 0);
+      cam.position.copy(o);
+      cam.updateMatrixWorld();
+      // Picking and HUD projections between frames read world matrices: restore them unshifted
+      this.scene.updateMatrixWorld();
+    }
+  }
+
+  /** Capture 1 face (or 6 on cold prime) of the 128x128 Sky-Probe PMREM IBL inside floating origin. */
+  private updateSkyProbeOnce(forceExcludeAllExtra = false): void {
+    const jt = this.jet.telemetry;
+    const earthBundle = this.planetBundles.get('Earth');
+    const kmPerUnit = earthBundle
+      ? earthBundle.definition.physical.meanRadiusKm / Math.max(1e-4, earthBundle.visualRadius)
+      : KM_PER_UNIT;
+    const altUnits = Math.max(1e-5, jt.altKm / Math.max(1e-4, kmPerUnit));
+    this.skyProbeSunDir.copy(SUN_WORLD.value);
+    if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
+    else this.skyProbeSunDir.set(0, 1, 0);
+    if (jt.nearest === 'Earth' && earthBundle) {
+      earthBundle.bodyGroup.getWorldPosition(this.skyProbeUp).negate();
+      if (this.skyProbeUp.lengthSq() > 1e-8) this.skyProbeUp.normalize();
+      else this.skyProbeUp.set(0, 1, 0);
+    } else {
+      this.skyProbeUp.set(0, 1, 0);
+    }
+    const inAir = jt.airDensity > 0.02;
+    const cloudCover = this.lens.clouds.enabled ? Math.min(1, Math.max(0.25, this.lens.clouds.layer?.cover ?? 0.45)) : 0;
+    this.skyProbeExclude.length = 0;
+    this.skyProbeExclude.push(
+      this.photoreal?.tiles.group,
+      this.terrain?.group,
+      this.city?.group,
+      this.surfaceCover?.group,
+      this.explorer.getActiveLayerGroup(),
+      this.everestProcedural?.group,
+      this.jetSunDisc,
+      this.asteroidBelt.mesh,
+      this.orbitLinesGroup,
+    );
+    // Exclude 41k Hipparcos stars, Sgr A* / external galaxy, and distant non-Earth/non-Sun planets
+    // during daylight capture or preloader warmup so outer-system shaders never compile during /fly/ boot.
+    if (forceExcludeAllExtra || (inAir && this.jet.sunElevation > -0.02)) {
+      this.skyProbeExclude.push(this.starfield.group);
+      if (this.skyProbePlanetBundleCount !== this.planetBundles.size) {
+        this.skyProbeNonEarthGroups.length = 0;
+        for (const [name, bundle] of this.planetBundles) {
+          if (name !== 'Earth' && name !== 'Sun') this.skyProbeNonEarthGroups.push(bundle.bodyGroup);
+        }
+        this.skyProbePlanetBundleCount = this.planetBundles.size;
+      }
+      for (let i = 0; i < this.skyProbeNonEarthGroups.length; i++) {
+        this.skyProbeExclude.push(this.skyProbeNonEarthGroups[i]);
+      }
+    }
+    // Temporarily swap Earth's 590k-tri fineGlobe back to coarseGlobe during 128x128 cube capture (50x faster!)
+    const swappedFine = Boolean(earthBundle && this.coarseGlobe && earthBundle.surfaceMesh.geometry === this.fineGlobe);
+    if (swappedFine && earthBundle && this.coarseGlobe) {
+      earthBundle.surfaceMesh.geometry = this.coarseGlobe;
+    }
+    try {
+      this.skyProbe.update(
+        this.renderer,
+        this.scene,
+        this.jet.overlayScene,
+        altUnits,
+        this.skyProbeSunDir,
+        this.skyProbeUp,
+        this.jet.sunElevation,
+        inAir,
+        cloudCover,
+        this.skyProbeExclude,
+      );
+    } finally {
+      if (swappedFine && earthBundle && this.fineGlobe) {
+        earthBundle.surfaceMesh.geometry = this.fineGlobe;
+      }
+    }
+  }
+
+  /**
+   * Incremental, crash-proof background shader & texture warmup while hidden behind FlyPreloader
+   * (`preloaderStreamingOnly === true`):
+   *  - Stage 0: Active visible Earth/Sun/JetSky world meshes (never outer planets or Sgr A*)
+   *  - Stage 1: SkyProbeIBL prime ONCE so `overlayScene.environment` becomes final CubeUV PMREM
+   *  - Stage 2: Visible chase-view jet meshes in tiny 3-mesh slices (compiled ONCE against PMREM!)
+   *  - Stage 3: 4 paced `LensPipeline` warmup ticks (spaced 4 frames apart under `gate.mode = 'hide'`)
+   *             followed by clean post-compile PMREM capture, then 0 post-processing until reveal.
+   */
+  private pumpPreloaderWarmup(timeSec: number): void {
+    this.preloaderWarmupTicks++;
+    if (this.renderer.getContext?.()?.isContextLost?.()) return;
+
+    // Upload decoded airframe textures quickly within preloader's generous upload budget (8 tex/tick)
+    // BEFORE Stage 2/3 run so CompileGate never hides 265 jet meshes waiting on unuploaded maps.
+    if (this.jet.active && this.jet.aircraftReady && !this.preloaderJetTexturesUploaded) {
+      this.preloaderTexUploadTicks++;
+      let pendingCount = 0;
+      const seen = new Set<THREE.Texture>();
+      const tryTex = (v: unknown): void => {
+        if (!(v instanceof THREE.Texture) || seen.has(v)) return;
+        seen.add(v);
+        if (!SolarSystemScene.hasReadyTextureImage(v) || v.version === 0) return;
+        const props = this.renderer.properties.get(v) as { __version?: number } | undefined;
+        if (props?.__version !== undefined) return;
+        if (!this.gate.tryUploadTexture(v)) pendingCount++;
+      };
+      const botPoolRoot = this.jet.bots?.pool.root ?? null;
+      const walkTex = (o: THREE.Object3D): void => {
+        if (o === botPoolRoot || o.name === 'solaris-bot-traffic-pool') return;
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        const mats = !m ? [] : Array.isArray(m) ? m : [m];
+        for (const mat of mats) {
+          const rec = mat as unknown as Record<string, unknown>;
+          for (const key in rec) tryTex(rec[key]);
+          const uniforms = (mat as THREE.ShaderMaterial).uniforms;
+          if (uniforms) {
+            for (const u of Object.values(uniforms)) {
+              const val = u?.value as unknown;
+              if (val instanceof THREE.Texture) tryTex(val);
+              else if (Array.isArray(val)) for (const x of val) tryTex(x);
+            }
+          }
+        }
+        for (let i = 0; i < o.children.length; i++) walkTex(o.children[i]);
+      };
+      walkTex(this.jet.overlayScene);
+      if (pendingCount === 0 || this.preloaderTexUploadTicks >= 12) {
+        this.preloaderJetTexturesUploaded = true;
+      }
+    }
+
+    if (!this.jet.active) return;
+
+    // Stage 0: Compile ONLY active visible Earth-flight world essentials (never hidden outer worlds)
+    if (!this.preloaderWorldWarmed && this.preloaderWarmupTicks >= 2) {
+      const earth = this.planetBundles.get('Earth');
+      const sun = this.planetBundles.get('Sun');
+      const targets = [
+        earth?.surfaceMesh,
+        earth?.cloudMesh,
+        earth?.atmosphereMesh,
+        sun?.surfaceMesh,
+        this.jetSky?.mesh,
+        this.jetSunDisc,
+      ];
+      const prevTarget = this.renderer.getRenderTarget();
+      try {
+        this.renderer.setRenderTarget(this.lens.sceneTarget());
+        for (const obj of targets) {
+          if (!obj || !obj.visible) continue;
+          try {
+            this.renderer.compile(obj, this.cameraRig.camera, this.scene);
+          } catch {
+            /* non-fatal: CompileGate handles any material that requires live draw state */
+          }
+        }
+        this.preloaderWorldWarmed = true;
+      } catch {
+        /* retry on a subsequent tick */
+      } finally {
+        this.renderer.setRenderTarget(prevTarget);
+      }
+      this.preloaderLastWarmTick = this.preloaderWarmupTicks;
+      return;
+    }
+
+    // Stage 1: Prime SkyProbeIBL ONCE (2 ticks after Stage 0 so Earth + JetSky shaders have linked)
+    // so overlayScene.environment holds the final clean CubeUV PMREM BEFORE Stage 2 compiles jet PBR.
+    if (
+      this.preloaderWorldWarmed &&
+      !this.preloaderSkyProbeWarmed &&
+      this.preloaderWarmupTicks >= this.preloaderLastWarmTick + 2
+    ) {
+      const prevGateMode = this.gate.mode;
+      if (prevGateMode === 'hold') this.gate.mode = 'hide';
+      try {
+        this.withFloatingOrigin(() => {
+          this.updateSkyProbeOnce(true);
+        });
+        this.preloaderSkyProbeWarmed = this.skyProbe.isPrimed();
+        this.preloaderSkyProbeClean = this.preloaderSkyProbeWarmed;
+      } catch {
+        /* retry cleanly if GPU context was transiently busy */
+      } finally {
+        this.gate.mode = prevGateMode;
+      }
+      this.preloaderLastWarmTick = this.preloaderWarmupTicks;
+      return;
+    }
+
+    // Stage 2: Compile unique visible chase-view jet material variants (8/tick) once airframe
+    // textures are uploaded, then yield 2 ticks for KHR_parallel_shader_compile link completion.
+    if (
+      this.preloaderSkyProbeWarmed &&
+      this.jet.aircraftReady &&
+      this.preloaderJetTexturesUploaded &&
+      !this.preloaderJetShaderWarmed
+    ) {
+      if (!this.preloaderJetQueueBuilt) {
+        this.preloaderJetQueueBuilt = true;
+        this.preloaderJetCompileQueue.length = 0;
+        const botPoolRoot = this.jet.bots?.pool.root ?? null;
+        const seenVariants = new Set<string>();
+        const walkJet = (o: THREE.Object3D): void => {
+          if (!o.visible || o === botPoolRoot || o.name === 'solaris-bot-traffic-pool') return;
+          const mesh = o as THREE.Mesh;
+          if (mesh.isMesh || (o as THREE.Points).isPoints || (o as THREE.Line).isLine || (o as THREE.Sprite).isSprite) {
+            const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+            if (mat) {
+              const mats = Array.isArray(mat) ? mat : [mat];
+              const g = mesh.geometry;
+              const geoSig = g
+                ? `${g.getAttribute('normal') ? 1 : 0}${g.getAttribute('tangent') ? 1 : 0}${g.getAttribute('uv') ? 1 : 0}${g.getAttribute('color') ? 1 : 0}`
+                : '0';
+              const objSig = `${geoSig}|${o.receiveShadow ? 1 : 0}|${(o as THREE.InstancedMesh).isInstancedMesh ? 1 : 0}`;
+              let hasNew = false;
+              for (const m of mats) {
+                if (this.gate.hasCompiledProgramKey(m, o)) continue;
+                const vKey = `${m.id}|${objSig}`;
+                if (!seenVariants.has(vKey)) {
+                  seenVariants.add(vKey);
+                  hasNew = true;
+                }
+              }
+              if (hasNew) this.preloaderJetCompileQueue.push(o);
+            }
+          }
+          for (let i = 0; i < o.children.length; i++) walkJet(o.children[i]);
+        };
+        walkJet(this.jet.overlayScene);
+      }
+      if (this.preloaderJetCompileQueue.length > 0) {
+        const prevTarget = this.renderer.getRenderTarget();
+        try {
+          this.renderer.setRenderTarget(this.lens.sceneTarget());
+          let compiled = 0;
+          while (compiled < 8 && this.preloaderJetCompileQueue.length > 0) {
+            const obj = this.preloaderJetCompileQueue.shift()!;
+            try {
+              this.renderer.compile(obj, this.jet.overlayCamera, this.jet.overlayScene);
+            } catch {
+              /* CompileGate safely defers any individual mesh that cannot pre-compile */
+            }
+            compiled++;
+          }
+        } catch {
+          /* non-fatal */
+        } finally {
+          this.renderer.setRenderTarget(prevTarget);
+        }
+        if (this.preloaderJetCompileQueue.length === 0) {
+          this.preloaderJetCompileDoneTick = this.preloaderWarmupTicks;
+        }
+        this.preloaderLastWarmTick = this.preloaderWarmupTicks;
+        return;
+      }
+      // Give KHR_parallel_shader_compile 2 ticks to finish worker-thread linking before Stage 3 draw
+      if (this.preloaderJetCompileDoneTick < 0) {
+        this.preloaderJetCompileDoneTick = this.preloaderWarmupTicks;
+      }
+      if (this.preloaderWarmupTicks >= this.preloaderJetCompileDoneTick + 2) {
+        this.preloaderJetShaderWarmed = true;
+      }
+      this.preloaderLastWarmTick = this.preloaderWarmupTicks;
+      return;
+    }
+
+    // Stage 3: Run 2 paced LensPipeline warmup ticks under gate='hide' so CloudSea, Bloom,
+    // Exposure, Grade, Lens, CAS, and ShadowRig depth shaders warm cleanly before ENGAGE unlock.
+    if (
+      this.preloaderJetShaderWarmed &&
+      this.preloaderLensWarmupCount < 2 &&
+      this.preloaderWarmupTicks >= this.preloaderLastWarmTick + 1
+    ) {
+      this.orbitLinesGroup.visible = false;
+      for (const l of this.moonOrbitLines.values()) l.visible = false;
+      this.starfield.setConstellationsVisible(false);
+      const prevGateMode = this.gate.mode;
+      this.gate.mode = 'hide';
+      try {
+        this.withFloatingOrigin(() => {
+          this.renderLensWithPacedShadows(timeSec);
+        });
+      } catch {
+        /* non-fatal: reveal frames will retry safely under CompileGate */
+      } finally {
+        this.gate.mode = prevGateMode;
+      }
+      this.preloaderLensWarmupCount++;
+      this.preloaderLastWarmTick = this.preloaderWarmupTicks;
+    }
+  }
+
+  /**
+   * Lateral surface distance (km) along Earth between the current camera sub-point and
+   * `(targetLat, targetLon)`. Returns `Infinity` when far from Earth (> 4000 km) or unavailable.
+   */
+  private earthLateralDistanceKm(targetLat: number, targetLon: number): number {
+    const earth = this.planetBundles.get('Earth');
+    if (!earth) return Infinity;
+    const cam = this.cameraRig.camera;
+    const centre = earth.bodyGroup.getWorldPosition(this.hiResTmp);
+    const kmPerUnit = earth.definition.physical.meanRadiusKm / Math.max(1e-6, earth.visualRadius);
+    const altKm = (cam.position.distanceTo(centre) - earth.visualRadius) * kmPerUnit;
+    if (altKm > 4000) return Infinity;
+    earth.surfaceMesh.updateWorldMatrix(true, false);
+    const local = earth.surfaceMesh.worldToLocal(this.earthCamLocalTmp.copy(cam.position));
+    const cur = bodyLocalToLatLon('Earth', local.x, local.y, local.z);
+    const lat1 = THREE.MathUtils.degToRad(cur.lat);
+    const lat2 = THREE.MathUtils.degToRad(targetLat);
+    const dLat = lat2 - lat1;
+    const dLon = THREE.MathUtils.degToRad(targetLon - cur.lon);
+    const a =
+      Math.sin(dLat * 0.5) ** 2 +
+      Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon * 0.5) ** 2;
+    return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))));
+  }
+
+  /**
+   * Forward discrete teleport priority bursts cleanly to `PhotorealEarth.triggerTeleportPriorityBurst`,
+   * passing `{ forceCancel }` so smooth orbital descents never self-abort in-flight tiles.
+   */
+  private triggerPhotorealTeleportBurst(durationMs = 1200, forceCancel = true): void {
+    const p = this.photoreal;
+    if (!p) return;
+    const fn = p.triggerTeleportPriorityBurst as (
+      durationMs?: number,
+      opts?: { forceCancel?: boolean },
+    ) => void;
+    fn.call(p, durationMs, { forceCancel });
+  }
+
+  /**
+   * Balance active airframe `.glb` download (separate `solaris-assets.pages.dev` HTTP/2 origin) with
+   * Google 3D Tiles (`tile.googleapis.com`): run 8 concurrent tile streams while `!aircraftReady`,
+   * then unlock to 12 immediately once `jet.aircraftReady` flips true.
+   */
+  private syncPhotorealConcurrency(): void {
+    const p = this.photoreal;
+    if (!p) return;
+    const maxConcurrent = this.jet?.aircraftReady ? 12 : 8;
+    p.resilience.setMaxConcurrent(maxConcurrent);
+    p.setDownloadConcurrencyCap(maxConcurrent);
+  }
+
+  private static angleDeltaDeg(a: number, b: number): number {
+    let d = (a - b) % 360;
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    return Math.abs(d);
+  }
+
+  /**
+   * Hide ~490 sub-pixel outer Solar System moons and distant dwarf bodies during low atmospheric
+   * jet flight (`altKm < 1500`) so `worldScene` and `CompileGate` never track hundreds of invisible
+   * distant globes; restored cleanly when climbing into space or exiting jet mode.
+   */
+  private syncFlightBodyVisibility(): void {
+    const shouldHide =
+      this.jet.active &&
+      !this.surface.isActive() &&
+      !this.hangarStudio.isActive() &&
+      this.jet.telemetry.altKm < 1500;
+    if (!shouldHide) {
+      if (this.flightDistantBodiesHidden) this.restoreFlightHiddenBodies();
+      return;
+    }
+    const nearestBody = this.jet.telemetry.nearest || 'Earth';
+    const targetBody = this.jet.target || '';
+    const keepKey = `${nearestBody}|${targetBody}`;
+    if (this.flightDistantBodiesHidden && this.flightHiddenKey === keepKey) return;
+
+    this.restoreFlightHiddenBodies();
+    const nearestParent = this.planetBundles.get(nearestBody)?.definition.parentName ?? null;
+    for (const [name, bundle] of this.planetBundles) {
+      const def = bundle.definition;
+      const keep =
+        name === nearestBody ||
+        name === targetBody ||
+        SolarSystemScene.FLIGHT_VISIBLE_PLANETS.has(name) ||
+        (nearestBody === 'Earth' && name === 'Moon') ||
+        (def.parentName === nearestBody && !def.minor) ||
+        (nearestParent !== null &&
+          (name === nearestParent || (def.parentName === nearestParent && !def.minor)));
+      if (!keep && bundle.bodyGroup.visible) {
+        bundle.bodyGroup.visible = false;
+        this.flightHiddenBodies.push(bundle.bodyGroup);
+      }
+    }
+    this.flightDistantBodiesHidden = true;
+    this.flightHiddenKey = keepKey;
+  }
+
+  /** Restore every outer moon / distant body hidden during low atmospheric flight. */
+  private restoreFlightHiddenBodies(): void {
+    if (this.flightHiddenBodies.length > 0) {
+      for (let i = 0; i < this.flightHiddenBodies.length; i++) {
+        this.flightHiddenBodies[i].visible = true;
+      }
+      this.flightHiddenBodies.length = 0;
+    }
+    this.flightDistantBodiesHidden = false;
+    this.flightHiddenKey = '';
+  }
+
+  /**
+   * Optimize `solaris-bot-traffic-pool` meshes inside `jet.overlayScene`:
+   * - Enforce `castShadow = false` & `receiveShadow = false` on all bot aircraft meshes so distant
+   *   bots never enter the player jet's 48 m Cascade 0 shadow pass.
+   * - Enable `frustumCulled = true` (with valid bounding spheres) on full-poly GLB bot meshes so
+   *   off-screen/behind-camera bots never burn vertex/draw-call budget.
+   * - Distance LOD: show sculpted full-poly GLB within 450 m (formation/dogfight); beyond 450 m
+   *   swap cleanly to the matching Solaris livery procedural airframe (`~1K` tris vs `200K–560K`).
+   */
+  private syncBotTrafficOverlayPerf(): void {
+    const poolRoot =
+      this.jet.bots?.pool.root ?? this.jet.overlayScene.getObjectByName('solaris-bot-traffic-pool');
+    if (!poolRoot) return;
+
+    let glbMeshSig = poolRoot.children.length;
+    for (let i = 1; i < poolRoot.children.length; i++) {
+      const container = poolRoot.children[i];
+      if (!container || container.children.length < 2) continue;
+      const glbGroup = container.children[0]?.children[1];
+      if (glbGroup) glbMeshSig += glbGroup.children.length * 17;
+    }
+    if (glbMeshSig !== this.botPoolMeshSig) {
+      this.botPoolMeshSig = glbMeshSig;
+      poolRoot.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+      });
+      for (let i = 1; i < poolRoot.children.length; i++) {
+        const container = poolRoot.children[i];
+        if (!container || container.children.length < 2) continue;
+        const glbGroup = container.children[0]?.children[1];
+        if (!glbGroup) continue;
+        for (const child of glbGroup.children) {
+          const mesh = child as THREE.Mesh;
+          if (!mesh.isMesh) continue;
+          if (mesh.geometry) {
+            if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+            const bs = mesh.geometry.boundingSphere;
+            if (bs && Number.isFinite(bs.radius) && bs.radius > 0) {
+              mesh.frustumCulled = true;
+            }
+          }
+        }
+      }
+    }
+
+    const maxGlbDistSq = 450 * 450;
+    for (let i = 1; i < poolRoot.children.length; i++) {
+      const container = poolRoot.children[i];
+      if (!container || !container.visible || container.children.length < 2) continue;
+      const rigGroup = container.children[0];
+      if (!rigGroup || rigGroup.children.length < 2) continue;
+      const procGroup = rigGroup.children[0];
+      const glbGroup = rigGroup.children[1];
+      if (glbGroup.children.length === 0) continue;
+      const useHighPolyGlb = container.position.lengthSq() <= maxGlbDistSq;
+      glbGroup.visible = useHighPolyGlb;
+      procGroup.visible = !useHighPolyGlb;
+    }
+  }
+
+  /**
+   * Tune overlay AO, bot traffic LOD, and Cascaded Shadow Map update cadence for >= 55 FPS flight:
+   * - Exterior chase/flyby (`interiorW <= 0.15`): disable `OverlayAOPass` (GTAO), eliminating the
+   *   duplicate overlayScene render + full-screen 12-tap GTAO / 8-tap denoise while preserving
+   *   2048² Vogel-Disk PCSS shadows and baked PBR cavity AO on the airframe.
+   * - Cockpit/GoPro (`interiorW > 0.15`) & Hangar: keep `OverlayAOPass` enabled per `perf.aoEnabled`.
+   * - Flight ShadowRig: keep all 3 cascades `castShadow = true` (zero shader recompiles), extend
+   *   Cascade 0 split to 48 m so 100% of the aircraft stays in razor-sharp 2048² Cascade 0, pace
+   *   Cascade 0 to 30 Hz during steady exterior chase (60 Hz on sharp turns/cockpit, locking
+   *   `uShadowMatrix0` on skipped frames for zero shadow swim), gate Cascade 1 to wide fly-by, and
+   *   render Cascade 2 once on allocation (0 ms thereafter in flight).
+   */
+  private syncFlightOverlayPerf(): boolean {
+    const aoPass = (this.lens as unknown as { aoPass?: { enabled: boolean } | null }).aoPass;
+    if (this.hangarStudio.isActive()) {
+      if (aoPass) aoPass.enabled = perf.aoEnabled;
+      return true;
+    }
+    if (!this.jet.active) {
+      return Boolean(this.shadowRig);
+    }
+    this.syncBotTrafficOverlayPerf();
+
+    const jt = this.jet.telemetry;
+    const interiorW = this.jet.landing ? 0 : (jt.interiorWeight ?? ((jt.view === 'cockpit' || jt.view === 'gopro') ? 1 : 0));
+    if (aoPass) {
+      aoPass.enabled = interiorW > 0.15 && perf.aoEnabled;
+    }
+
+    const jetRig = this.jet.getShadowRig();
+    if (!jetRig || !jetRig.isEnabled()) {
+      return Boolean(this.shadowRig);
+    }
+
+    // Keep 100% of the player aircraft in tight 2048² Cascade 0 (centered on jetRel, 28 m box)
+    // across cockpit, GoPro, and chase views so Cascade 1 only activates on wide fly-by shots (> 30 m).
+    const uniforms = jetRig.getUniforms();
+    const splits = uniforms.uShadowSplits.value;
+    if (splits.x < 48) splits.x = 48;
+
+    const cascades = jetRig.getCascades();
+    const c0 = cascades[0];
+    const c1 = cascades[1];
+    const c2 = cascades[2];
+
+    this.flightShadowFrame++;
+    const sharpTurn =
+      SolarSystemScene.angleDeltaDeg(jt.rollDeg, this.lastShadowRollDeg) > 1.8 ||
+      SolarSystemScene.angleDeltaDeg(jt.pitchDeg, this.lastShadowPitchDeg) > 1.8 ||
+      SolarSystemScene.angleDeltaDeg(jt.headingDeg, this.lastShadowHeadingDeg) > 1.8 ||
+      c0.snappedCenter.distanceToSquared(this.lastShadowCenter) > 0.35 * 0.35;
+
+    const c0Need =
+      !c0.light.shadow.map ||
+      !this.lastRenderedC0Valid ||
+      (this.jet.hold
+        ? this.flightShadowFrame % 8 === 0
+        : interiorW > 0.15 || sharpTurn || this.flightShadowFrame % 2 === 0);
+
+    // Cascade 0 blend starts at 48 * (1 - 0.14) = 41.28 m; only update Cascade 1 when aircraft nose can reach it
+    const jetDistM = c0.snappedCenter.length();
+    const c1Need =
+      !c1.light.shadow.map ||
+      (!this.jet.hold &&
+        interiorW <= 0.35 &&
+        jetDistM + 11 >= 40.5 &&
+        (sharpTurn || this.flightShadowFrame % 2 === 0));
+    // Flight overlayScene has no terrain at 160–1200 m: allocate Cascade 2 once, then 0 ms/frame forever
+    const c2Need = !c2.light.shadow.map;
+
+    if (c0Need) {
+      this.lastRenderedC0Matrix.copy(uniforms.uShadowMatrix0.value);
+      this.lastRenderedC0Valid = true;
+      this.lastShadowCenter.copy(c0.snappedCenter);
+      this.lastShadowRollDeg = jt.rollDeg;
+      this.lastShadowPitchDeg = jt.pitchDeg;
+      this.lastShadowHeadingDeg = jt.headingDeg;
+    } else if (this.lastRenderedC0Valid) {
+      uniforms.uShadowMatrix0.value.copy(this.lastRenderedC0Matrix);
+      c0.light.shadow.matrix.copy(this.lastRenderedC0Matrix);
+    }
+
+    c0.light.shadow.autoUpdate = false;
+    c1.light.shadow.autoUpdate = false;
+    c2.light.shadow.autoUpdate = false;
+    c0.light.shadow.needsUpdate = c0Need;
+    c1.light.shadow.needsUpdate = c1Need;
+    c2.light.shadow.needsUpdate = c2Need;
+
+    return c0Need || c1Need || c2Need || Boolean(this.shadowRig);
+  }
+
+  /**
+   * Render `LensPipeline` with single-shot shadow map updates per frame so `OverlayAOPass`
+   * (`GTAOPass.renderOverride`) NEVER re-renders shadow cascades a second time per frame.
+   */
+  private renderLensWithPacedShadows(timeSec: number): void {
+    if (!this.jet.active && !this.hangarStudio.isActive()) {
+      this.lens.render(timeSec);
+      return;
+    }
+    const needShadows = this.syncFlightOverlayPerf();
+    const savedShadowAuto = this.renderer.shadowMap.autoUpdate;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = needShadows;
+    try {
+      this.lens.render(timeSec);
+    } finally {
+      this.renderer.shadowMap.autoUpdate = savedShadowAuto;
+    }
+  }
+
   /**
    * Draw with a floating origin (see RenderOrigin.ts): the camera is moved to (0, 0, 0) and the
    * scene shifted the other way for the duration of the draw, then everything is put back.
    */
   private renderFrame(timeSec: number): void {
+    if (this.preloaderStreamingOnly) {
+      this.wasPreloaderStreamingOnly = true;
+      // Keep CompileGate texture uploads (generous 8 tex / 34M px budget while hidden behind
+      // FlyPreloader so airframe PBR maps upload in 2-3 frames instead of choking at hide's 2/frame)
+      // & staggered shader warmup running while skipping full 60 FPS hidden post-processing draws.
+      this.gate.beginFrame(10, 8, 34_000_000);
+      TexturePipeline.getInstance().flushPendingUploads(this.renderer, (tex) => this.gate.tryUploadTexture(tex));
+      this.pumpPreloaderWarmup(timeSec);
+      return;
+    }
+    if (this.wasPreloaderStreamingOnly) {
+      this.wasPreloaderStreamingOnly = false;
+      this.lens.resetTemporalHistory();
+      if (!this.preloaderSkyProbeClean || !this.skyProbe.isPrimed()) {
+        this.skyProbe.invalidate();
+        this.skyProbeFrameCounter = 0;
+      }
+    }
     this.gate.beginFrame(this.gate.mode === 'hold' ? 8 : 2.5);
     // Commit at most one queued hi-res/deferred texture swap per frame within the shared GPU budget.
     if (this.gate.mode !== 'hold') {
@@ -3127,12 +4089,7 @@ export class SolarSystemScene {
       this.starfield.setConstellationsVisible(false);
     }
     const cam = this.cameraRig.camera;
-    const o = this.renderOrigin.copy(cam.position);
-    this.scene.position.copy(o).negate();
-    SUN_WORLD.value.copy(this.scene.position);
-    cam.position.set(0, 0, 0);
-    cam.updateMatrixWorld();
-    try {
+    this.withFloatingOrigin(() => {
       // Optical Sun projection for space orbit / surface view (jet & hangar handle their own above)
       if (!this.jet.active && !this.hangarStudio.isActive()) {
         const lenSq = SUN_WORLD.value.lengthSq();
@@ -3151,91 +4108,32 @@ export class SolarSystemScene {
           this.lens.setOpticalSun(0, 0, 0);
         }
       }
-      // The jet's reflections: mirrors/MFDs/groundCover + paced 128x128 HalfFloat Sky-Probe PMREM IBL
+      // The jet's reflections: paced 128x128 HalfFloat Sky-Probe PMREM IBL drives overlayScene.environment;
+      // only run jet.captureEnvironment() when cockpit/GoPro interior is visible (live mirrors & MFDs),
+      // avoiding redundant full-world cubemap captures + GroundCover readPixels during exterior flight.
       if (this.jet.active) {
-        const needPrime = !this.skyProbe.isPrimed();
-        if (needPrime || !this.jetTransitionActive) {
-          this.jet.captureEnvironment(this.renderer, this.scene);
+        const jt = this.jet.telemetry;
+        const interiorW = this.jet.landing ? 0 : (jt.interiorWeight ?? ((jt.view === 'cockpit' || jt.view === 'gopro') ? 1 : 0));
+        if (!this.jetTransitionActive && interiorW > 0.12) {
+          if (this.jetEnvFrame++ % 2 === 0) {
+            this.jet.captureEnvironment(this.renderer, this.scene);
+          }
+          this.jetHadCockpitEnv = true;
+        } else if (this.jetHadCockpitEnv) {
+          this.jetHadCockpitEnv = false;
+          this.photoreal?.setTreeShadow(null, null);
         }
-        const skyProbeStride = perf.tier === 'high' ? 3 : perf.tier === 'medium' ? 5 : 10;
+        const needPrime = !this.skyProbe.isPrimed();
+        const skyProbeStride = perf.tier === 'high' ? 6 : perf.tier === 'medium' ? 8 : 12;
         const dueForFace = needPrime || (!this.jetTransitionActive && (this.skyProbeFrameCounter % skyProbeStride === 0));
         this.skyProbeFrameCounter++;
         if (dueForFace) {
-          const jt = this.jet.telemetry;
-          const earthBundle = this.planetBundles.get('Earth');
-          const kmPerUnit = earthBundle ? earthBundle.definition.physical.meanRadiusKm / Math.max(1e-4, earthBundle.visualRadius) : KM_PER_UNIT;
-          const altUnits = Math.max(1e-5, jt.altKm / Math.max(1e-4, kmPerUnit));
-          this.skyProbeSunDir.copy(SUN_WORLD.value);
-          if (this.skyProbeSunDir.lengthSq() > 1e-8) this.skyProbeSunDir.normalize();
-          else this.skyProbeSunDir.set(0, 1, 0);
-          if (jt.nearest === 'Earth' && earthBundle) {
-            earthBundle.bodyGroup.getWorldPosition(this.skyProbeUp).negate();
-            if (this.skyProbeUp.lengthSq() > 1e-8) this.skyProbeUp.normalize();
-            else this.skyProbeUp.set(0, 1, 0);
-          } else {
-            this.skyProbeUp.set(0, 1, 0);
-          }
-          const inAir = jt.airDensity > 0.02;
-          const cloudCover = this.lens.clouds.enabled ? Math.min(1, Math.max(0.25, this.lens.clouds.layer?.cover ?? 0.45)) : 0;
-          this.skyProbeExclude.length = 0;
-          this.skyProbeExclude.push(
-            this.photoreal?.tiles.group,
-            this.terrain?.group,
-            this.city?.group,
-            this.surfaceCover?.group,
-            this.jetSunDisc,
-            this.asteroidBelt.mesh,
-            this.orbitLinesGroup,
-          );
-          // In daylight air, exclude 41k Hipparcos stars and distant non-Earth/non-Sun planets during 128x128 capture
-          if (inAir && this.jet.sunElevation > -0.02) {
-            this.skyProbeExclude.push(this.starfield.group);
-            if (this.skyProbePlanetBundleCount !== this.planetBundles.size) {
-              this.skyProbeNonEarthGroups.length = 0;
-              for (const [name, bundle] of this.planetBundles) {
-                if (name !== 'Earth' && name !== 'Sun') this.skyProbeNonEarthGroups.push(bundle.bodyGroup);
-              }
-              this.skyProbePlanetBundleCount = this.planetBundles.size;
-            }
-            for (let i = 0; i < this.skyProbeNonEarthGroups.length; i++) {
-              this.skyProbeExclude.push(this.skyProbeNonEarthGroups[i]);
-            }
-          }
-          // Temporarily swap Earth's 590k-tri fineGlobe back to coarseGlobe during 128x128 cube capture (50x faster!)
-          const swappedFine = Boolean(earthBundle && this.coarseGlobe && earthBundle.surfaceMesh.geometry === this.fineGlobe);
-          if (swappedFine && earthBundle && this.coarseGlobe) {
-            earthBundle.surfaceMesh.geometry = this.coarseGlobe;
-          }
-          try {
-            this.skyProbe.update(
-              this.renderer,
-              this.scene,
-              this.jet.overlayScene,
-              altUnits,
-              this.skyProbeSunDir,
-              this.skyProbeUp,
-              this.jet.sunElevation,
-              inAir,
-              cloudCover,
-              this.skyProbeExclude,
-            );
-          } finally {
-            if (swappedFine && earthBundle && this.fineGlobe) {
-              earthBundle.surfaceMesh.geometry = this.fineGlobe;
-            }
-          }
+          this.updateSkyProbeOnce(false);
         }
       } else if (this.surface.isActive()) this.updateSurfaceCover();
       else this.surfaceCover?.setVisible(false);
-      this.lens.render(timeSec);
-    } finally {
-      this.scene.position.set(0, 0, 0);
-      SUN_WORLD.value.set(0, 0, 0);
-      cam.position.copy(o);
-      cam.updateMatrixWorld();
-      // Picking and HUD projections between frames read world matrices: restore them unshifted
-      this.scene.updateMatrixWorld();
-    }
+      this.renderLensWithPacedShadows(timeSec);
+    });
   }
 
   private viewState: HudViewState = {
@@ -3307,12 +4205,14 @@ export class SolarSystemScene {
             const rec = mat as unknown as Record<string, unknown>;
             for (const key of ['map', 'normalMap', 'emissiveMap']) {
               const t = rec[key];
-              if (t instanceof THREE.Texture && t.image) toUpload.add(t);
+              if (t instanceof THREE.Texture && SolarSystemScene.hasReadyTextureImage(t)) toUpload.add(t);
             }
             const uniforms = (mat as THREE.ShaderMaterial).uniforms;
             if (uniforms) {
               for (const u of Object.values(uniforms)) {
-                if (u && u.value instanceof THREE.Texture && u.value.image) toUpload.add(u.value);
+                if (u && u.value instanceof THREE.Texture && SolarSystemScene.hasReadyTextureImage(u.value)) {
+                  toUpload.add(u.value);
+                }
               }
             }
           }
@@ -3321,7 +4221,7 @@ export class SolarSystemScene {
       let frameStart = performance.now();
       for (const t of toUpload) {
         if (this.disposed) return;
-        this.renderer.initTexture(t);
+        if (SolarSystemScene.hasReadyTextureImage(t)) this.renderer.initTexture(t);
         if (performance.now() - frameStart >= 6) {
           await new Promise<void>((r) => requestAnimationFrame(() => r()));
           frameStart = performance.now();
@@ -3373,7 +4273,11 @@ export class SolarSystemScene {
       try {
         await this.renderer.compileAsync(this.scene, camera);
       } catch {
-        this.renderer.compile(this.scene, camera);
+        try {
+          this.renderer.compile(this.scene, camera);
+        } catch {
+          /* ignore non-fatal warmup fallback errors */
+        }
       }
     }
     this.renderer.setRenderTarget(previous);
@@ -3389,12 +4293,14 @@ export class SolarSystemScene {
         const rec = mat as unknown as Record<string, unknown>;
         for (const key of ['map', 'normalMap', 'emissiveMap']) {
           const t = rec[key];
-          if (t instanceof THREE.Texture && t.image) toUpload.add(t);
+          if (t instanceof THREE.Texture && SolarSystemScene.hasReadyTextureImage(t)) toUpload.add(t);
         }
         const uniforms = (mat as THREE.ShaderMaterial).uniforms;
         if (uniforms) {
           for (const u of Object.values(uniforms)) {
-            if (u && u.value instanceof THREE.Texture && u.value.image) toUpload.add(u.value);
+            if (u && u.value instanceof THREE.Texture && SolarSystemScene.hasReadyTextureImage(u.value)) {
+              toUpload.add(u.value);
+            }
           }
         }
       }
@@ -3404,7 +4310,7 @@ export class SolarSystemScene {
     for (const t of toUpload) {
       // A scene thrown away while loading (React's development double mount) stops here
       if (this.disposed) return;
-      this.renderer.initTexture(t);
+      if (SolarSystemScene.hasReadyTextureImage(t)) this.renderer.initTexture(t);
       uploaded++;
       if (performance.now() - sliceStart >= 6) {
         onProgress(0.96 + 0.04 * (uploaded / Math.max(1, toUpload.size)), 'Resolving the Milky Way');
@@ -3644,15 +4550,13 @@ export class SolarSystemScene {
       const preloading = this.jet.active && this.jet.hold;
       p.setPrefetchPaused(preloading);
       p.setPreloading(preloading);
+      if (this.jet.active) this.syncPhotorealConcurrency();
     }
 
-    if (!this.proceduralEverestMode) {
-      this.updateCity(earth, altKm);
-    }
     this.updateJetSky(earth, altKm);
 
     // Standalone Zero-API 1:1 Procedural Mount Everest mode (strictly isolated from untouched `earth-everest`)
-    const camLocalEarth = earth.surfaceMesh.worldToLocal(this.hiResTmp.copy(cam.position));
+    const camLocalEarth = earth.surfaceMesh.worldToLocal(this.earthCamLocalTmp.copy(cam.position));
     const camLl = bodyLocalToLatLon('Earth', camLocalEarth.x, camLocalEarth.y, camLocalEarth.z);
     if (
       this.proceduralEverestMode &&
@@ -3680,42 +4584,114 @@ export class SolarSystemScene {
       );
     }
 
-    const onEarthSurface = this.surface.isActive() ? this.surface.getLocation()?.body === 'Earth' : altKm < 1200;
-    if (p) {
-      p.update(cam, this.renderer, onEarthSurface && !deepLand && !this.deepTimeHideGround && !everestProcOn, altKm, speedKmS);
+    // Suppress flat pale-grey ProceduralCity placeholder boxes whenever Google 3D Tiles are active
+    // and healthy on Earth (only fall back to ProceduralCity if PhotorealEarth is absent/degraded).
+    const photorealHealthy = Boolean(p && !p.isDegraded);
+    if (everestProcOn || this.proceduralEverestMode || photorealHealthy) {
+      if (this.city) this.city.group.visible = false;
+    } else {
+      this.updateCity(earth, altKm);
     }
-    // Only let PhotorealEarth + ProceduralTerrain take over below 60 km where Google 3D Tiles
-    // actually has local coverage (city <= 36 m or mountain/canyon <= 1024 m via p.hasLocalCoverage).
-    // Where Google has only continent-scale root tiles (> 1024 m), hide the stray coarse mesh and
-    // let SurfaceTileLayer stream full high-res ArcGIS z17 imagery + Terrarium z13 DEM instead.
-    let photoCoveringView = false;
-    if (p && p.showing && !everestProcOn) {
-      if (altKm >= 60) {
-        photoCoveringView = true;
-      } else {
-        let localTiles = 0;
-        for (const tile of p.tiles.visibleTiles as Set<{ geometricError?: number }>) {
-          if (Number.isFinite(tile.geometricError) && tile.geometricError! <= 1024) {
-            localTiles++;
-            if (localTiles >= 2) break;
+
+    // Begin Earth 3D tile warm-up on orbital approach below 3500 km (never burning root.json in deep space)
+    const onEarthSurface = this.surface.isActive() ? this.surface.getLocation()?.body === 'Earth' : altKm < 3500;
+    const photorealEnabled = onEarthSurface && !deepLand && !this.deepTimeHideGround && !everestProcOn;
+    if (p) {
+      if (photorealEnabled) {
+        this.prewarmPhotoreal();
+      }
+      // Safety net: catch ONLY true sudden low-altitude lateral surface teleports (> 40 km
+      // single-frame lateral hop while already below 40 km) and NEVER self-abort smooth animated
+      // orbital descents (`focusSurfacePoint` / `flyToLandmark` / `cameraRig.getTransit()`).
+      const cameraInTransit = !this.jet.active && Boolean(this.cameraRig.getTransit());
+      const inTransit = this.jet.active && this.jet.telemetry.transitKm > 0;
+      if (photorealEnabled && !cameraInTransit && !inTransit && altKm < 40) {
+        if (this.lastEarthCamValid && this.lastEarthAltKm < 40) {
+          const jumpKm = camLocalEarth.distanceTo(this.lastEarthCamLocal) * 6378.137;
+          if (jumpKm > 40) {
+            this.triggerPhotorealTeleportBurst(1200, true);
           }
         }
-        photoCoveringView = p.detailedTilesVisible >= 2 || (p.hasLocalCoverage && localTiles >= 2);
+        this.lastEarthCamLocal.copy(camLocalEarth);
+        this.lastEarthAltKm = altKm;
+        this.lastEarthCamValid = true;
+      } else {
+        this.lastEarthCamValid = false;
+        this.lastEarthAltKm = altKm;
       }
-      p.tiles.group.visible = photoCoveringView;
+      if (this.wasJetInTransit && !inTransit && photorealEnabled) {
+        this.triggerPhotorealTeleportBurst(1200, true);
+      }
+      this.wasJetInTransit = inTransit;
+
+      p.update(cam, this.renderer, photorealEnabled, altKm, speedKmS);
+      // Never pop p.tiles.group.visible off/on across orbital descent altitudes (zero 60 km flash);
+      // PhotorealEarth.holder.visible tracks active tiles and suppresses giant >8192 m skirts below 20 km.
+      p.tiles.group.visible = !everestProcOn;
     }
-    this.explorer.photorealEarth = photoCoveringView;
-    // The globe stays drawn under tiles as fallback. When Google 3D Tiles are active, sink 300 m so
-    // sea level tiles never z-fight the ellipsoid.
+
+    let renderedPhotoTiles = 0;
+    if (p && p.showing && !everestProcOn) {
+      for (const tile of p.tiles.visibleTiles as Set<{ geometricError?: number; engineData?: { scene?: THREE.Object3D } }>) {
+        const tileScene = tile.engineData?.scene;
+        if (!tileScene || tileScene.visible) renderedPhotoTiles++;
+      }
+    }
+    const photoShowingActive = renderedPhotoTiles > 0;
+    const earthUnderlayActive =
+      photoShowingActive || (photorealEnabled && p !== null && !p.isDegraded && altKm < 400);
+    this.photoHasRenderedTiles = photoShowingActive;
+
+    // Coordinate PlanetaryExplorer + SurfaceTileLayer seamlessly:
+    // Keep SurfaceTileLayer active in -80 m depth-biased (+2, +4 polygonOffset) satellite underlay
+    // mode beneath Google 3D Tiles so peripheral / mid-distance / teleport gaps ALWAYS show real
+    // ArcGIS/EOX satellite imagery instead of bare blurry 2K base-globe void.
+    this.explorer.photorealEarth = earthUnderlayActive;
+    // Sync real-Sun lighting and atmospheric aerial haze onto Earth SurfaceTileLayer during jet flight
+    // so the satellite safety floor matches Google 3D Tiles seamlessly across day/golden-hour/night.
+    if (this.jet.active && !this.surface.isActive()) {
+      const jetOverEarth = this.jet.telemetry.nearest === 'Earth' && altKm < 80;
+      if (jetOverEarth) {
+        const sunElev = this.jet.sunElevation;
+        const sunUp = THREE.MathUtils.smoothstep(sunElev, -0.10, 0.14);
+        const warm =
+          (1 - THREE.MathUtils.smoothstep(sunElev, 0.04, 0.35)) *
+          THREE.MathUtils.smoothstep(sunElev, -0.08, 0.04);
+        this.jetGroundLight.sunTint[0] = 1.0;
+        this.jetGroundLight.sunTint[1] = 1.0 - 0.18 * warm;
+        this.jetGroundLight.sunTint[2] = 1.0 - 0.38 * warm;
+        this.jetGroundLight.ambient = 0.03 + 0.22 * sunUp;
+        const airFade = 1 - THREE.MathUtils.smoothstep(altKm, 25, 70);
+        const dayK = 0.03 + 0.97 * sunUp;
+        this.jetGroundHaze.color.setRGB(
+          THREE.MathUtils.lerp(0.50, 0.88, warm) * dayK,
+          THREE.MathUtils.lerp(0.66, 0.56, warm) * dayK,
+          THREE.MathUtils.lerp(0.86, 0.34, warm) * dayK,
+        );
+        this.jetGroundHaze.density = (1 / 65) * (p?.air.haze ?? 1) * kmPerUnit * airFade;
+        this.explorer.groundLight = this.jetGroundLight;
+        this.explorer.groundHaze = this.jetGroundHaze;
+      } else {
+        this.explorer.groundLight = null;
+        this.explorer.groundHaze = null;
+      }
+    }
+    // The globe stays drawn under tiles as fallback. When Google 3D Tiles are active, smoothly sink
+    // 300 m so sea level tiles and the -80 m satellite underlay never z-fight the ellipsoid.
     const meshMat = earth.surfaceMesh.material as THREE.ShaderMaterial;
     meshMat.visible = true;
     meshMat.depthWrite = true;
-    // Under tiles, a fine sphere (sag ~50 m) stands in for the coarse 96x64 globe so gaps never drop km below.
-    this.setFineGlobe(earth, (photoCoveringView || this.jet.active || this.surface.isActive() || altKm < 250) && altKm < 400);
-    if (meshMat.uniforms?.uSink) meshMat.uniforms.uSink.value = photoCoveringView ? 0.3 / earth.definition.physical.meanRadiusKm : 0;
+    // Under tiles, a 384x192 fine sphere stands in for the coarse 96x64 globe (4x lighter than 768x384).
+    this.setFineGlobe(earth, (earthUnderlayActive || this.jet.active || this.surface.isActive() || altKm < 250) && altKm < 400);
+    const targetSink = earthUnderlayActive ? 1 : 0;
+    this.earthSinkBlend += (targetSink - this.earthSinkBlend) * (targetSink > this.earthSinkBlend ? 0.25 : 0.15);
+    if (Math.abs(targetSink - this.earthSinkBlend) < 0.005) this.earthSinkBlend = targetSink;
+    if (meshMat.uniforms?.uSink) {
+      meshMat.uniforms.uSink.value = this.earthSinkBlend * (0.3 / earth.definition.physical.meanRadiusKm);
+    }
     if (meshMat.uniforms?.uNearAir) {
       const air = p?.air;
-      meshMat.uniforms.uNearAir.value = photoCoveringView ? 1 - THREE.MathUtils.smoothstep(altKm, 40, 80) : 0;
+      meshMat.uniforms.uNearAir.value = earthUnderlayActive ? 1 - THREE.MathUtils.smoothstep(altKm, 40, 80) : 0;
       if (air) {
         meshMat.uniforms.uAirKmPerUnit.value = air.kmPerUnit;
         meshMat.uniforms.uAirCamAltKm.value = air.camAltKm;
@@ -3734,14 +4710,17 @@ export class SolarSystemScene {
         this.avatar.update(on, earth.surfaceMesh, cam.position, cam.getWorldDirection(this.coverTmp.sun), st?.eyeHeightKm ?? 0.0017, sunUp, performance.now() / 1000);
       }
     }
-    // ProceduralTerrain fills under Google 3D Tiles ONLY where PhotorealEarth has local coverage.
-    // When PhotorealEarth + ProceduralTerrain own the view (< 45 km), hide SurfaceTileLayer
-    // completely so coarse z<=7 underlay tiles never poke above ProceduralTerrain's outer horizon
-    // ring or double-render in Manhattan / SF / Grand Canyon.
+    // Keep SurfaceTileLayer's -80 m depth-biased satellite safety floor VISIBLE beneath Google 3D
+    // Tiles whenever satellite imagery is available (eliminating floating skyscrapers over blurry 2K
+    // void and bare olive-green ProceduralTerrain patches). Only fall back to ProceduralTerrain when
+    // SurfaceTileLayer is explicitly 'unavailable'.
     {
+      const layerState = this.explorer.getStatus().layer?.state;
+      const surfaceUnavailable = layerState === 'unavailable';
       const on =
         !everestProcOn &&
-        photoCoveringView &&
+        photoShowingActive &&
+        surfaceUnavailable &&
         (this.jet.active || (this.surface.isActive() ? this.surface.getLocation()?.body === 'Earth' : true)) &&
         altKm < 400 &&
         !deepLand &&
@@ -3751,15 +4730,13 @@ export class SolarSystemScene {
         this.terrain.attach(earth.surfaceMesh);
         const dayMap = (meshMat.uniforms?.dayMap?.value ?? null) as THREE.Texture | null;
         this.terrain.setMaps(dayMap);
-        const local = earth.surfaceMesh.worldToLocal(this.hiResTmp.copy(cam.position));
-        const ll = bodyLocalToLatLon('Earth', local.x, local.y, local.z);
         this.terrain.setTileOffset(this.jet.active ? this.jet.tileGroundOffsetKm : null);
         const kmTrue = 6378.137 / earth.visualRadius;
         const sunLocal = earth.surfaceMesh.worldToLocal(this.nightTmp.sun.set(0, 0, 0));
         this.terrain.update(
           on,
-          ll.lat,
-          ll.lon,
+          camLl.lat,
+          camLl.lon,
           Math.max(0.05, altKm),
           { kmPerUnit: kmTrue, camAltKm: Math.max(0, altKm), haze: p?.air.haze ?? 1 },
           dayOfYearNow,
@@ -3775,7 +4752,7 @@ export class SolarSystemScene {
       this.explorer.hideGround = this.deepTimeHideGround || (viewingEarth && proceduralActive);
     }
     if (earth.atmosphereMesh) {
-      const lowPhoto = (photoCoveringView || everestProcOn) && altKm < 60;
+      const lowPhoto = (photoShowingActive || everestProcOn) && altKm < 60;
       earth.atmosphereMesh.renderOrder = lowPhoto ? 0.95 : 3;
       (earth.atmosphereMesh.material as THREE.Material).transparent = true;
     }
@@ -3905,7 +4882,7 @@ export class SolarSystemScene {
     if (on) {
       if (!this.fineGlobe) {
         this.coarseGlobe = mesh.geometry;
-        const g = new THREE.SphereGeometry(1, 768, 384);
+        const g = new THREE.SphereGeometry(1, 384, 192);
         if (this.coarseGlobe.getAttribute('tangent')) g.computeTangents();
         this.fineGlobe = g;
       }
@@ -3976,6 +4953,10 @@ export class SolarSystemScene {
 
   /** Procedural buildings & landmarks under the jet, the standing eye, or close `/` Earth zoom. */
   private updateCity(earth: PlanetMeshBundle, roughAltKm = 100): void {
+    if (this.proceduralEverestMode || (this.photoreal && !this.photoreal.isDegraded)) {
+      if (this.city) this.city.group.visible = false;
+      return;
+    }
     const jt = this.jet.telemetry;
     const st = this.surface.isActive() ? this.surface.getStatus() : null;
     const ex = this.explorer.getStatus();
@@ -3998,7 +4979,7 @@ export class SolarSystemScene {
       if (this.city) this.city.group.visible = false;
       return;
     }
-    const photoShowing = Boolean(this.photoreal?.showing && this.photoreal.tiles.group.visible);
+    const photoShowing = Boolean(this.photoreal?.showing && this.photoreal.tiles.group.visible && this.photoHasRenderedTiles);
     if (!this.city && !ProceduralCity.regionAt(lat, lon) && (photoShowing || roughAltKm >= 16)) return;
     // On globally when PhotorealEarth is absent, or in curated pilot regions; localStorage solaris.proceduralCity = 0
     // turns it off
@@ -4413,7 +5394,11 @@ export class SolarSystemScene {
     const applyTex = (tex: unknown): void => {
       if (tex instanceof THREE.Texture && tex.anisotropy < aniso) {
         tex.anisotropy = aniso;
-        tex.needsUpdate = true;
+        // Only mark needsUpdate when pixel data is already backed on CPU; pending/deferred textures
+        // will upload with this anisotropy automatically once their image finishes loading.
+        if (SolarSystemScene.hasReadyTextureImage(tex)) {
+          tex.needsUpdate = true;
+        }
       }
     };
     const visit = (node: THREE.Object3D | null | undefined): void => {

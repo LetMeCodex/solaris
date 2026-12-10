@@ -201,6 +201,8 @@ export const FlyPreloader: React.FC<{
 }> = ({ progress, items, log, tiles, ready, startName, startLatLon, onEngage, onFinished }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const labelsRef = useRef<HTMLDivElement>(null);
+  const disposeRef = useRef<((releaseContext: boolean) => void) | null>(null);
+  const diveTimerRef = useRef<number | null>(null);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'dive' | 'gone'>('loading');
   const [elapsed, setElapsed] = useState(0);
   const live = useRef({ progress: 0, tiles: 0, start: null as { lat: number; lon: number } | null, phase: 'loading' as string, diveT0: 0 });
@@ -214,18 +216,36 @@ export const FlyPreloader: React.FC<{
     if (ready && phase === 'loading') setPhase('ready');
   }, [ready, phase]);
 
+  const isGone = phase === 'gone';
   useEffect(() => {
+    if (isGone) {
+      disposeRef.current?.(true);
+      disposeRef.current = null;
+      return;
+    }
     const t0 = performance.now();
     const id = window.setInterval(() => setElapsed((performance.now() - t0) / 1000), 250);
     return () => window.clearInterval(id);
+  }, [isGone]);
+
+  useEffect(() => {
+    return () => {
+      if (diveTimerRef.current !== null) {
+        window.clearTimeout(diveTimerRef.current);
+        diveTimerRef.current = null;
+      }
+    };
   }, []);
 
   // --- The film
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', logarithmicDepthBuffer: true });
-    renderer.setPixelRatio(Math.min(1.15, window.devicePixelRatio || 1));
+    const liveState = live.current;
+    const clampedPixelRatio = (): number => Math.min(1.0, window.devicePixelRatio || 1);
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', logarithmicDepthBuffer: true });
+    let lastPixelRatio = clampedPixelRatio();
+    renderer.setPixelRatio(lastPixelRatio);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     const scene = new THREE.Scene();
@@ -385,27 +405,38 @@ export const FlyPreloader: React.FC<{
     );
     scene.add(beacon);
 
+    const renderPass = new RenderPass(scene, camera);
+    const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.85, 0.6, 0.75);
+    const outputPass = new OutputPass();
     const composer = new EffectComposer(renderer);
-    composer.addPass(new RenderPass(scene, camera));
-    const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.85, 0.6, 0.75);
-    bloom.resolution.set(256, 256);
+    composer.addPass(renderPass);
     composer.addPass(bloom);
-    composer.addPass(new OutputPass());
+    composer.addPass(outputPass);
     // Development only: the film's parts, for inspecting it from the console
     if (import.meta.env.DEV) (window as unknown as { __flyfilm?: object }).__flyfilm = { renderer, scene, camera, composer, bloom };
 
     let vw = canvas.clientWidth || window.visualViewport?.width || window.innerWidth;
     let vh = canvas.clientHeight || window.visualViewport?.height || window.innerHeight;
     const resize = (): void => {
+      if (disposed) return;
       const w = Math.max(1, Math.round(canvas.clientWidth || window.visualViewport?.width || window.innerWidth));
       const h = Math.max(1, Math.round(canvas.clientHeight || window.visualViewport?.height || window.innerHeight));
+      const pr = clampedPixelRatio();
       vw = w;
       vh = h;
+      if (pr !== lastPixelRatio) {
+        lastPixelRatio = pr;
+        renderer.setPixelRatio(pr);
+        composer.setPixelRatio(pr);
+      }
       renderer.setSize(w, h, false);
       composer.setSize(w, h);
-      // The glow at full size: at half size its smallest level was 16 x 10 pixels and bright
-      // points glowed as squares round the globe (measured: still ~95 fps at full size)
-      bloom.setSize(w, h);
+      // Half-resolution bloom (w/2 x h/2) drops bloom GPU fill-rate ~4x while keeping the
+      // iconic golden Solaris orbital glow sleek during 3D Tile streaming.
+      const bloomW = Math.max(64, Math.round(w * 0.5));
+      const bloomH = Math.max(64, Math.round(h * 0.5));
+      bloom.resolution.set(bloomW, bloomH);
+      bloom.setSize(bloomW, bloomH);
       camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
     };
@@ -434,9 +465,12 @@ export const FlyPreloader: React.FC<{
     const tmp = new THREE.Vector3();
     const tmp2 = new THREE.Vector3();
     const proj = new THREE.Vector3();
+    const PRELOAD_FRAME_INTERVAL_MS = 33.3; // 30 FPS cap during preloading to avoid dual-WebGL2 GPU contention
     let shown = 0;
     const t0 = performance.now();
     let last = t0;
+    let lastRenderAt = -Infinity;
+    let labelsVisible = true;
     let raf = 0;
     const slerp = (a: THREE.Vector3, b: THREE.Vector3, f: number, out: THREE.Vector3): THREE.Vector3 => {
       const d = THREE.MathUtils.clamp(a.dot(b), -1, 1);
@@ -446,14 +480,26 @@ export const FlyPreloader: React.FC<{
       return out.copy(a).multiplyScalar(Math.sin((1 - f) * om) / s).addScaledVector(b, Math.sin(f * om) / s);
     };
     const ACT1 = 0.34;
+    let stopped = false;
+    let cleanedUp = false;
+    let graphicsDisposed = false;
+    let compileSettled = false;
+    let compiling: Promise<unknown> | undefined;
 
     const frame = (time2: number): void => {
+      if (stopped || liveState.phase === 'gone') {
+        raf = 0;
+        return;
+      }
       raf = requestAnimationFrame(frame);
       if (document.hidden) return;
-      const dt = Math.min(0.05, (time2 - last) / 1000);
+      // Throttle secondary WebGL2 loop to <= 30 FPS (>= 33.3ms/render) so SolarSystemScene gets GPU priority
+      if (time2 - lastRenderAt < PRELOAD_FRAME_INTERVAL_MS) return;
+      lastRenderAt = time2;
+      const dt = Math.min(0.05, Math.max(0, (time2 - last) / 1000));
       last = time2;
-      const time = (time2 - t0) / 1000;
-      const L = live.current;
+      const time = Math.max(0, (time2 - t0) / 1000);
+      const L = liveState;
       if (L.start) targetGoal.copy(dirFor(L.start.lat, L.start.lon)).applyQuaternion(earthQ);
       target.lerp(targetGoal, Math.min(1, dt * 1.5)).normalize();
       // Snappy ~2.2 s orbital approach paced with real loading progress (never artificially stalling)
@@ -500,13 +546,20 @@ export const FlyPreloader: React.FC<{
       const sysK = 1 - THREE.MathUtils.smoothstep(p, ACT1 * 0.8, ACT1 + 0.12);
       orbitMat.opacity = 0.16 * sysK;
       for (const o of orbitLines) o.visible = sysK > 0.01;
-      const w = vw;
-      const h = vh;
-      for (const { el, obj } of labelEls) {
-        obj.getWorldPosition(proj).project(camera);
-        const on = sysK > 0.02 && proj.z < 1 && Math.abs(proj.x) < 1.1 && Math.abs(proj.y) < 1.1;
-        el.style.opacity = on ? String(sysK) : '0';
-        if (on) el.style.transform = `translate(${((proj.x + 1) / 2) * w + 10}px, ${((1 - proj.y) / 2) * h - 6}px)`;
+      if (sysK > 0.02 || labelsVisible) {
+        const w = vw;
+        const h = vh;
+        labelsVisible = sysK > 0.02;
+        for (const { el, obj } of labelEls) {
+          if (!labelsVisible) {
+            el.style.opacity = '0';
+            continue;
+          }
+          obj.getWorldPosition(proj).project(camera);
+          const on = proj.z < 1 && Math.abs(proj.x) < 1.1 && Math.abs(proj.y) < 1.1;
+          el.style.opacity = on ? String(sysK) : '0';
+          if (on) el.style.transform = `translate(${((proj.x + 1) / 2) * w + 10}px, ${((1 - proj.y) / 2) * h - 6}px)`;
+        }
       }
       bloom.strength = 0.85 + diveK * 1.2;
       renderer.toneMappingExposure = 1.0 + diveK * 2.5;
@@ -518,42 +571,112 @@ export const FlyPreloader: React.FC<{
       }
       composer.render(dt);
     };
-    // Shaders compiled in parallel by the driver first (a blocking compile froze the first frame)
-    let stopped = false;
-    // Start on the first live frame so an immediately unmounted opening never submits work.
-    let compiling: Promise<unknown> | undefined;
-    raf = requestAnimationFrame(() => {
-      compiling = renderer.compileAsync(scene, camera).catch(() => undefined);
-      void compiling.then(() => {
-        if (!stopped) raf = requestAnimationFrame(frame);
-      });
-    });
 
-    return () => {
+    const disposeGraphics = (releaseContext: boolean): void => {
+      if (graphicsDisposed) return;
+      graphicsDisposed = true;
+      if (import.meta.env.DEV) {
+        delete (window as unknown as { __flyfilm?: object }).__flyfilm;
+      }
+      try {
+        renderer.setRenderTarget(null);
+        renderer.clear();
+      } catch {
+        /* ignore if context already lost */
+      }
+      // Dispose every pass explicitly (EffectComposer.dispose() only frees its ping-pong RTs & copyPass)
+      renderPass.dispose();
+      bloom.dispose();
+      (bloom as unknown as { materialHighPassFilter?: THREE.Material }).materialHighPassFilter?.dispose();
+      outputPass.dispose();
+      composer.dispose();
+      composer.passes.length = 0;
+
+      const disposedTextures = new Set<THREE.Texture>();
+      const disposeTex = (t: unknown): void => {
+        if (t instanceof THREE.Texture && !disposedTextures.has(t)) {
+          disposedTextures.add(t);
+          t.dispose();
+        }
+      };
+      scene.traverse((o) => {
+        const geom = (o as { geometry?: THREE.BufferGeometry }).geometry;
+        geom?.dispose();
+        const mat = (o as { material?: THREE.Material | THREE.Material[] }).material;
+        const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
+        for (const m of mats) {
+          const rec = m as unknown as Record<string, unknown>;
+          for (const val of Object.values(rec)) disposeTex(val);
+          const uniforms = (m as THREE.ShaderMaterial).uniforms;
+          if (uniforms) {
+            for (const u of Object.values(uniforms)) disposeTex(u?.value);
+          }
+          m.dispose();
+        }
+      });
+      for (const t of textures) disposeTex(t);
+      textures.length = 0;
+      scene.clear();
+
+      const gl = renderer.getContext();
+      renderer.dispose();
+      // Force-release the secondary WebGL2 context on permanent teardown (phase === 'gone'),
+      // avoiding StrictMode dev remount context loss on the same <canvas> element.
+      if (releaseContext) {
+        try {
+          if (gl && !gl.isContextLost()) {
+            gl.getExtension('WEBGL_lose_context')?.loseContext();
+          }
+        } catch {
+          /* ignore context release errors */
+        }
+      }
+      canvas.width = 0;
+      canvas.height = 0;
+    };
+
+    const cleanup = (releaseContext: boolean): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       stopped = true;
       disposed = true;
-      cancelAnimationFrame(raf);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
       while (arrived.length > 0) arrived.pop()![1].close();
       ro?.disconnect();
       window.removeEventListener('resize', resize);
       window.removeEventListener('orientationchange', resize);
       window.visualViewport?.removeEventListener('resize', resize);
       for (const { el } of labelEls) el.remove();
-      // Three polls material programs until compileAsync settles. Keep them alive for that poll.
-      const disposeGraphics = (): void => {
-        composer.dispose();
-        scene.traverse((o) => {
-          const m = o as THREE.Mesh;
-          m.geometry?.dispose();
-          const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-          if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-          else mat?.dispose();
+      labelEls.length = 0;
+      // Three polls material programs until compileAsync settles. Keep them alive until settled.
+      if (compiling && !compileSettled) void compiling.then(() => disposeGraphics(releaseContext));
+      else disposeGraphics(releaseContext);
+    };
+
+    disposeRef.current = cleanup;
+
+    // Shaders compiled in parallel by the driver first (a blocking compile froze the first frame)
+    // Start on the first live frame so an immediately unmounted opening never submits work.
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      if (stopped || liveState.phase === 'gone') return;
+      compiling = renderer
+        .compileAsync(scene, camera)
+        .catch(() => undefined)
+        .finally(() => {
+          compileSettled = true;
         });
-        for (const t of textures) t.dispose();
-        renderer.dispose();
-      };
-      if (compiling) void compiling.then(disposeGraphics);
-      else disposeGraphics();
+      void compiling.then(() => {
+        if (!stopped && liveState.phase !== 'gone') raf = requestAnimationFrame(frame);
+      });
+    });
+
+    return () => {
+      disposeRef.current = null;
+      cleanup(liveState.phase === 'gone');
     };
   }, []);
 
@@ -562,7 +685,13 @@ export const FlyPreloader: React.FC<{
     onEngage();
     live.current.diveT0 = performance.now();
     setPhase('dive');
-    window.setTimeout(() => {
+    if (diveTimerRef.current !== null) window.clearTimeout(diveTimerRef.current);
+    diveTimerRef.current = window.setTimeout(() => {
+      diveTimerRef.current = null;
+      live.current.phase = 'gone';
+      // Complete WebGL2 disposal synchronously the instant phase transitions to 'gone'
+      disposeRef.current?.(true);
+      disposeRef.current = null;
       setPhase('gone');
       onFinished();
     }, reduced ? 200 : 520);

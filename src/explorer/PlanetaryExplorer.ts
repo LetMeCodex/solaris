@@ -130,6 +130,11 @@ export class PlanetaryExplorer {
     return this.status;
   }
 
+  /** Active body's SurfaceTileLayer group (for SkyProbeIBL exclusion during 128x128 cube capture). */
+  public getActiveLayerGroup(): THREE.Object3D | null {
+    return this.activeBody ? (this.layers.get(this.activeBody)?.group ?? null) : null;
+  }
+
   /**
    * Per-frame update. `focusedBody` is the selected body (null for overview / Sgr A*),
    * `viewportHeightPx` the drawing-buffer height used for the screen-space error.
@@ -197,11 +202,18 @@ export class PlanetaryExplorer {
     let layerStatus: LayerStatus | null = null;
     // Use actual PhotorealEarth visibility flag so Earth imagery tiles act as fallback whenever 3D tiles are absent or disabled
     const hasPhotorealEarth = body.name === 'Earth' && (this.photorealEarth || this.proceduralGround);
+    // Keep SurfaceTileLayer visibly drawn as a -80 m depth-biased satellite safety floor beneath
+    // Google 3D Tiles whenever on Earth (unless explicitly hidden by DeepTime or Procedural Everest).
+    const underlayFallbackVisible =
+      body.name === 'Earth' &&
+      this.photorealEarth &&
+      !this.proceduralGround &&
+      !this.hideGround;
     // A visible Google root tile does not imply local coverage. Continue refining the
     // imagery underneath it so failed, distant and still-coarse 3D branches have a fallback.
     if (imagery.provider) {
       const layer = this.ensureLayer(body, imagery);
-      layer.setUnderlay(hasPhotorealEarth);
+      layer.setUnderlay(hasPhotorealEarth, underlayFallbackVisible);
       layer.setDaylight(this.daylightFactor);
       layer.setOpacity(this.hideGround ? 0 : 1 - THREE.MathUtils.smoothstep(altitudeRadii, FADE_IN_TO, FADE_IN_FROM));
       if (body.atmosphereMesh) {
@@ -213,10 +225,17 @@ export class PlanetaryExplorer {
       if (this.groundLight) layer.setLighting(this.groundLight.sunTint, this.groundLight.ambient);
       else layer.setLighting([1, 1, 1], 0.07);
       if (altitudeRadii < STREAM_BELOW_ALTITUDE) {
-        // Update every frame close to the ground (surface view / low flight) or on body switch so foreground tiles never lag
-        const needUpdate = altitudeRadii < 0.05 || this.lastLayerBody !== body.name || this.frameCounter % 2 === 0;
+        // Update every frame close to the ground (surface view / low flight) or on body switch so foreground tiles never lag;
+        // throttle hidden warm-cache Earth underlay checks to every 4th frame when explicitly hidden.
+        const hiddenWarmUnderlay = hasPhotorealEarth && !underlayFallbackVisible;
+        const initialFill = !hiddenWarmUnderlay && layer.getStatus().drawn < 4;
+        const needUpdate =
+          this.lastLayerBody !== body.name ||
+          initialFill ||
+          (hiddenWarmUnderlay ? this.frameCounter % 4 === 0 : altitudeRadii < 0.05 || this.frameCounter % 2 === 0);
         if (needUpdate) {
           this.lastLayerBody = body.name;
+          camera.updateMatrixWorld();
           this.projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
           this.frustum.setFromProjectionMatrix(this.projView);
           const surface = body.surfaceMesh;
@@ -342,9 +361,35 @@ export class PlanetaryExplorer {
     if (!lm) return null;
     const body = this.getBody(lm.body);
     if (!body) return null;
-    const kmPerUnit = body.radiusKm / body.visualRadius;
     const targetLat = lm.vantageLat ?? lm.lat;
     const targetLon = lm.vantageLon ?? lm.lon;
+    if (lm.body === 'Earth' && lm.id !== 'earth-everest-procedural') {
+      // Only cancel in-flight downloads when jumping laterally to a different city/continent (> 80 km);
+      // preserve loaded NYC/city tiles during same-city vertical orbital descents (e.g. 55 km -> 1.77 km).
+      body.surfaceMesh.updateWorldMatrix(true, false);
+      const camLocal = body.surfaceMesh.worldToLocal(this.tmpV.copy(this.rig.camera.position));
+      const altKm = Math.max(0, camLocal.length() - 1) * body.radiusKm;
+      let lateralKm = Infinity;
+      if (altKm <= 4000) {
+        const cur = bodyLocalToLatLon('Earth', camLocal.x, camLocal.y, camLocal.z);
+        const lat1 = THREE.MathUtils.degToRad(cur.lat);
+        const lat2 = THREE.MathUtils.degToRad(targetLat);
+        const dLat = lat2 - lat1;
+        const dLon = THREE.MathUtils.degToRad(targetLon - cur.lon);
+        const a =
+          Math.sin(dLat * 0.5) ** 2 +
+          Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon * 0.5) ** 2;
+        lateralKm = 2 * body.radiusKm * Math.asin(Math.min(1, Math.sqrt(Math.max(0, a))));
+      }
+      if (lateralKm > 80) {
+        const photo = PhotorealEarth.current;
+        const burst = photo?.triggerTeleportPriorityBurst as
+          | ((durationMs?: number, opts?: { forceCancel?: boolean }) => void)
+          | undefined;
+        burst?.call(photo, 1200, { forceCancel: true });
+      }
+    }
+    const kmPerUnit = body.radiusKm / body.visualRadius;
     const dir = this.surfaceDirection(body, targetLat, targetLon);
     // Start fetching the ground heights there now: orbital landmarks warm coarse z=3 so Trek DEM doesn't starve imagery
     const warmZ = lm.viewAltitudeKm > 30 ? 3 : 6;

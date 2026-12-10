@@ -23,6 +23,15 @@ const SITE_URL = import.meta.env.BASE_URL;
 const FLY_URL = `${import.meta.env.BASE_URL}fly/`;
 const DAY_MS = 86_400_000;
 
+type PreloaderStreamableScene = SolarSystemScene & {
+  preloaderStreamingOnly?: boolean;
+};
+
+function setPreloaderStreamingOnly(sc: SolarSystemScene | null, active: boolean): void {
+  if (!sc) return;
+  (sc as PreloaderStreamableScene).preloaderStreamingOnly = active;
+}
+
 /**
  * Preserve the UTC calendar date of `anchorUtcMs` while keeping the sunlit UTC time-of-day from
  * `candidateUtcMs`. Prevents Earth landmark teleports/landings from advancing the simulation date
@@ -82,6 +91,11 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     let startedAt = 0;
     let quietSince = 0;
     let ready = false;
+    let warmingStarted = false;
+    let warmed = false;
+    let cancelled = false;
+    let warmRaf1 = 0;
+    let warmRaf2 = 0;
     let peakPending = 1;
     // The stream log: real events, as they happen (the observatory's stages, the aircraft, the
     // tiles of the start arriving)
@@ -96,11 +110,10 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     let aircraftSaid = false;
     let lastTiles = 0;
     let lastTileSay = 0;
-    const TOUR = ['cockpit', 'gopro', 'flyby'] as const;
-    let tourStep = -1;
-    let tourAt = 0;
-    let tourHome: (typeof TOUR)[number] | 'chase' = 'chase';
-    const id = window.setInterval(() => {
+    let id = 0;
+
+    const tick = (): void => {
+      if (cancelled || ready) return;
       const now = performance.now();
       const load = loadRef.current;
       const sc = sceneRef.current;
@@ -108,15 +121,18 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
         lastStage = load.stage;
         say(`observatory  ${Math.round(load.progress * 100)}%  ${load.stage}`);
       }
-      if (sc && !ready) {
-        // Keep full 60 Hz tile streaming & GPU upload pumping behind FlyPreloader so the entire
-        // city/country blanket loads completely before ENGAGE unlocks!
+      if (sc && !warmingStarted && !ready) {
+        // Keep full 60 Hz tile streaming & GPU upload pumping behind FlyPreloader while skipping
+        // heavy hidden post-processing passes via preloaderStreamingOnly. Keep compileGate in
+        // bounded 'hide' mode (never 'hold'/'off') so shaders compile incrementally without a cliff.
+        setPreloaderStreamingOnly(sc, true);
         sc.drawEvery = 1;
-        sc.compileGate = 'hold';
+        sc.compileGate = 'hide';
       }
       if (sc && !startedAt) {
         // Start streaming Google 3D Tiles & airframe glTF IMMEDIATELY on mount — never wait
         // for outer-planet/observatory warmUp before fetching the spawn city's 3D tiles!
+        // Keep the launch camera rock-steady on the hero city skyline (default launch view).
         const st = sc.startFlyPage();
         start = st?.name ?? '';
         ll = st ? { lat: st.lat, lon: st.lon } : null;
@@ -153,15 +169,9 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       else quietSince = 0;
       const settled = quietSince > 0 && now - quietSince > 700;
       const enoughTiles = Boolean(r.spawnTilesReady) || (r.tilesVisible >= targetDetailed * 2 && r.detailedTiles >= targetDetailed);
-      // Crisp launch readiness (normal connections finish in ~3-7s; 16s safety cap for slow links)
-      const timedOut = startedAt > 0 && now - startedAt > 16000;
-      // Hold the camera steady on the launch landmark while tiles stream in so the frustum NEVER thrashes!
-      if (sc && r.aircraft && r.jet && (enoughTiles || settled || (startedAt > 0 && now - startedAt > 14000)) && tourStep < TOUR.length && now - tourAt > 120) {
-        if (tourStep === -1) tourHome = sc.jet.view;
-        tourStep++;
-        tourAt = now;
-        sc.jet.view = tourStep < TOUR.length ? TOUR[tourStep] : tourHome;
-      }
+      // Crisp launch readiness (target 2.5-5s on normal connections; graceful 12s tile slow-network cap)
+      const timedOut = startedAt > 0 && now - startedAt > 12000;
+      const hardTimedOut = startedAt > 0 && now - startedAt > 15000;
       if (startedAt > 0 && now - lastTileSay > 700 && (r.tilesVisible !== lastTiles || r.tilesPending > 0)) {
         lastTileSay = now;
         const d = r.tilesVisible - lastTiles;
@@ -169,17 +179,32 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
         const srcTag = r.source === 'surface' ? 'earth surface tiles' : 'google 3d tiles';
         say(`${srcTag}  ${d >= 0 ? '+' : ''}${d} drawn · ${r.tilesVisible} visible · ${r.tilesPending} streaming`);
       }
-      const toured = tourStep >= TOUR.length;
-      const readyNow = load.done && r.jet && r.aircraft && ((toured && (enoughTiles || settled)) || timedOut);
-      if (readyNow && sc) {
-        // Pre-render with compileGate off right before unlocking ENGAGE so every loaded 3D tile
-        // shader & texture is 100% live on screen from frame 1 (zero pop-in or blank flash).
-        sc.compileGate = 'off';
+      // Wait for SolarSystemScene's incremental preloader shader warmup (jet & lens passes) to finish
+      // before flipping preloaderStreamingOnly off, with a 15s hard safety exit for slow devices.
+      const warmupDone = (r as { warmupDone?: boolean }).warmupDone ?? true;
+      const warmupReady = warmupDone || hardTimedOut;
+      const dataReady = load.done && r.jet && r.aircraft && warmupReady && (enoughTiles || settled || timedOut);
+      if (dataReady && sc && !warmingStarted) {
+        warmingStarted = true;
+        // Disable streaming-only mode before unlocking ENGAGE while keeping compileGate in 'hide'
+        // mode (never 'off', which would force synchronous compilation of all scene shaders in one
+        // blocking frame), then wait for 2 warm reveal frames.
+        setPreloaderStreamingOnly(sc, false);
+        sc.drawEvery = 1;
+        sc.compileGate = 'hide';
+        warmRaf1 = requestAnimationFrame(() => {
+          warmRaf1 = 0;
+          if (cancelled) return;
+          warmRaf2 = requestAnimationFrame(() => {
+            warmRaf2 = 0;
+            if (cancelled) return;
+            warmed = true;
+            tick();
+          });
+        });
       }
+      const readyNow = warmingStarted && warmed;
       ready = ready || readyNow;
-      if (ready && sc && tourStep >= 0 && tourStep < TOUR.length) {
-        sc.jet.view = tourHome;
-      }
       const progress = (load.done ? 0.4 : load.progress * 0.4) + (r.aircraft ? 0.12 : 0) + (r.jet ? 0.08 : 0) + 0.4 * (ready ? 1 : tilesFrac * 0.97);
       const items: PreflightItem[] = [
         { label: 'OBSERVATORY', detail: load.done ? 'textures · shaders ready' : `${Math.round(load.progress * 100)}% · ${load.stage}`, done: load.done },
@@ -190,8 +215,17 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       if (ready && log[log.length - 1]?.indexOf('cleared') === -1) say(`ready  ${r.tilesVisible} tiles · cleared for take-off`);
       setFly({ start, ll, items, progress, ready, log: [...log], tiles: ready ? 1 : tilesFrac });
       if (ready) window.clearInterval(id);
-    }, 120);
-    return () => window.clearInterval(id);
+    };
+
+    const bootTimer = window.setTimeout(tick, 0);
+    id = window.setInterval(tick, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(bootTimer);
+      window.clearInterval(id);
+      if (warmRaf1) cancelAnimationFrame(warmRaf1);
+      if (warmRaf2) cancelAnimationFrame(warmRaf2);
+    };
   }, [mode]);
 
   const handleEngage = useCallback(() => {
@@ -200,6 +234,7 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     chime('open');
     const sc = sceneRef.current;
     if (sc) {
+      setPreloaderStreamingOnly(sc, false);
       sc.jet.hold = false;
       sc.drawEvery = 1;
       // Live: anything new (the cockpit's parts the first time you look) waits a few frames for its
@@ -208,7 +243,14 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
     }
     setRevealed(true);
   }, []);
-  const handleFlyFinished = useCallback(() => setIntroFinished(true), []);
+  const handleFlyFinished = useCallback(() => {
+    const sc = sceneRef.current;
+    if (sc) {
+      setPreloaderStreamingOnly(sc, false);
+      sc.compileGate = 'hide';
+    }
+    setIntroFinished(true);
+  }, []);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -248,6 +290,14 @@ export const App: React.FC<{ mode?: 'site' | 'fly' }> = ({ mode = 'site' }) => {
       { mode },
     );
     sceneRef.current = scene;
+    if (mode === 'fly') {
+      // Enable streaming-only mode immediately on /fly/ mount so hidden post-processing is skipped
+      // while FlyPreloader covers the screen and 3D Tiles stream at full 60 Hz (`drawEvery = 1`).
+      // Use bounded 'hide' compileGate from frame 0 so shaders compile incrementally without blocking.
+      setPreloaderStreamingOnly(scene, true);
+      scene.drawEvery = 1;
+      scene.compileGate = 'hide';
+    }
     lastEarthClockMsRef.current = scene.clock.getUtcMs();
     (window as unknown as { __solarisScene?: SolarSystemScene }).__solarisScene = scene;
     // The jet reports every frame; React only needs to know when it takes off or lands

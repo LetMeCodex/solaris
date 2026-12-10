@@ -256,6 +256,7 @@ const vertexShader = /* glsl */ `
 const fragmentShader = /* glsl */ `
   uniform sampler2D map;
   uniform sampler2D uBaseMap;
+  uniform float uHasBaseMap;  // 1 when uBaseMap has decoded image pixels ready to sample
   uniform vec4 uUvRect;       // (u0, v0, uScale, vScale) for zero-ms parent-cropped texture fallback
   uniform float uFlipMapV;    // 1 when map is a non-flipped ImageBitmap (WebGL ignores UNPACK_FLIP_Y for ImageBitmap)
   uniform float uColorize;    // 1: luminance from the tile, hue from the global colour map
@@ -321,6 +322,16 @@ const fragmentShader = /* glsl */ `
       float valid = smoothstep(0.5, 0.96, tex.a) * smoothstep(0.008, 0.025, lum);
       col = mix(base, colorized, valid);
       outAlpha = uOpacity;
+    } else if (uHasBaseMap > 0.5) {
+      // Prevent giant flat solid grey/brown rectangles when a deep tile temporarily crops a tiny
+      // sub-texel slice of an ultra-coarse ancestor (e.g. z=15 or z=7 cropped from 256px z=0):
+      // smoothly blend the sharper global dayMap until regional satellite tiles arrive.
+      float minSpan = min(uUvRect.z, uUvRect.w);
+      if (minSpan < 0.03) {
+        vec3 baseCol = texture2D(uBaseMap, vec2((vGeoLonLat.x + 180.0) / 360.0, (vGeoLonLat.y + 90.0) / 180.0)).rgb;
+        float coarseBlend = 1.0 - smoothstep(0.003, 0.03, minSpan);
+        col = mix(col, baseCol, coarseBlend);
+      }
     }
 
     vec3 N = normalize(vWorldNormal);
@@ -377,6 +388,7 @@ const fragmentShader = /* glsl */ `
       float h = 1.0 - exp(-length(vViewPosition) * uHazeDensity);
       col = mix(col, uHazeColor, clamp(h, 0.0, 1.0));
     }
+    if (outAlpha < 0.02) discard;
     gl_FragColor = vec4(max(col, vec3(0.0)), outAlpha);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -436,6 +448,7 @@ export class SurfaceTileLayer {
     uSunTint: { value: new THREE.Vector3(1, 1, 1) },
     uColorize: { value: 0 },
     uBaseMap: { value: null as THREE.Texture | null },
+    uHasBaseMap: { value: 0 },
     uHazeColor: { value: new THREE.Color(0, 0, 0) },
     uHazeDensity: { value: 0 },
   };
@@ -475,18 +488,31 @@ export class SurfaceTileLayer {
     this.shared.uDaylight.value = typeof on === 'number' ? on : on ? 1 : 0;
   }
 
+  private underlayVisibleFallback = false;
+
   private syncGroupVisibility(): void {
     // On Earth when PhotorealEarth + ProceduralTerrain own the surface (underlay mode), hide
-    // SurfaceTileLayer meshes completely so un-hazed z=7 underlay strips never poke above the
-    // horizon past ProceduralTerrain's outer ring.
-    const hideEarthUnderlay = this.bodyName === 'Earth' && this.shared.uUnderlay.value > 0.5;
+    // SurfaceTileLayer meshes unless explicitly acting as an orbital or coarse-ancestor satellite
+    // fallback beneath streaming 3D tiles before ProceduralTerrain takes over at low altitude.
+    const hideEarthUnderlay =
+      this.bodyName === 'Earth' &&
+      this.shared.uUnderlay.value > 0.5 &&
+      !this.underlayVisibleFallback;
     this.group.visible = this.shared.uOpacity.value > 0.001 && !hideEarthUnderlay;
   }
 
-  /** Keep imagery below real photogrammetry (PhotorealEarth), pushing polygonOffset behind it. */
-  public setUnderlay(on: boolean): void {
+  /**
+   * Keep imagery below real photogrammetry (PhotorealEarth), pushing polygonOffset behind it.
+   * Pass `visibleFallback = true` when acting as an orbital or coarse-ancestor satellite fallback
+   * so gaps while 3D tiles stream in (or where Google lacks 3D) show inset satellite imagery with
+   * zero Z-fighting.
+   */
+  public setUnderlay(on: boolean, visibleFallback = false): void {
     const next = on ? 1 : 0;
-    if (this.shared.uUnderlay.value === next) {
+    const nextFallback = on && visibleFallback;
+    const underlayChanged = this.shared.uUnderlay.value !== next;
+    this.underlayVisibleFallback = nextFallback;
+    if (!underlayChanged) {
       this.syncGroupVisibility();
       return;
     }
@@ -503,9 +529,25 @@ export class SurfaceTileLayer {
     this.syncGroupVisibility();
   }
 
-  /** Global colour map used to tint greyscale sources (`colorize` providers). */
+  private hasReadyBaseMap(): boolean {
+    const tex = this.shared.uBaseMap.value;
+    if (!tex) return false;
+    const img = tex.image as
+      | { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number; complete?: boolean; data?: ArrayLike<number> | null }
+      | null
+      | undefined;
+    if (!img) return false;
+    if ('complete' in img && img.complete === false) return false;
+    if ('data' in img) return Boolean(img.data) && (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
+    const w = img.naturalWidth ?? img.width;
+    const h = img.naturalHeight ?? img.height;
+    return (w === undefined || w > 0) && (h === undefined || h > 0);
+  }
+
+  /** Global colour map used to tint greyscale sources (`colorize` providers) and smooth ultra-coarse crops. */
   public setBaseMap(tex: THREE.Texture | null): void {
     this.shared.uBaseMap.value = tex;
+    this.shared.uHasBaseMap.value = this.hasReadyBaseMap() ? 1 : 0;
     this.shared.uColorize.value = tex && this.activeProvider.colorize ? 1 : 0;
   }
 
@@ -590,6 +632,7 @@ export class SurfaceTileLayer {
     this.frame++;
     this.workFrameToken = this.frame;
     this.workBudgetUsedMs = 0;
+    this.shared.uHasBaseMap.value = this.hasReadyBaseMap() ? 1 : 0;
     const frameStart = performance.now();
 
     if (this.isDisabled()) {
@@ -608,6 +651,7 @@ export class SurfaceTileLayer {
     };
 
     const underlay = this.shared.uUnderlay.value > 0;
+    const earthVisibleUnderlay = underlay && this.bodyName === 'Earth' && this.underlayVisibleFallback;
     const selectMinLevel = effectiveMinLevel(this.activeProvider);
     const baseSelection =
       selectMinLevel !== this.activeProvider.minLevel
@@ -622,8 +666,12 @@ export class SurfaceTileLayer {
         : this.bodyName === 'Earth' && velMag > 7.5e-5
           ? 12
           : baseSelection.maxLevel;
+    // When acting as Earth's visible -80 m satellite safety floor beneath Google 3D Tiles,
+    // allow up to z=12 (~38 m/px crisp streets, parks, and coastlines across up to 36 tiles)
+    // so peripheral gaps and teleports stay crisp; hidden/non-Earth underlay remains capped at z<=7 / 24 tiles.
+    const underlayMaxZ = earthVisibleUnderlay ? Math.min(12, transitCap) : 7;
     const selectionProvider = underlay
-      ? { ...baseSelection, maxLevel: Math.max(baseSelection.minLevel, Math.min(7, baseSelection.maxLevel)) }
+      ? { ...baseSelection, maxLevel: Math.max(baseSelection.minLevel, Math.min(underlayMaxZ, baseSelection.maxLevel)) }
       : transitCap < baseSelection.maxLevel
         ? { ...baseSelection, maxLevel: Math.max(baseSelection.minLevel, transitCap) }
         : baseSelection;
@@ -632,7 +680,7 @@ export class SurfaceTileLayer {
       selectionProvider,
       effectiveCam,
       limits.maxPxPerTexel,
-      underlay ? Math.min(24, limits.maxTiles) : limits.maxTiles,
+      underlay ? Math.min(earthVisibleUnderlay ? 36 : 24, limits.maxTiles) : limits.maxTiles,
     );
     const visibleWanted: TileKey[] = [];
     const wantedIds = new Set<string>();
@@ -717,8 +765,10 @@ export class SurfaceTileLayer {
       const wantedAnchorLevels = new Set<number>();
       if (targetZ > selectMinLevel) {
         wantedAnchorLevels.add(selectMinLevel);
+        if (earthVisibleUnderlay && targetZ >= 6) wantedAnchorLevels.add(Math.max(selectMinLevel, 6));
         if (targetZ >= 6) wantedAnchorLevels.add(Math.max(selectMinLevel, Math.min(8, targetZ - 2)));
-        if (targetZ >= 12) wantedAnchorLevels.add(Math.max(selectMinLevel, targetZ - 3));
+        if (targetZ >= 11) wantedAnchorLevels.add(Math.max(selectMinLevel, 10));
+        if (targetZ >= 13) wantedAnchorLevels.add(Math.max(selectMinLevel, targetZ - 3));
         if (targetZ >= 15) wantedAnchorLevels.add(Math.max(selectMinLevel, targetZ - 1));
       }
       let ak: TileKey | null = sel.key;
@@ -812,6 +862,10 @@ export class SurfaceTileLayer {
       }
     }
 
+    let maxWantedZ = 0;
+    for (let i = 0; i < visibleWanted.length; i++) {
+      if (visibleWanted[i].z > maxWantedZ) maxWantedZ = visibleWanted[i].z;
+    }
     const drawIds = new Set<string>();
     for (const k of visibleWanted) {
       let drawable: TileEntry | undefined;
@@ -839,14 +893,25 @@ export class SurfaceTileLayer {
         }
       }
       if (drawable) {
+        // In low-altitude Earth underlay mode, skip drawing raw z < 5 geometry whose multi-km
+        // spherical chord sag drops beneath the -300 m base globe and creates sharp rectangular
+        // strip seams; z < 5 stays cached as texture anchors until z >= 5 satellite tiles arrive.
+        if (earthVisibleUnderlay && maxWantedZ >= 6 && drawable.key.z < 5) continue;
         drawIds.add(drawable.id);
         deepest = Math.max(deepest, drawable.key.z);
       }
     }
 
-    // Build / upgrade visible tile meshes within the <= 2.5 ms/frame work budget.
-    // If a newly ready leaf exceeds the budget this frame, keep its loaded ancestor visible until next frame.
+    // Build / upgrade visible tile meshes within the per-frame work budget.
+    // Grant extra initial-fill budget (6 ms vs 2.5 ms steady state) until >= 85% of visible tiles
+    // have meshes so post-spawn / teleport coverage fills rapidly with ZERO empty holes.
+    let existingMeshCount = 0;
+    for (const id of drawIds) {
+      if (this.tiles.get(id)?.mesh) existingMeshCount++;
+    }
+    const buildBudgetMs = existingMeshCount < drawIds.size * 0.85 ? 6.0 : FRAME_WORK_BUDGET_MS;
     let meshesBuiltThisFrame = 0;
+    let fallbackAncestorsBuilt = 0;
     for (const id of [...drawIds]) {
       const entry = this.tiles.get(id);
       if (!entry) continue;
@@ -879,17 +944,45 @@ export class SurfaceTileLayer {
       }
       if (!entry.mesh) {
         const elapsed = performance.now() - frameStart;
-        if (meshesBuiltThisFrame > 0 && elapsed >= FRAME_WORK_BUDGET_MS) {
-          // Defer new mesh build to next frame; keep nearest already-built ancestor drawn so ZERO holes appear
+        if (meshesBuiltThisFrame > 0 && elapsed >= buildBudgetMs) {
+          // Defer new leaf mesh build to next frame; keep nearest already-built ancestor drawn, or
+          // build ONE regional (z >= 6) covering ancestor mesh so 16-64 deferred leaves stay covered
+          // with ZERO empty holes (avoiding z < 6 whose multi-km chord sag drops below the globe).
           drawIds.delete(id);
+          let foundBuiltAncestor = false;
+          let fallbackCandidate: TileEntry | null = null;
           let pk = parentTile(entry.key);
           while (pk) {
             const pe = this.tiles.get(tileId(pk));
             if (pe?.mesh) {
               drawIds.add(pe.id);
+              foundBuiltAncestor = true;
               break;
             }
+            if (pe && !fallbackCandidate && pe.key.z >= 6) {
+              fallbackCandidate = pe;
+            }
             pk = parentTile(pk);
+          }
+          if (!foundBuiltAncestor && fallbackCandidate && fallbackAncestorsBuilt < 2) {
+            if (relief && !fallbackCandidate.heights) {
+              this.prepareRelief(fallbackCandidate);
+            }
+            const ancTex = this.resolveRenderTexture(fallbackCandidate);
+            if (ancTex) {
+              fallbackCandidate.mesh = this.createMesh(
+                fallbackCandidate,
+                ancTex.texture,
+                ancTex.uvRect,
+                ancTex.flipMapV,
+              );
+              fallbackCandidate.meshUsesParentCrop = ancTex.isParentCrop;
+              fallbackCandidate.cropSourceId = ancTex.sourceId;
+              fallbackCandidate.cropSourceZ = ancTex.sourceZ;
+              drawIds.add(fallbackCandidate.id);
+              fallbackAncestorsBuilt++;
+              meshesBuiltThisFrame++;
+            }
           }
           continue;
         }
@@ -900,6 +993,8 @@ export class SurfaceTileLayer {
           entry.cropSourceId = texInfo.sourceId;
           entry.cropSourceZ = texInfo.sourceZ;
           meshesBuiltThisFrame++;
+        } else {
+          drawIds.delete(id);
         }
       }
     }
@@ -1039,11 +1134,14 @@ export class SurfaceTileLayer {
     if (this.isDisabled()) return;
     const limits = TIER_LIMITS[perf.tier];
     const trekMax = this.elevation && !this.elevation.disabled ? 4 : 6;
-    const wmtsLimit = this.activeProvider.template.includes('trek.nasa.gov')
+    const earthVisibleUnderlay =
+      this.shared.uUnderlay.value > 0 && this.bodyName === 'Earth' && this.underlayVisibleFallback;
+    const baseWmts = this.activeProvider.template.includes('trek.nasa.gov')
       ? Math.min(limits.wmts, trekMax)
       : this.useTileCache
         ? Math.max(limits.wmts, 12)
         : limits.wmts;
+    const wmtsLimit = earthVisibleUnderlay ? Math.min(6, baseWmts) : baseWmts;
     const limit = this.activeProvider.kind === 'wms' ? limits.wms : wmtsLimit;
     while (this.inFlight < limit && this.queue.length > 0) {
       const entry = this.queue.shift()!;
@@ -1568,7 +1666,9 @@ export class SurfaceTileLayer {
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         ...this.shared,
-        uUnderlayInset: { value: 1.25 / Math.max(1, this.radiusKm) },
+        // 80 m radial inset in underlay mode sits cleanly below Google 3D Tiles (0 m) while remaining
+        // 220 m above Earth's -300 m base globe (previously 1.25 km buried underlay below the globe!).
+        uUnderlayInset: { value: 0.08 / Math.max(1, this.radiusKm) },
         uTileOrigin: { value: new THREE.Vector3(ox, oy, oz) },
         uTileEast: { value: eastC },
         uTileNorth: { value: northC },
