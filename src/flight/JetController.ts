@@ -780,7 +780,7 @@ export class JetController {
     // Preserve userChaseZoomScale (default 1.0) so chase framing auto-adapts to each airframe's real hull envelope
     this.shock.group.scale.setScalar(model.length / JET_LENGTH_M);
     if (!this.shadowRig) {
-      const half = model.length * 0.56;
+      const half = Math.max(model.length * 0.56, this.airframeId === 'b2' ? 28 : 12);
       const sc = this.sun.shadow.camera;
       sc.left = -half;
       sc.right = half;
@@ -791,7 +791,7 @@ export class JetController {
       sc.updateProjectionMatrix();
     }
     if (anchors.cockpit) this.controls = new CockpitControls(model, anchors.cockpit);
-    if (model.hud) {
+    if (model.hud && this.airframeId !== 'b2') {
       this.hudGlass = new HudGlass(model.hud.centre, model.eye, model.hud.widthM);
       model.root.add(this.hudGlass.mesh);
     }
@@ -3639,6 +3639,9 @@ export class JetController {
     this.model.setSkinCameraWorld(this.overlayCamera.getWorldPosition(this.v1));
     this.model.setWorldTint(col);
     this.model.setMythGroundMode(f.onGround);
+    if (this.airframeId === 'b2') {
+      this.model.syncB2Telemetry(this.telemetry);
+    }
     this.model.update(timeSec, this.throttle, boost, 1 - Math.min(1, density * 8), {
       dt,
       surfaces: f.surfaces,

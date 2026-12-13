@@ -6,7 +6,7 @@
 
 import { G0, P_SEA_EARTH, T_SEA_EARTH } from './PlanetaryPhysics';
 
-export type AirframeSpecId = 'gripen' | 'su30' | 'kestrel';
+export type AirframeSpecId = 'gripen' | 'su30' | 'b2' | 'kestrel';
 
 export type EngineSpeedTier = 'jet' | 'hypersonic' | 'scramjet';
 
@@ -218,10 +218,52 @@ export const AIRFRAME_SPECS: Record<AirframeSpecId, AirframeSpec> = {
     designMachMax: 2.40,
     qLimitPa: 85000,
   },
+  b2: {
+    id: 'b2',
+    displayName: 'B-2 Spirit · Nocturne R9',
+    enginesDescription: '4x GE F118-GE-100 Stealth Turbofans',
+    emptyMassKg: 71700,
+    maxFuelKg: 75750,
+    initialFuelKg: 48000,
+    wingAreaM2: 478.0,
+    spanM: 52.42,
+    macM: 11.4,
+    effAspectRatio: 5.75,
+    sweepDeg: 33,
+    thicknessRatio: 0.085,
+    dryThrustN: 420000,
+    wetThrustN: 680000,
+    tsfcDryKgPerNs: 1.78e-5,
+    tsfcWetKgPerNs: 3.65e-5,
+    idleFlowKgPerS: 0.55,
+    throttleRecoveryTempRatio: 1.06,
+    gLimitPos: 4.8,
+    gLimitNeg: -2.0,
+    highGLimit: 6.5,
+    hasCanards: false,
+    hasTvc: false,
+    tvcArmM: 0,
+    tvcMaxDeg: 0,
+    tvcCantDeg: 0,
+    inertia: [420000, 380000, 760000, 8500],
+    aero: {
+      cl0: 0.11,
+      kvVortex: 2.35,
+      cd0Clean: 0.0115,
+      oswaldE: 0.86,
+      alphaStallPosDeg: 22,
+      alphaStallNegDeg: -14,
+      clMaxClean: 1.48,
+      clMaxFlaps: 1.88,
+    },
+    designVneMps: 365,
+    designMachMax: 1.05,
+    qLimitPa: 54000,
+  },
 };
 
 export function resolveAirframeSpecId(id?: string | null): AirframeSpecId {
-  if (id === 'gripen' || id === 'su30' || id === 'kestrel') return id;
+  if (id === 'gripen' || id === 'su30' || id === 'b2' || id === 'kestrel') return id;
   return 'kestrel';
 }
 

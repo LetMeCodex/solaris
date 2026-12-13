@@ -85,6 +85,16 @@ const ARCH_CALIBRATIONS: Record<JetAirframeId, ArchCalibration> = {
     fixtureScale: 0.88,
     tiltX: -0.09,
   },
+  // B-2 Spirit (uses its own native 3D GLB windscreen & flightdeck; entry satisfies exhaustive type)
+  b2: {
+    center: [-0.56, 1.62, -5.42],
+    rx: 0.42,
+    ry: 0.28,
+    tubeW: 0.028,
+    tubeD: 0.036,
+    fixtureScale: 0.92,
+    tiltX: -0.09,
+  },
   // SX-1 Kestrel fallback
   kestrel: {
     center: [0, 0.92, -4.78],

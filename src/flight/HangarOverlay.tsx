@@ -9,6 +9,7 @@ import {
   type CanopyTintId,
   type JetSkinId,
 } from './JetSkins';
+import type { AirframeId } from './JetModel';
 import {
   HANGAR_WORLDS,
   type HangarCameraPreset,
@@ -23,7 +24,7 @@ export interface HangarOverlayProps {
   onExit: () => void;
   onDeploy: () => void;
   onSelectWorld: (world: string) => void;
-  onSelectAirframe: (airframe: 'su30' | 'gripen') => void;
+  onSelectAirframe: (airframe: AirframeId) => void;
   onSelectSkin: (skin: JetSkinId) => void;
   onSelectCanopyTint: (tint: CanopyTintId) => void;
   onSelectSmoke: (smoke: AirshowSmokeId) => void;
@@ -57,9 +58,10 @@ const CAMERA_PRESETS: ReadonlyArray<{ id: HangarCameraPreset; label: string; tit
   { id: 'orbit', label: 'ORBIT', title: 'Slow continuous showcase orbit' },
 ];
 
-const AIRFRAME_OPTIONS: ReadonlyArray<{ id: 'su30' | 'gripen'; name: string; meta: string }> = [
+const AIRFRAME_OPTIONS: ReadonlyArray<{ id: AirframeId; name: string; meta: string }> = [
   { id: 'su30', name: 'Su-30MKI', meta: 'Twin AL-31FP · 3D TVC' },
   { id: 'gripen', name: 'JAS 39C Gripen', meta: 'Volvo RM12 · Canard-Delta' },
+  { id: 'b2', name: 'B-2 Spirit', meta: 'Nocturne R9 · 52m Stealth Wing' },
 ];
 
 const CANOPY_SWATCH: Readonly<Record<CanopyTintId, string>> = {
@@ -208,14 +210,25 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
   const activeSkin = JET_SKIN_BY_ID[state.skin] ?? JET_SKINS[0];
   const skinAccentHex = `#${activeSkin.accentHex.toString(16).padStart(6, '0')}`;
 
-  const airframePrefix = state.airframe === 'su30' ? 'SU-30MKI' : 'JAS 39C';
-  const spotlightTitle = activeSkin.id === 'stock' ? `${airframePrefix} Stock` : activeSkin.name;
+  const airframePrefix = state.airframe === 'su30' ? 'SU-30MKI' : state.airframe === 'b2' ? 'B-2 SPIRIT' : 'JAS 39C';
+  const spotlightTitle =
+    state.airframe === 'b2' && activeSkin.id === 'flame_phantom'
+      ? 'B-2 Spirit · Nocturne R9 Gold'
+      : activeSkin.id === 'stock'
+        ? `${airframePrefix} Stock`
+        : activeSkin.name;
   const spotlightBadge =
-    (activeSkin.id === 'flame_phantom' || activeSkin.id === 'myth_sovereign') && state.airframe === 'gripen'
-      ? activeSkin.id === 'myth_sovereign'
-        ? 'MYTH × MACHINE · JAS 39C'
-        : 'LIVING 3D SKIN · JAS 39C'
-      : activeSkin.badge;
+    state.airframe === 'b2'
+      ? activeSkin.id === 'stock'
+        ? 'STEALTH OBSIDIAN · 0328'
+        : activeSkin.id === 'myth_sovereign'
+          ? 'NOCTURNE R9 × MYTH'
+          : 'NOCTURNE R9 · GOLD FILIGREE'
+      : (activeSkin.id === 'flame_phantom' || activeSkin.id === 'myth_sovereign') && state.airframe === 'gripen'
+        ? activeSkin.id === 'myth_sovereign'
+          ? 'MYTH × MACHINE · JAS 39C'
+          : 'LIVING 3D SKIN · JAS 39C'
+        : activeSkin.badge;
 
   const afterburnerNorm = Math.max(0, Math.min(1, state.afterburner));
   const afterburnerPct = Math.round(afterburnerNorm * 100);
@@ -495,7 +508,9 @@ export const HangarOverlay: React.FC<HangarOverlayProps> = ({
         <div className="hangar-section">
           <div className="hangar-section-head">
             <span>AIRFRAME</span>
-            <span className="hangar-section-meta">{state.airframe === 'su30' ? 'FLANKER' : 'GRIPEN'}</span>
+            <span className="hangar-section-meta">
+              {state.airframe === 'su30' ? 'FLANKER' : state.airframe === 'b2' ? 'SPIRIT' : 'GRIPEN'}
+            </span>
           </div>
           <div className="hangar-stack">
             {AIRFRAME_OPTIONS.map((af) => {

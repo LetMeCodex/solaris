@@ -9,7 +9,8 @@ import {
   defaultAirframeEnvelope,
   type AirframeEnvelope,
 } from './ChaseFraming';
-import { createJetSurfaceState, type JetAirframeId, type JetSurfaceState } from './JetTelemetry';
+import { createJetSurfaceState, type JetAirframeId, type JetSurfaceState, type JetTelemetry } from './JetTelemetry';
+import { NocturneB2Controller } from './NocturneB2Module';
 import {
   JET_SKIN_BY_ID,
   chosenCanopyTint,
@@ -584,6 +585,8 @@ export interface AirframeAnchors {
   hudWidthM: number;
   /** Where the moving stick and throttle are, and room on the console for added controls. */
   cockpit?: CockpitLayout;
+  /** Hide fighter-style central HUD combiner glass when airframe uses native full-glass flight deck (e.g. B-2). */
+  noHudGlass?: boolean;
   /** Airframe archetype identifier driving articulated surface & vapor geometry. */
   airframeId?: JetAirframeId;
   /** Optional bounding box in jet-local metres; any stray exported GLB triangle extending outside is pruned. */
@@ -784,17 +787,64 @@ export const GRIPEN_ANCHORS: AirframeAnchors = {
   },
 };
 
+/**
+ * Solaris 0328 · Nocturne R9 — Northrop Grumman B-2 Spirit Flying-Wing Stealth Bomber.
+ * Full 52.42 m span, animated gold filigree bevel-foil inlay, 4 native animation clips
+ * (GearDeploy, SurfaceSweep, WheelRoll, NoseSteer), and live 16-surface 2-seat flight deck.
+ */
+export const B2_URL = 'models/b2_spirit.glb';
+export const B2_ANCHORS: AirframeAnchors = {
+  name: 'B-2 SPIRIT',
+  credit: {
+    title: 'Solaris 0328 · Nocturne R9 (B-2 Spirit)',
+    author: 'Solaris Atelier',
+    url: 'https://solarises.vercel.app',
+  },
+  noseAlongPositiveZ: true,
+  lengthM: 21.04,
+  // Left pilot seat in rotated jet frame (nose -Z, right +X, up +Y): calibrated to clear overhead console & frame windscreen + all 16 live CRTs
+  eye: new THREE.Vector3(-0.56, 1.54, -5.06),
+  // Recessed twin stealth dorsal exhaust troughs
+  nozzles: [new THREE.Vector3(-3.85, 0.62, 5.65), new THREE.Vector3(3.85, 0.62, 5.65)],
+  nozzleRadiusM: 0.45,
+  wingtips: [new THREE.Vector3(-26.21, 0.0, 7.74), new THREE.Vector3(26.21, 0.0, 7.74)],
+  finTips: [new THREE.Vector3(-22.75, 0.4, 10.42), new THREE.Vector3(22.75, 0.4, 10.42)],
+  tailLight: new THREE.Vector3(0, 0.35, 10.52),
+  hasInterior: true,
+  noHudGlass: true,
+  // Over-shoulder wide-angle flightdeck GoPro capturing both seats, 16 glowing displays & panoramic stealth windscreen
+  goproMount: new THREE.Vector3(-0.26, 1.56, -4.22),
+  canopyMaterial: 'Canopy • smoked glazing',
+  hudCentre: new THREE.Vector3(-0.56, 1.66, -5.68),
+  hudWidthM: 0,
+  airframeId: 'b2',
+  strakeVortex: [new THREE.Vector3(-8.4, 0.35, -3.2), new THREE.Vector3(8.4, 0.35, -3.2)],
+  wheelAnchors: {
+    nose: new THREE.Vector3(0, -3.04, -6.23),
+    mainL: new THREE.Vector3(-4.27, -3.04, 0.55),
+    mainR: new THREE.Vector3(4.27, -3.04, 0.55),
+    bayY: -0.95,
+    noseBayY: -0.95,
+    mainBayY: -0.95,
+    mainMountX: 4.27,
+    mainMountZ: 0.55,
+    noseDual: true,
+    mainDual: true,
+  },
+};
+
 /** The airframes there are to fly, and the one chosen (a setting kept in the browser). */
 export const AIRFRAMES = {
   gripen: { url: GRIPEN_URL, anchors: GRIPEN_ANCHORS },
   su30: { url: SU30_URL, anchors: SU30_ANCHORS },
+  b2: { url: B2_URL, anchors: B2_ANCHORS },
 } as const;
 export type AirframeId = keyof typeof AIRFRAMES;
 export const AIRFRAME_KEY = 'solaris.jet';
 export function chosenAirframe(): AirframeId {
   try {
     const v = globalThis.localStorage?.getItem(AIRFRAME_KEY);
-    return v === 'su30' || v === 'gripen' ? v : 'gripen';
+    return v === 'su30' || v === 'gripen' || v === 'b2' ? v : 'gripen';
   } catch {
     return 'gripen';
   }
@@ -1120,6 +1170,7 @@ export class JetModel {
   private readonly mythStrikePoint = new THREE.Vector3();
   private mythStrikeAge = 99;
   private mythSuppressNextShockwave = false;
+  private nocturneB2: NocturneB2Controller | null = null;
   private disposed = false;
   private airframeDisposables: Array<{ dispose(): void }> = [];
   private loadToken = 0;
@@ -1196,6 +1247,7 @@ export class JetModel {
     this.skinU.uSkinMode.value = spec.shaderMode;
     this.applySkinMaterialProps();
     this.syncSkinFXPalette();
+    this.nocturneB2?.setSkin(skinId);
     if (spec.shaderMode !== prevMode && spec.shaderMode > 0) {
       this.triggerSkinPulse();
     }
@@ -1296,10 +1348,11 @@ export class JetModel {
       this.mythStrikePoint.copy(this.skinU.uSkinPulseOrigin.value);
       this.mythStrikeAge = 0;
     } else {
-      const zNose = this.airframeId === 'gripen' ? -5.6 : this.airframeId === 'su30' ? -9.8 : -7.5;
+      const zNose = this.airframeId === 'gripen' ? -5.6 : this.airframeId === 'su30' ? -9.8 : this.airframeId === 'b2' ? -4.0 : -7.5;
       this.skinU.uSkinPulseOrigin.value.set(0, 0.2, zNose);
     }
     this.skinU.uSkinPulseAge.value = 0;
+    this.nocturneB2?.pulse(pos ? this.skinU.uSkinPulseOrigin.value : undefined);
     if (this.skinId === 'myth_sovereign') {
       this.skinU.uMythCharge.value = Math.min(1.0, this.skinU.uMythCharge.value + 0.34);
       if (!this.mythSuppressNextShockwave) {
@@ -1316,6 +1369,12 @@ export class JetModel {
     this.canopyTint = tint;
     this.skinU.uCanopyMode.value = tint === 'gold' ? 2 : tint === 'smoked' ? 1 : 0;
     this.applyCanopyMaterialProps();
+    this.nocturneB2?.setCanopyTint(tint);
+  }
+
+  /** Feed live Solaris telemetry into the B-2 Spirit's native 16-surface 3D flight deck. */
+  public syncB2Telemetry(telemetry: JetTelemetry): void {
+    this.nocturneB2?.syncTelemetry(telemetry);
   }
 
   public getCanopyTint(): CanopyTintId {
@@ -1993,6 +2052,7 @@ float gMicroScratch(vec2 uv) {
   public setInsideView(on: boolean, blendWeight = on ? 1 : 0): void {
     if (on) this.clipU.uRootInv.value.copy(this.root.matrixWorld).invert();
     this.glassInsideBlend.value = THREE.MathUtils.clamp(blendWeight, 0, 1);
+    this.nocturneB2?.setInsideView(on, blendWeight);
     if (on === this.insideOn) return;
     this.insideOn = on;
     this.skinU.uSkinInside.value = on ? 1 : 0;
@@ -3865,6 +3925,10 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
 
   /** Clear any previously loaded GLB airframe and free its WebGL buffers/materials/textures. */
   public clearLoadedAirframe(): void {
+    if (this.nocturneB2) {
+      this.nocturneB2.dispose();
+      this.nocturneB2 = null;
+    }
     if (this.airframe) {
       this.airframe.removeFromParent();
       this.airframe = null;
@@ -3940,8 +4004,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     if (anchors.noseAlongPositiveX) model.rotation.y = Math.PI / 2;
     if (anchors.modelScale) model.scale.setScalar(anchors.modelScale);
     const airframeId = anchors.airframeId ?? (anchors.nozzles.length === 1 ? 'gripen' : 'su30');
+    const isB2 = airframeId === 'b2';
     const hidden = anchors.hideMaterials ?? [];
-    const hullPrefixes = airframeId === 'gripen' ? ['saab_jas39a_aircraft_normal_detail'] : ['0c5b', '1718', 'a04b'];
+    const hullPrefixes = isB2 ? [] : airframeId === 'gripen' ? ['saab_jas39a_aircraft_normal_detail'] : ['0c5b', '1718', 'a04b'];
     const upgradedMats = new Map<THREE.Material, THREE.MeshPhysicalMaterial>();
 
     // Group all insideClip boxes per material so multi-box clipping never drops subsequent boxes
@@ -3966,7 +4031,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
       const nextMats = rawMats.map((orig) => {
         const nm = orig?.name ?? '';
         const isHull = hullPrefixes.some((p) => nm.startsWith(p));
-        const isCanopy = nm.startsWith(anchors.canopyMaterial);
+        const isCanopy = !isB2 && nm.startsWith(anchors.canopyMaterial);
         if (!isHull && !isCanopy) return orig;
         let up = upgradedMats.get(orig);
         if (!up) {
@@ -4046,7 +4111,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
           }
           this.patchHullSkinMaterial(sm as THREE.MeshPhysicalMaterial, sm.name.startsWith('a04b'));
         }
-        if (sm.name.startsWith(anchors.canopyMaterial)) {
+        if (!isB2 && sm.name.startsWith(anchors.canopyMaterial)) {
           this.patchCanopyMaterial(sm as THREE.MeshPhysicalMaterial);
         }
 
@@ -4078,7 +4143,7 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.body.visible = false;
     this.root.visible = true;
     this.airframeId = airframeId;
-    this.skinU.uAirframeType.value = airframeId === 'gripen' ? 1 : airframeId === 'kestrel' ? 2 : 0;
+    this.skinU.uAirframeType.value = airframeId === 'gripen' ? 1 : airframeId === 'kestrel' ? 2 : airframeId === 'b2' ? 3 : 0;
     this.hasInterior = anchors.hasInterior;
     this.length = anchors.lengthM;
     this.plumeScale = anchors.nozzleRadiusM / 0.36;
@@ -4104,8 +4169,14 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.navLights[2]?.position.copy(anchors.tailLight);
     anchors.finTips.forEach((p, i) => this.strobes[i]?.position.copy(p));
     this.goproMount.copy(anchors.goproMount);
-    this.hud = { centre: anchors.hudCentre.clone(), widthM: anchors.hudWidthM };
-    this.buildCrew();
+    this.hud = anchors.noHudGlass || anchors.hudWidthM <= 0
+      ? null
+      : { centre: anchors.hudCentre.clone(), widthM: anchors.hudWidthM };
+    if (isB2) {
+      this.nocturneB2 = new NocturneB2Controller(model, gltf.animations ?? []);
+    } else {
+      this.buildCrew();
+    }
     this.setupLoadedRig(model, anchors);
     this.repositionSkinFX();
     this.setSkin(this.skinId);
@@ -4120,6 +4191,11 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
    * light sprites, decorative FX, and retracted gear (gear anchors are supplied separately when `gearDown`).
    */
   private rebuildSolidEnvelope(anchors?: AirframeAnchors): void {
+    if (this.airframeId === 'b2') {
+      // Exact measured solid B-2 Spirit flying-wing envelope (excludes deployed 10-wheel bogies & cabin interior)
+      this.cachedEnvelope = defaultAirframeEnvelope('b2', this.length);
+      return;
+    }
     this.root.updateMatrixWorld(true);
     const invRoot = this.skinTmpM.copy(this.root.matrixWorld).invert();
     const box = new THREE.Box3();
@@ -4197,8 +4273,9 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
             const y = tmpV.y;
             const z = tmpV.z;
             if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
-            // Guard against stray unpruned export outliers far beyond plausible airframe extents
-            if (Math.abs(x) > lenHint * 1.2 || Math.abs(y) > lenHint * 0.8 || Math.abs(z) > lenHint * 1.2) continue;
+            // Guard against stray unpruned export outliers far beyond plausible airframe extents (supports 52.4 m B-2 span)
+            const maxSpanGuard = Math.max(lenHint * 1.6, 32);
+            if (Math.abs(x) > maxSpanGuard || Math.abs(y) > lenHint * 0.8 || Math.abs(z) > lenHint * 1.2) continue;
 
             box.expandByPoint(tmpV);
             hasVerts = true;
@@ -5942,6 +6019,25 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     this.loadedExtras.clear();
     const rig = this.createEmptyRig();
     const id = this.airframeId;
+    if (id === 'b2') {
+      // B-2 Spirit uses recessed dorsal stealth exhaust troughs (no protruding fighter AB cones)
+      // and its own native animated 10-wheel gear & split drag-rudders/elevons inside b2_spirit.glb.
+      for (let i = 0; i < this.tvcAnchors.length; i++) {
+        this.tvcAnchors[i].visible = false;
+        if (this.plumes[i]) this.plumes[i].visible = false;
+        if (this.nozzleFaces[i]) this.nozzleFaces[i].visible = false;
+      }
+      rig.vaporMat = this.buildWingVapor(this.loadedExtras, [
+        new THREE.Vector3(3.2, 0.52, -7.8),
+        new THREE.Vector3(24.5, 0.16, 6.6),
+        new THREE.Vector3(22.2, 0.14, 9.8),
+        new THREE.Vector3(5.8, 0.42, 7.6),
+      ]);
+      this.baseWingtips[0].copy(this.wingtips[0]);
+      this.baseWingtips[1].copy(this.wingtips[1]);
+      this.rig = rig;
+      return;
+    }
     const single = anchors.nozzles.length === 1;
 
     // Position TVC anchors & move plumes/faces cleanly under them so exhaust gimbal tracks nozzles
@@ -7450,6 +7546,14 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
         q[1].scale.setScalar(1.50);
         q[2].position.set(0, 1.45, 1.2);
         q[2].scale.setScalar(1.60);
+      } else if (this.airframeId === 'b2') {
+        q[0].position.set(-18.5, 0.35, 5.2);
+        q[0].scale.setScalar(2.4);
+        q[1].position.set(18.5, 0.35, 5.2);
+        q[1].scale.setScalar(2.4);
+        q[2].position.set(0, 3.15, 0.6);
+        q[2].scale.setScalar(2.85);
+        q[2].rotation.set(0, 0, 0);
       } else {
         // Su-30MKI: sleek restrained floating dorsal Roaring Lion / Storm-Rune halo above twin tails (zero bulky wingtip circles!)
         q[0].position.set(-7.15, 0.16, 2.55);
@@ -7857,6 +7961,21 @@ if (uCanopyMode > 1.5 && fpExtTint > 0.01) {
     }
 
     this.applyRigAnimation(dt, timeSec, visual);
+    if (this.nocturneB2) {
+      this.nocturneB2.update({
+        dt,
+        timeSec,
+        throttle,
+        boost: abBoost,
+        darkness: visual?.ambientDarkness ?? 0,
+        gear: this.rig.smooth.gear,
+        cmdRoll: visual?.surfaces?.cmdRoll ?? 0,
+        cmdPitch: visual?.surfaces?.cmdPitch ?? 0,
+        cmdYaw: visual?.surfaces?.cmdYaw ?? 0,
+        onGround: visual?.onGround ?? false,
+        groundSpeedMs: visual?.groundSpeedMs ?? 0,
+      });
+    }
 
     // Anti-collision strobes active in flight (suppressed cleanly in parked Hangar bay; compact nav pinpoints stay refined)
     const ph = timeSec % 1.4;

@@ -58,7 +58,7 @@ export interface JetSkinSpec {
   coreHex: number;
   /** CSS gradient swatch shown in the Hangar customization dock. */
   swatchCss: string;
-  airframes: ReadonlyArray<'su30' | 'gripen' | 'kestrel'>;
+  airframes: ReadonlyArray<'su30' | 'gripen' | 'b2' | 'kestrel'>;
   /** Physically-based micro-surface, clearcoat, iridescence & crevice calibration for this livery. */
   pbr: JetSkinPbrProfile;
 }
@@ -80,7 +80,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     accentHex: 0xff6218,
     coreHex: 0xffcf54,
     swatchCss: 'linear-gradient(125deg, #f0efeb 0%, #ef4618 42%, #ffcb52 58%, #07080b 74%, #12141a 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.88,
       clearcoatRoughness: 0.10,
@@ -108,7 +108,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     accentHex: 0x26c6ff,
     coreHex: 0x9cf7ff,
     swatchCss: 'linear-gradient(125deg, #e8eef4 0%, #2b64ff 42%, #47f0ff 56%, #060a14 74%, #0f1628 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.90,
       clearcoatRoughness: 0.09,
@@ -136,7 +136,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     accentHex: 0xd946ef,
     coreHex: 0xffc6f6,
     swatchCss: 'linear-gradient(125deg, #efeaf5 0%, #b829d6 42%, #ff99d8 58%, #080512 74%, #160c26 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.92,
       clearcoatRoughness: 0.09,
@@ -164,7 +164,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     accentHex: 0x2df5a8,
     coreHex: 0xffe488,
     swatchCss: 'linear-gradient(125deg, #eaece9 0%, #10b981 42%, #f4d36e 58%, #061010 74%, #0d2022 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.90,
       clearcoatRoughness: 0.10,
@@ -193,7 +193,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     coreHex: 0xf3e8ff,
     swatchCss:
       'linear-gradient(125deg, #ebe6dc 0%, #cfc7ba 34%, #9333ea 56%, #f3e8ff 68%, #090612 85%, #160c28 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.90,
       clearcoatRoughness: 0.10,
@@ -221,7 +221,7 @@ export const JET_SKINS: ReadonlyArray<JetSkinSpec> = [
     accentHex: 0x8ea4be,
     coreHex: 0xe6edf5,
     swatchCss: 'linear-gradient(135deg, #748091 0%, #4b5563 52%, #2b323d 100%)',
-    airframes: ['su30', 'gripen', 'kestrel'],
+    airframes: ['su30', 'gripen', 'b2', 'kestrel'],
     pbr: {
       clearcoat: 0.52,
       clearcoatRoughness: 0.18,

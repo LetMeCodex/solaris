@@ -1016,7 +1016,9 @@ export class MfdDisplays {
     const tvcTxt =
       af === 'gripen'
         ? 'NO TVC · CANARD-DELTA'
-        : `TVC P:${Math.round(THREE.MathUtils.radToDeg(s.tvcPitchLeftRad))}° Y:${Math.round(THREE.MathUtils.radToDeg(s.tvcYawLeftRad))}°`;
+        : af === 'b2'
+          ? '4x F118 · FLYING WING'
+          : `TVC P:${Math.round(THREE.MathUtils.radToDeg(s.tvcPitchLeftRad))}° Y:${Math.round(THREE.MathUtils.radToDeg(s.tvcYawLeftRad))}°`;
     c.fillText(tvcTxt, box.x + box.w * 0.5, box.y + box.h - 4);
   }
 

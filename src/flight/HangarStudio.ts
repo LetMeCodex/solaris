@@ -8,10 +8,12 @@ import { assetUrl } from '../utils/assetUrl';
 import {
   AIRFRAMES,
   AIRFRAME_KEY,
+  B2_ANCHORS,
   GRIPEN_ANCHORS,
   SU30_ANCHORS,
   JetModel,
   type AirframeAnchors,
+  type AirframeId,
   type JetVisualState,
 } from './JetModel';
 import {
@@ -65,7 +67,7 @@ export const HANGAR_WORLDS: ReadonlyArray<HangarWorldSpec> = [
 export interface HangarState {
   active: boolean;
   world: string;
-  airframe: 'su30' | 'gripen';
+  airframe: AirframeId;
   skin: JetSkinId;
   canopyTint: CanopyTintId;
   smoke: AirshowSmokeId;
@@ -334,10 +336,10 @@ function computeWorldMood(worldId: string): WorldMood {
   };
 }
 
-function initialHangarAirframe(): 'su30' | 'gripen' {
+function initialHangarAirframe(): AirframeId {
   try {
     const v = globalThis.localStorage?.getItem(AIRFRAME_KEY);
-    if (v === 'gripen' || v === 'su30') return v;
+    if (v === 'gripen' || v === 'su30' || v === 'b2') return v;
   } catch {
     /* ignore storage error */
   }
@@ -357,7 +359,7 @@ export function resolveHangarWorld(name?: string | null): string {
  */
 export class HangarStudio {
   public readonly scene = new THREE.Scene();
-  public readonly camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 200);
+  public readonly camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.1, 320);
 
   private state: HangarState = {
     active: false,
@@ -380,9 +382,10 @@ export class HangarStudio {
 
   // Aircraft & ground rigs
   private jetMount = new THREE.Group();
+  private hangarBayGroup = new THREE.Group();
   private chockRigGroup = new THREE.Group();
-  private modelCache: Partial<Record<'su30' | 'gripen', JetModel>> = {};
-  private enhancerCache: Partial<Record<'su30' | 'gripen', JetMaterialEnhancer>> = {};
+  private modelCache: Partial<Record<AirframeId, JetModel>> = {};
+  private enhancerCache: Partial<Record<AirframeId, JetMaterialEnhancer>> = {};
   private activeModel: JetModel | null = null;
   private activeEnhancer: JetMaterialEnhancer | null = null;
   private loadToken = 0;
@@ -615,8 +618,8 @@ export class HangarStudio {
     this.emit();
   }
 
-  public setAirframe(airframe: 'su30' | 'gripen'): void {
-    if (airframe !== 'su30' && airframe !== 'gripen') return;
+  public setAirframe(airframe: AirframeId): void {
+    if (airframe !== 'su30' && airframe !== 'gripen' && airframe !== 'b2') return;
     if (this.state.airframe === airframe && this.activeModel) return;
     this.state.airframe = airframe;
     try {
@@ -839,7 +842,8 @@ export class HangarStudio {
     const keyY = isHero ? 13.8 : 18.2;
     const keyZ = isHero ? -6.8 : -4.8;
     this.keyDirScratch.set(keyX, keyY, keyZ).normalize();
-    this.focusOriginScratch.set(0, this.state.airframe === 'su30' ? 1.8 : 1.4, -0.5);
+    const isB2 = this.state.airframe === 'b2';
+    this.focusOriginScratch.set(0, isB2 ? 2.4 : this.state.airframe === 'su30' ? 1.8 : 1.4, -0.5);
     this.shadowRig.update(this.camera, this.keyDirScratch, this.focusOriginScratch);
 
     for (let i = 0; i < this.softboxMats.length; i++) {
@@ -963,17 +967,18 @@ export class HangarStudio {
         this.wasMythLighting = false;
       }
     }
+    const isB2Air = this.state.airframe === 'b2';
     const abPosZ = isMyth && ab <= 0.02
-      ? (this.state.airframe === 'su30' ? 1.6 : 0.8)
-      : (this.state.airframe === 'su30' ? 8.2 : 6.4);
-    this.abGlowLight.position.set(0, isMyth && ab <= 0.02 ? 0.55 : (this.state.airframe === 'su30' ? 1.7 : 1.4), abPosZ);
+      ? (isB2Air ? 2.2 : this.state.airframe === 'su30' ? 1.6 : 0.8)
+      : (isB2Air ? 8.0 : this.state.airframe === 'su30' ? 8.2 : 6.4);
+    this.abGlowLight.position.set(0, isMyth && ab <= 0.02 ? 0.55 : (isB2Air ? 2.2 : this.state.airframe === 'su30' ? 1.7 : 1.4), abPosZ);
   }
 
   // ------------------------------------------------------------------ airframe & chocks
 
-  private async ensureAirframe(id: 'su30' | 'gripen'): Promise<void> {
+  private async ensureAirframe(id: AirframeId): Promise<void> {
     const token = ++this.loadToken;
-    const anchors: AirframeAnchors = id === 'su30' ? SU30_ANCHORS : GRIPEN_ANCHORS;
+    const anchors: AirframeAnchors = id === 'su30' ? SU30_ANCHORS : id === 'b2' ? B2_ANCHORS : GRIPEN_ANCHORS;
     const cached = this.modelCache[id];
     if (cached) {
       this.activateModel(id, cached, anchors);
@@ -1012,7 +1017,7 @@ export class HangarStudio {
     this.emit();
   }
 
-  private activateModel(id: 'su30' | 'gripen', model: JetModel, anchors: AirframeAnchors): void {
+  private activateModel(id: AirframeId, model: JetModel, anchors: AirframeAnchors): void {
     for (const [key, m] of Object.entries(this.modelCache)) {
       if (m && key !== id) m.root.visible = false;
     }
@@ -1029,13 +1034,22 @@ export class HangarStudio {
     model.crew.visible = false;
     this.syncReflectorAccent();
 
-    // Ground the extended wheels + 0.06 m oleo squat flush onto y = 0 turntable
+    // Scale Hangar cathedral bay cleanly when showcasing the 52.4 m B-2 Spirit flying wing
+    const isB2 = id === 'b2';
+    this.hangarBayGroup.scale.set(isB2 ? 1.72 : 1, isB2 ? 1.35 : 1, isB2 ? 1.55 : 1);
+    this.reflector.scale.set(isB2 ? 1.72 : 1, isB2 ? 1.72 : 1, 1);
+
+    // Ground the extended wheels flush onto y = 0 turntable (B-2 apron rests at exact -3.04 m)
     const wheelY = anchors.wheelAnchors?.nose.y ?? -2.25;
-    this.jetMount.position.set(0, -wheelY - 0.06, 0);
+    const squatOffset = isB2 ? 0 : 0.06;
+    this.jetMount.position.set(0, -wheelY - squatOffset, 0);
     this.jetMount.updateMatrixWorld(true);
 
     // Fit ambient grounding shadow footprint to the airframe & sync razor-sharp tire contact coordinates to reflector
-    if (id === 'su30') {
+    if (isB2) {
+      this.groundShadowMesh.scale.set(52.0, 23.0, 1);
+      this.groundShadowMesh.position.set(0, 0.006, 0.4);
+    } else if (id === 'su30') {
       this.groundShadowMesh.scale.set(16.2, 22.8, 1);
       this.groundShadowMesh.position.set(0, 0.006, 0.3);
     } else {
@@ -1049,10 +1063,10 @@ export class HangarStudio {
       reflMat.uniforms.uWheelMainLXZ?.value.set(wa.mainL.x, wa.mainL.z);
       reflMat.uniforms.uWheelMainRXZ?.value.set(wa.mainR.x, wa.mainR.z);
       reflMat.uniforms.uWheelRadii?.value.set(
-        id === 'su30' ? 0.32 : 0.25,
-        id === 'su30' ? 0.48 : 0.38,
-        id === 'su30' ? 0.38 : 0.30,
-        id === 'su30' ? 0.62 : 0.48,
+        isB2 ? 0.55 : id === 'su30' ? 0.32 : 0.25,
+        isB2 ? 0.78 : id === 'su30' ? 0.48 : 0.38,
+        isB2 ? 0.76 : id === 'su30' ? 0.38 : 0.30,
+        isB2 ? 1.05 : id === 'su30' ? 0.62 : 0.48,
       );
     }
 
@@ -1217,6 +1231,7 @@ export class HangarStudio {
       return obj;
     };
 
+    this.scene.add(this.hangarBayGroup);
     // 1. Outer structural deck floor (below reflector outer perimeter — deep matte slate apron catching CSM shadows)
     const apronMat = track(
       new THREE.MeshStandardMaterial({ color: 0x07090f, roughness: 0.90, metalness: 0.12 }),
@@ -1225,7 +1240,7 @@ export class HangarStudio {
     const outerDeck = new THREE.Mesh(track(new THREE.BoxGeometry(52, 0.2, 54)), apronMat);
     outerDeck.position.set(0, -0.125, 0);
     outerDeck.receiveShadow = true;
-    this.scene.add(outerDeck);
+    this.hangarBayGroup.add(outerDeck);
 
     // 2. Wet-Concrete & Epoxy Reflective Circular Turntable (with live 3-cascade ShadowRig + tire contact grounding)
     const reflRes = perf.tier === 'high' ? 1024 : perf.tier === 'medium' ? 768 : 512;
@@ -1287,7 +1302,7 @@ export class HangarStudio {
     deckOverlay.rotation.x = -Math.PI / 2;
     deckOverlay.position.set(0, 0.004, -0.5);
     deckOverlay.userData.noAO = true;
-    this.scene.add(deckOverlay);
+    this.hangarBayGroup.add(deckOverlay);
 
     // 4. Soft Ambient Contact Grounding Shadow Disc beneath aircraft
     const shadowTex = track(this.createShadowDiscTexture());
@@ -1310,7 +1325,7 @@ export class HangarStudio {
     curbRing.rotation.x = -Math.PI / 2;
     curbRing.position.set(0, 0.008, -0.5);
     curbRing.userData.noAO = true;
-    this.scene.add(curbRing);
+    this.hangarBayGroup.add(curbRing);
 
     const ledPuckGeo = track(new THREE.BoxGeometry(0.48, 0.025, 0.14));
     for (let i = 0; i < 12; i++) {
@@ -1321,7 +1336,7 @@ export class HangarStudio {
       puck.position.set(Math.sin(a) * 11.3, 0.014, -0.5 + Math.cos(a) * 11.3);
       puck.rotation.y = a;
       puck.userData.noAO = true;
-      this.scene.add(puck);
+      this.hangarBayGroup.add(puck);
     }
 
     // 6. Aft Exhaust Blast Trench Grate omitted so circular museum turntable reads seamless from top & Mars views
@@ -1340,12 +1355,12 @@ export class HangarStudio {
         const col = new THREE.Mesh(colGeo, ribMat);
         col.position.set(side * (bayHalfW - 0.5), 4.3, z);
         col.receiveShadow = true;
-        this.scene.add(col);
+        this.hangarBayGroup.add(col);
 
         const haunch = new THREE.Mesh(haunchGeo, ribMat);
         haunch.position.set(side * (bayHalfW - 3.8), 11.4, z);
         haunch.rotation.z = side * 0.68;
-        this.scene.add(haunch);
+        this.hangarBayGroup.add(haunch);
       }
       // Overhead cross-span beam (hidden automatically when viewing top_planform)
       const beam = new THREE.Mesh(topBeamGeo, ribMat);
@@ -1369,31 +1384,31 @@ export class HangarStudio {
       uw.position.set(xWall, 6.6, 0);
       const stripe = new THREE.Mesh(stripeGeo, cautionMat);
       stripe.position.set(xWall - side * 0.06, 2.25, 0);
-      this.scene.add(lw, uw, stripe);
+      this.hangarBayGroup.add(lw, uw, stripe);
 
       // Side longitudinal purlin beams
       const purlin = new THREE.Mesh(track(new THREE.BoxGeometry(0.7, 0.55, 49)), trimMat);
       purlin.position.set(xWall - side * 0.6, 9.0, 0);
-      this.scene.add(purlin);
+      this.hangarBayGroup.add(purlin);
 
       // Muted architectural wall louver bays (zero distracting white horizontal blinds behind canopy)
       const mutedSlatMat = track(new THREE.MeshStandardMaterial({ color: 0x0e1116, roughness: 0.82, metalness: 0.35 }));
       for (const vz of [-10.2, 2.8, 15.8]) {
         const ventBg = new THREE.Mesh(ventFrameGeo, grilleMat);
         ventBg.position.set(xWall - side * 0.25, 4.4, vz);
-        this.scene.add(ventBg);
+        this.hangarBayGroup.add(ventBg);
 
         const glowMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.08, 0.14, 0.22) }));
         const ventStrip = new THREE.Mesh(track(new THREE.BoxGeometry(0.12, 0.06, 4.3)), glowMat);
         ventStrip.position.set(xWall - side * 0.34, 5.55, vz);
         ventStrip.userData.noAO = true;
-        this.scene.add(ventStrip);
+        this.hangarBayGroup.add(ventStrip);
 
         for (let k = -3; k <= 3; k++) {
           const slat = new THREE.Mesh(ventSlatGeo, mutedSlatMat);
           slat.position.set(xWall - side * 0.35, 4.4 + k * 0.24, vz);
           slat.rotation.z = side * 0.32;
-          this.scene.add(slat);
+          this.hangarBayGroup.add(slat);
         }
       }
     }
@@ -1425,7 +1440,7 @@ export class HangarStudio {
       diffuser.userData.noAO = true;
       this.overheadRoofGroup.add(housing, diffuser);
     }
-    this.scene.add(this.overheadRoofGroup);
+    this.hangarBayGroup.add(this.overheadRoofGroup);
 
     // 8. Massive Panoramic Airlock Aperture at +Z (z = +24.8 m)
     const aftZ = 24.8;
@@ -1433,13 +1448,13 @@ export class HangarStudio {
     for (const side of [-1, 1] as const) {
       const pier = new THREE.Mesh(pierGeo, ribMat);
       pier.position.set(side * 23.0, 6.8, aftZ);
-      this.scene.add(pier);
+      this.hangarBayGroup.add(pier);
 
       // Angled armoured corner gusset mullions at outer viewport frame
       const strut = new THREE.Mesh(track(new THREE.BoxGeometry(0.55, 6.8, 0.9)), trimMat);
       strut.position.set(side * 19.6, 10.6, aftZ);
       strut.rotation.z = side * 0.68;
-      this.scene.add(strut);
+      this.hangarBayGroup.add(strut);
 
       // Recessed architectural airlock perimeter accent strip (kept subtle so it never blooms into a vertical pole)
       const airlockLedMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.24, 0.48, 0.78) }));
@@ -1447,13 +1462,13 @@ export class HangarStudio {
       const ledBar = new THREE.Mesh(track(new THREE.BoxGeometry(0.06, 11.4, 0.08)), airlockLedMat);
       ledBar.position.set(side * 21.38, 6.2, aftZ - 0.55);
       ledBar.userData.noAO = true;
-      this.scene.add(ledBar);
+      this.hangarBayGroup.add(ledBar);
     }
     const aftSill = new THREE.Mesh(track(new THREE.BoxGeometry(44, 0.56, 1.8)), ribMat);
     aftSill.position.set(0, 0.28, aftZ);
     const aftLintel = new THREE.Mesh(track(new THREE.BoxGeometry(48, 2.4, 2.2)), ribMat);
     aftLintel.position.set(0, 14.2, aftZ);
-    this.scene.add(aftSill, aftLintel);
+    this.hangarBayGroup.add(aftSill, aftLintel);
 
     // Open panoramic airlock aperture (no translucent screen across stars/planet to prevent env/noise streaking)
     this.airlockGlassMat = track(
@@ -1474,19 +1489,19 @@ export class HangarStudio {
     for (const side of [-1, 1] as const) {
       const leaf = new THREE.Mesh(leafGeo, wallMat);
       leaf.position.set(side * 21.0, 6.2, fwdZ);
-      this.scene.add(leaf);
+      this.hangarBayGroup.add(leaf);
 
       const stripMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 1.5, 2.4) }));
       this.worldAccentMats.push(stripMat);
       const gateGlow = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 10.8, 0.14)), stripMat);
       gateGlow.position.set(side * 17.3, 5.8, fwdZ + 0.9);
       gateGlow.userData.noAO = true;
-      this.scene.add(gateGlow);
+      this.hangarBayGroup.add(gateGlow);
     }
 
     const fwdLintel = new THREE.Mesh(track(new THREE.BoxGeometry(48, 3.2, 2.2)), ribMat);
     fwdLintel.position.set(0, 13.8, fwdZ);
-    this.scene.add(fwdLintel);
+    this.hangarBayGroup.add(fwdLintel);
 
     // Overcast dusk sky & tarmac horizon framing the open Earth hangar bay door in aft views (frame_8.6s)
     this.fwdStormBackdrop = new THREE.Group();
@@ -1526,7 +1541,7 @@ export class HangarStudio {
     mullion.position.set(0, 1.6, 0.2);
     this.fwdStormBackdrop.visible = this.state.world.toLowerCase() === 'earth';
     this.fwdStormBackdrop.add(stormSkyMesh, mullion);
-    this.scene.add(this.fwdStormBackdrop);
+    this.hangarBayGroup.add(this.fwdStormBackdrop);
 
     // 10. World-Adaptive Atmospheric Deck Mist Ring
     const mistTex = track(this.createMistRingTexture());
@@ -1544,7 +1559,7 @@ export class HangarStudio {
     mistRing.rotation.x = -Math.PI / 2;
     mistRing.position.set(0, 0.03, 1.5);
     mistRing.userData.noAO = true;
-    this.scene.add(mistRing);
+    this.hangarBayGroup.add(mistRing);
   }
 
   private createTurntableDeckTexture(): THREE.CanvasTexture {
@@ -1721,7 +1736,63 @@ export class HangarStudio {
   // ------------------------------------------------------------------ camera presets & pointer controls
 
   private presetPose(preset: HangarCameraPreset): CameraTargetPose {
+    const b2 = this.state.airframe === 'b2';
     const su = this.state.airframe === 'su30';
+    if (b2) {
+      switch (preset) {
+        case 'top_planform':
+          return {
+            theta: 0,
+            phi: 0.035,
+            dist: 52.0,
+            target: new THREE.Vector3(2.8, 2.4, 0.2),
+            fov: 48,
+          };
+        case 'tails':
+          return {
+            theta: Math.PI * 0.18,
+            phi: THREE.MathUtils.degToRad(56),
+            dist: 30.0,
+            target: new THREE.Vector3(0, 3.4, 1.4),
+            fov: 42,
+          };
+        case 'nozzle':
+          return {
+            theta: -Math.PI * 0.16,
+            phi: THREE.MathUtils.degToRad(58),
+            dist: 24.5,
+            target: new THREE.Vector3(-1.2, 3.2, 4.2),
+            fov: 44,
+          };
+        case 'cockpit':
+          return {
+            theta: -Math.PI * 0.78,
+            phi: THREE.MathUtils.degToRad(74),
+            dist: 14.5,
+            target: new THREE.Vector3(-0.4, 4.4, -5.8),
+            fov: 40,
+          };
+        case 'orbit':
+          return {
+            theta: this.curTheta,
+            phi: THREE.MathUtils.degToRad(72),
+            dist: 48.0,
+            target: new THREE.Vector3(0, 2.6, 0.2),
+            fov: 44,
+          };
+        case 'three_quarter':
+        default: {
+          const st = this.state.lighting === 'studio';
+          return {
+            theta: st ? -Math.PI * 0.74 : -Math.PI * 0.79,
+            phi: THREE.MathUtils.degToRad(st ? 52.0 : 65.0),
+            dist: st ? 48.0 : 51.0,
+            target: new THREE.Vector3(2.2, 2.1, -0.3),
+            fov: 44,
+          };
+        }
+      }
+    }
     switch (preset) {
       case 'top_planform':
         return {
@@ -1855,7 +1926,8 @@ export class HangarStudio {
       const pts = Array.from(this.activePointers.values());
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       if (this.pinchDist > 8 && dist > 8) {
-        this.targetDist = THREE.MathUtils.clamp(this.targetDist * (this.pinchDist / dist), 4.2, 22.0);
+        const maxD = this.state.airframe === 'b2' ? 72.0 : 28.0;
+        this.targetDist = THREE.MathUtils.clamp(this.targetDist * (this.pinchDist / dist), 4.2, maxD);
       }
       this.pinchDist = dist;
     }
@@ -1890,7 +1962,8 @@ export class HangarStudio {
   private onWheel = (e: WheelEvent): void => {
     if (!this.state.active) return;
     e.preventDefault();
-    this.targetDist = THREE.MathUtils.clamp(this.targetDist * Math.exp(e.deltaY * 0.001), 4.2, 22.0);
+    const maxD = this.state.airframe === 'b2' ? 72.0 : 28.0;
+    this.targetDist = THREE.MathUtils.clamp(this.targetDist * Math.exp(e.deltaY * 0.001), 4.2, maxD);
   };
 
   public dispose(): void {

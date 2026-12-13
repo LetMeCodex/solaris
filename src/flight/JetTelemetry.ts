@@ -13,7 +13,7 @@ import type { JetSkinId } from './JetSkins';
 
 export type JetView = 'chase' | 'cockpit' | 'gopro' | 'flyby';
 
-export type JetAirframeId = 'gripen' | 'su30' | 'kestrel';
+export type JetAirframeId = 'gripen' | 'su30' | 'b2' | 'kestrel';
 
 export type FbwMode = 'norm' | 'high-g' | 'psm';
 

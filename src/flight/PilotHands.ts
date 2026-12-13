@@ -84,6 +84,18 @@ const HANDS_CALIBRATIONS: Record<JetAirframeId, HandsCalibration> = {
     saluteTarget: [0.14, 0.46, -4.80],
     scale: 0.86,
   },
+  // B-2 Spirit (uses its own native 3D flightdeck sticks & throttle; entry satisfies exhaustive type)
+  b2: {
+    stickPivot: [-0.85, 0.40, -5.56],
+    stickGripLen: 0.30,
+    throttlePivot: [-0.21, 0.92, -5.36],
+    throttleGripLen: 0.18,
+    leftElbowAnchor: [-0.90, 0.95, -5.15],
+    rightElbowAnchor: [-0.22, 0.95, -5.15],
+    defaultGrabHandle: [-0.24, 1.32, -5.42],
+    saluteTarget: [-0.42, 1.56, -5.36],
+    scale: 0.95,
+  },
   // SX-1 Kestrel fallback
   kestrel: {
     stickPivot: [0.0, 0.32, -4.92],

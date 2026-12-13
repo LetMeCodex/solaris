@@ -153,10 +153,33 @@ export const AIRFRAME_FBW_SPECS: Record<JetAirframeId, FbwAirframeParams> = {
     maxYawRateRad: 1.0,
     inertia: [21000, 118000, 134000, 1800],
   },
+  b2: {
+    id: 'b2',
+    hasCanards: false,
+    hasTvc: false,
+    hasDragChute: false,
+    dryThrustN: 420000,
+    wetThrustN: 680000,
+    gLimitPos: 4.8,
+    gLimitNeg: -2.0,
+    highGLimit: 6.5,
+    gOnset: 6.5,
+    normAlphaLimitDeg: 20,
+    highGAlphaLimitDeg: 26,
+    tvcArmM: 0,
+    tvcMaxDeg: 0,
+    tvcCantDeg: 0,
+    tvcSlewDegPerSec: 0,
+    tvcRollArmM: 0,
+    maxPitchRateRad: 1.05,
+    maxRollRateRad: 1.85,
+    maxYawRateRad: 0.62,
+    inertia: [420000, 380000, 760000, 8500],
+  },
 };
 
 export function getFbwAirframeParams(id?: string): FbwAirframeParams {
-  if (id === 'gripen' || id === 'su30' || id === 'kestrel') {
+  if (id === 'gripen' || id === 'su30' || id === 'b2' || id === 'kestrel') {
     return AIRFRAME_FBW_SPECS[id];
   }
   return AIRFRAME_FBW_SPECS.kestrel;

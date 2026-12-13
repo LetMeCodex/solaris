@@ -5,7 +5,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { JetController } from './JetController';
 import type { JetTelemetry, ManeuverKind } from './JetTelemetry';
 import { getAirframeSpec, combatMassKg } from './AirframeSpecs';
-import { AIRFRAME_KEY } from './JetModel';
 import { DEEP_TIME_SCENES } from '../explorer/DeepTime';
 import { JET_RESUME_KEY, formatDistance, formatEta, formatSpeed } from './worlds';
 import { BOT_REACTION_LABELS, BOT_STUNT_LABELS, type BotTelemetryContact } from './botTraffic/BotTypes';
@@ -1350,16 +1349,12 @@ export const JetHUD: React.FC<JetHUDProps> = ({ controller, onExit, onOpenHangar
         <IconButton
           icon="aircraft"
           label="Aircraft"
-          state={controller.airframeId === 'gripen' ? 'Gripen' : 'Su-30'}
-          title={`Switch aircraft (${spec.displayName} · ${spec.hasTvc ? '3D TVC' : 'Canard-Delta'}): switch between JAS 39C Gripen and Su-30MKK. Reloads and puts you back in the cockpit.`}
+          state={controller.airframeId === 'gripen' ? 'Gripen' : controller.airframeId === 'b2' ? 'B-2 Spirit' : 'Su-30'}
+          title={`Switch aircraft (${spec.displayName}): cycle between JAS 39C Gripen, Su-30MKK, and B-2 Spirit Nocturne R9.`}
           onClick={() => {
-            try {
-              localStorage.setItem(AIRFRAME_KEY, controller.airframeId === 'gripen' ? 'su30' : 'gripen');
-              sessionStorage.setItem(JET_RESUME_KEY, controller.target);
-            } catch {
-              return;
-            }
-            window.location.reload();
+            const nextAirframe =
+              controller.airframeId === 'gripen' ? 'su30' : controller.airframeId === 'su30' ? 'b2' : 'gripen';
+            void controller.setAirframe(nextAirframe);
           }}
         />
         <EraButton controller={controller} />
@@ -2583,7 +2578,7 @@ function drawBotContacts(
     if (!b.on || drawn >= 6) continue;
     if (b.x < 18 || b.x > w - 18 || b.y < 18 || b.y > h - 18) continue;
 
-    const airTag = b.airframe === 'su30' ? 'SU-30' : b.airframe === 'gripen' ? 'GRIPEN' : 'KESTREL';
+    const airTag = b.airframe === 'su30' ? 'SU-30' : b.airframe === 'gripen' ? 'GRIPEN' : b.airframe === 'b2' ? 'B-2' : 'KESTREL';
     const stuntLabel = b.stuntKind !== 'none' ? BOT_STUNT_LABELS[b.stuntKind] : '';
     const statusLabel = stuntLabel || BOT_REACTION_LABELS[b.reaction] || '';
     const distStr = b.distKm < 1 ? `${Math.round(b.distKm * 1000)}M` : `${b.distKm.toFixed(1)}KM`;
@@ -2667,7 +2662,7 @@ const RadioSubtitle: React.FC<{ controller: JetController }> = ({ controller }) 
       setText(controller.telemetry.radio);
       const bc = controller.telemetry.botChatter;
       if (bc) {
-        const air = bc.airframe === 'su30' ? 'SU-30' : bc.airframe === 'gripen' ? 'GRIPEN' : 'KESTREL';
+        const air = bc.airframe === 'su30' ? 'SU-30' : bc.airframe === 'gripen' ? 'GRIPEN' : bc.airframe === 'b2' ? 'B-2' : 'KESTREL';
         setBotComms({
           callsign: bc.callsign,
           toCallsign: bc.toCallsign,

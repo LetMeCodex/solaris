@@ -2761,7 +2761,7 @@ export class SolarSystemScene {
     this.hangarStudio.setWorld(w);
   }
 
-  public setHangarAirframe(a: 'su30' | 'gripen'): void {
+  public setHangarAirframe(a: 'su30' | 'gripen' | 'b2'): void {
     this.hangarStudio.setAirframe(a);
   }
 

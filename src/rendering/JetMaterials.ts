@@ -30,7 +30,7 @@ export interface JetMaterialEnhanceOptions {
   /** Active livery id (drives clearcoat, specular boost, crevice AO & Myth lightning calibration). */
   skin?: JetSkinId;
   /** Active airframe archetype for structural crevice & nozzle heat-zone calibration. */
-  airframe?: 'su30' | 'gripen' | 'kestrel';
+  airframe?: 'su30' | 'gripen' | 'b2' | 'kestrel';
   /** Optional ShadowRig to enable crisp 3-cascade Vogel-disk PCSS self-shadowing on the aircraft. */
   shadowRig?: ShadowRig | null;
   /** Initial world-space direction pointing toward the Sun / key light. */
@@ -103,8 +103,8 @@ export interface JetMaterialEnhancer {
   update(params: JetMaterialUpdateParams): void;
   /** Sync PBR clearcoat, micro-roughness, envMapIntensity & shader uniforms after a skin switch. */
   syncSkin(skin: JetSkinId): void;
-  /** Sync airframe archetype (`'su30'`, `'gripen'`, or `'kestrel'`). */
-  syncAirframe(airframe: 'su30' | 'gripen' | 'kestrel'): void;
+  /** Sync airframe archetype (`'su30'`, `'gripen'`, `'b2'`, or `'kestrel'`). */
+  syncAirframe(airframe: 'su30' | 'gripen' | 'b2' | 'kestrel'): void;
   /** Re-scan `root` for newly attached meshes (e.g. after async GLB load). */
   refresh(): void;
   /** Dispose enhancer resources cleanly. */
@@ -380,6 +380,7 @@ export function titaniumHeatIridescenceRGB(
 /** Classify a mesh & material into its physically-based enhancement role. */
 export function classifyJetMaterialRole(mesh: THREE.Mesh, mat: THREE.Material): JetSurfaceRole {
   if (!(mat instanceof THREE.MeshStandardMaterial)) return 'skip';
+  if (mat.userData.solarisB2Native) return 'skip';
   if (mat.blending === THREE.AdditiveBlending) return 'skip';
   if (mat.userData.solarisCanopyPatched) return 'canopy';
   if (mat.userData.solarisSkinPatched) return 'hull';
@@ -1106,8 +1107,8 @@ export function enhanceJetMaterials(
     }
   };
 
-  const syncAirframe = (airframe: 'su30' | 'gripen' | 'kestrel'): void => {
-    uniforms.uJmAirframeType.value = airframe === 'gripen' ? 1 : airframe === 'kestrel' ? 2 : 0;
+  const syncAirframe = (airframe: 'su30' | 'gripen' | 'b2' | 'kestrel'): void => {
+    uniforms.uJmAirframeType.value = airframe === 'gripen' ? 1 : airframe === 'kestrel' ? 2 : airframe === 'b2' ? 3 : 0;
   };
 
   const update = (params: JetMaterialUpdateParams): void => {

@@ -424,6 +424,31 @@ const FALLBACK_GRIPEN_ENVELOPE = buildAirframeEnvelope({
   ],
 });
 
+const FALLBACK_B2_ENVELOPE = buildAirframeEnvelope({
+  airframeId: 'b2',
+  lengthM: 21.04,
+  boxMin: [-26.21, -1.17, -10.52],
+  boxMax: [26.21, 2.75, 10.52],
+  wingtips: [[-26.21, 0.0, 7.74], [26.21, 0.0, 7.74]],
+  finTips: [[-22.75, 0.4, 10.42], [22.75, 0.4, 10.42]],
+  nozzles: [[-3.85, 0.62, 5.65], [3.85, 0.62, 5.65]],
+  tailLight: [0, 0.35, 10.52],
+  wheelAnchors: [
+    [0, -3.04, -6.23],
+    [-4.27, -3.04, 0.55],
+    [4.27, -3.04, 0.55],
+  ],
+  extraHullPoints: [
+    [-26.21, 0.0, 7.74],
+    [26.21, 0.0, 7.74],
+    [-22.75, 0.0, 10.42],
+    [22.75, 0.0, 10.42],
+    [-7.35, 0.0, 9.6],
+    [7.35, 0.0, 9.6],
+    [0, 2.75, -4.0],
+  ],
+});
+
 const FALLBACK_KESTREL_ENVELOPE = buildAirframeEnvelope({
   airframeId: 'kestrel',
   lengthM: 14.0,
@@ -444,6 +469,7 @@ const FALLBACK_KESTREL_ENVELOPE = buildAirframeEnvelope({
 export function defaultAirframeEnvelope(airframeId: JetAirframeId = 'kestrel', lengthFallback = 14): AirframeEnvelope {
   if (airframeId === 'su30') return FALLBACK_SU30_ENVELOPE;
   if (airframeId === 'gripen') return FALLBACK_GRIPEN_ENVELOPE;
+  if (airframeId === 'b2') return FALLBACK_B2_ENVELOPE;
   if (Math.abs(lengthFallback - 14) < 1) return FALLBACK_KESTREL_ENVELOPE;
   const s = Math.max(0.5, lengthFallback / 14);
   return buildAirframeEnvelope({
